@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from factory_ros import CAMERAS, FactorySensors
-from firmware_rpc import FirmwareRpc
+from firmware_rpc import FirmwareRpc, rpc_options
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
@@ -15,6 +15,10 @@ from telemetry import header_stamp_ns, odom_motion, source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
+
+
+class _DriveAborted(RuntimeError):
+    """A servo frame lost its lease or was cancelled before transmission."""
 
 
 class NativeBackend:
@@ -34,6 +38,8 @@ class NativeBackend:
         self._drive_checked_at = float("-inf")
         self._drive_active=False
         self._chassis_lock = threading.RLock()
+        self._cancel_lock = threading.Lock()
+        self._cancel_through = 0
         self._servo_id = self._servo_seq = 0
         self._servo_limits = self._braked_at = None
         self._chest_lock = threading.RLock()
@@ -46,6 +52,10 @@ class NativeBackend:
                 'motion_hardware_validated': False}
 
     async def dispatch(self, method, params):
+        if method == 'chassis.cancel_pending':
+            # This only invalidates a pending frame. Never queue it behind
+            # the blocking vendor calls occupying the executor.
+            return self.call(method,params)
         if method in self.snapshots.METHODS or method in ('lidar.start', 'lidar.stop'):
             return await self.snapshots.dispatch(method, params)
         if method == 'joints.latest':
@@ -55,7 +65,7 @@ class NativeBackend:
         # Do not block the ROS reader or serialize camera frames behind status RPCs.
         return await asyncio.to_thread(self.call, method, params)
 
-    def call(self, method, params):
+    def call(self, method, params, *, budget=None):
         if method.startswith('chest_panel.'):
             return self._chest_panel(method, params)
         if method.startswith('spatial.'):
@@ -92,7 +102,8 @@ class NativeBackend:
         if method.startswith('skills.'):
             return self.skills.call(method, params)
         if method == 'battery.latest':
-            raw = self.rpc.call('navigation', 'rosanext.system.grpc.PowerManager', 'GetBatteryStatus')['value']
+            raw = self.rpc.call('navigation', 'rosanext.system.grpc.PowerManager', 'GetBatteryStatus',
+                                **rpc_options(budget))['value']
             return {'available': True, 'soc_percent': raw.get('level'), 'charging': raw.get('charging'),
                     'raw': raw, 'units': {'soc_percent': '%', 'voltage': 'vendor_raw_unverified',
                                          'current': 'vendor_raw_unverified', 'temperature': 'vendor_raw_unverified'},
@@ -102,13 +113,28 @@ class NativeBackend:
         if method == 'chassis.info':
             return self.rpc.call('navigation', CHASSIS, 'GetDeviceInfo')['ok']
         if method == 'chassis.status':
-            reply = self.rpc.call('navigation', CHASSIS, 'ObserveStatus')
+            reply = self.rpc.call('navigation', CHASSIS, 'ObserveStatus', **rpc_options(budget))
             if 'current' not in reply:
                 raise RuntimeError('chassis_status_stale')
             return reply['current']
+        if method == 'chassis.cancel_pending' or (method == 'chassis.stop' and 'servo_id' in params):
+            # Invalidate older writes before waiting for the chassis lane.
+            # The actual brake remains ordered by _chassis_lock and write_seq.
+            ident, seq = params.get('servo_id'), params.get('write_seq')
+            with self._cancel_lock:
+                if (type(ident) is not int or ident <= 0 or ident != self._servo_id
+                        or type(seq) is not int or seq <= 0):
+                    raise RuntimeError('base_servo_stale_or_unadmitted_write')
+                cutoff = seq if method == 'chassis.cancel_pending' else seq-1
+                self._cancel_through = max(self._cancel_through,cutoff)
+                if method == 'chassis.cancel_pending':
+                    return {'cancelled_through':self._cancel_through}
         if method in ('chassis.servo_admit','chassis.drive','chassis.stop'):
             with self._chassis_lock:
-                return self._chassis_write(method, params)
+                try:
+                    return self._chassis_write(method, params)
+                except _DriveAborted as exc:
+                    return {'accepted':False, str(exc):True}
         if method == 'joints.start':
             return self.factory.start()
         if method == 'joints.stop':
@@ -161,16 +187,17 @@ class NativeBackend:
                 'clock_error_bound_ms':bound, 'max_sample_age_ms':age + bound,
                 'clock_mapping':'deployment_declared', 'frame':sample['child_frame_id']}
 
-    def _servo_conditions(self, status, limits):
+    def _servo_conditions(self, status, limits, budget=None):
         if (status.get('mode') != 'CHASSIS_MODE_AUTONOMOUS' or status.get('estop') is not False
                 or status.get('fault') is not False or type(status.get('moving')) is not bool):
             raise RuntimeError('base_servo_chassis_health_or_mode_changed')
         if not self._drive_active and status['moving']:
             raise RuntimeError('base_servo_chassis_already_moving')
-        emergency = self.rpc.call('navigation','rosanext.system.grpc.EStopControl','GetStatus')['value']
+        emergency = self.rpc.call('navigation','rosanext.system.grpc.EStopControl','GetStatus',
+                                  **rpc_options(budget))['value']
         if emergency.get('is_active') is not False:
             raise RuntimeError('base_servo_system_estop_active_or_unknown')
-        battery = self.call('battery.latest', {})
+        battery = self.call('battery.latest', {}, budget=budget)
         level = battery['soc_percent']
         if type(level) is not int or not 0 < level <= 100 or battery['charging'] is not False:
             raise RuntimeError('base_servo_battery_unknown_empty_or_charging')
@@ -198,7 +225,8 @@ class NativeBackend:
                 if not all(type(v) in (float,int) and math.isfinite(v) and v > 0 for v in limits):
                     raise ValueError('base_servo_bad_limits')
                 result.update(servo_id=ident, measured=self._servo_conditions(status, limits))
-                self._servo_id, self._servo_seq = ident, 0
+                with self._cancel_lock:
+                    self._servo_id, self._servo_seq, self._cancel_through = ident, 0, 0
                 self._servo_limits, self._braked_at = limits, None
             return result
 
@@ -240,34 +268,56 @@ class NativeBackend:
         watchdog = params['watchdog_ms']
         if type(watchdog) is not int or not 20 <= watchdog <= 1000:
             raise ValueError('watchdog_ms_out_of_range')
-        if time.monotonic()-self._drive_checked_at > .3:
-            self.spatial.idle()
-            self._drive_checked_at = time.monotonic()
         expiry = params.get('expires_wall_ms')
         result, options = {'accepted':True}, {}
+        if expiry is not None and (type(expiry) not in (int,float) or not math.isfinite(expiry)):
+            raise ValueError('invalid_command_expiry')
         if servo:
             mono = params.get('expires_mono_ms')
             if expiry is None or type(mono) not in (float,int) or not math.isfinite(mono):
                 raise ValueError('base_servo_missing_deadline')
             if math.hypot(*values[:2]) > self._servo_limits[0] or abs(values[2]) > self._servo_limits[1]:
                 raise ValueError('base_servo_speed_exceeded')
-            result['measured'] = self._servo_conditions(self.call('chassis.status',{}), self._servo_limits)
+            deadline = min(mono,time.monotonic()*1000+300)
+
+            def budget():
+                with self._cancel_lock:
+                    if seq <= self._cancel_through:
+                        raise _DriveAborted('cancelled')
+                left = min(expiry-time.time()*1000, deadline-time.monotonic()*1000)
+                if left < 20:
+                    raise _DriveAborted('expired')
+                return left/1000
+
+            budget()
+        if time.monotonic()-self._drive_checked_at > .3:
+            if servo:
+                self.spatial.idle(budget=budget)
+            else:
+                self.spatial.idle()
+            self._drive_checked_at = time.monotonic()
+        if servo:
+            status = self.call('chassis.status',{},budget=budget)
+            result['measured'] = self._servo_conditions(status,self._servo_limits,budget)
         if expiry is not None:
-            if type(expiry) not in (int,float) or not math.isfinite(expiry):
-                raise ValueError('invalid_command_expiry')
             remaining = int(expiry-time.time()*1000)
             if servo:
-                remaining = min(remaining, int(mono-time.monotonic()*1000))
+                options = rpc_options(budget)
+                remaining = int(options['timeout']*1000)
             if remaining < 20:
                 if self._drive_active and not servo:
                     self.call('chassis.stop',{'if_driver_owned':True})
                 return {'accepted':False,'expired':True}
             watchdog = min(watchdog,remaining)
-            if servo:
-                options['timeout'] = min(remaining, 300)/1000
+        active_before = self._drive_active
         self._drive_active = True  # a timeout may still have delivered the command
-        self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
-            ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000}, **options)
+        try:
+            self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
+                ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000}, **options)
+        except _DriveAborted:
+            # Only the pre-send deadline check can prove nothing was sent.
+            self._drive_active = active_before
+            raise
         return result
 
     def _chest_panel(self, method, params=None):

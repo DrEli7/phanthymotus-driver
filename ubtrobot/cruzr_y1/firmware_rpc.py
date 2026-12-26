@@ -21,6 +21,11 @@ class FirmwareError(RuntimeError):
     """
 
 
+def rpc_options(budget):
+    """Recompute a shared deadline before each call, including discovery."""
+    return {} if budget is None else {'timeout':budget(), 'budget':budget}
+
+
 class FirmwareRpc:
     def __init__(self, endpoints=None):
         import grpc
@@ -48,9 +53,10 @@ class FirmwareRpc:
         self.channels = {k: grpc.insecure_channel(v, options=[('grpc.max_receive_message_length', 16*1024*1024)])
                          for k, v in self.endpoints.items()}
 
-    def discover(self, service):
+    def discover(self, service, *, budget=None):
         # An explicit empty key is the firmware's read-only list-all query.
-        result = self.call('registry', 'rosa.service.grpc.ServiceResolver', 'ResolveServices', {'key': {}})
+        result = self.call('registry', 'rosa.service.grpc.ServiceResolver', 'ResolveServices',
+                           {'key': {}}, **rpc_options(budget))
         endpoints = [endpoint['grpc'] for entry in result.get('ok', {}).get('value', [])
                      for endpoint in entry.get('endpoints', [])
                      if endpoint.get('grpc', {}).get('service_fqn') == service]
@@ -68,15 +74,21 @@ class FirmwareRpc:
                 self.channels[key] = self.grpc.insecure_channel(key, options=[('grpc.max_receive_message_length', 16*1024*1024)])
         return key
 
-    def call(self, board, service, method, args=None, timeout=3):
+    def call(self, board, service, method, args=None, timeout=3, *, budget=None):
         descriptor = self.pool.FindServiceByName(service).methods_by_name[method]
         request = self.factory.GetMessageClass(descriptor.input_type)()
         self.json.ParseDict(args or {}, request)
         response = self.factory.GetMessageClass(descriptor.output_type)
-        channel = self.channels[self.discover(service)] if board == 'discovered' else self.channels[board]
+        channel = self.channels[self.discover(service,budget=budget)] if board == 'discovered' else self.channels[board]
         factory = channel.unary_stream if descriptor.server_streaming else channel.unary_unary
-        value = factory('/'+service+'/'+method, request_serializer=lambda x: x.SerializeToString(),
-                        response_deserializer=response.FromString)(request, timeout=timeout)
+        invoke = factory('/'+service+'/'+method, request_serializer=lambda x: x.SerializeToString(),
+                         response_deserializer=response.FromString)
+        if budget is not None:
+            # Channel lookup and service discovery also spend the same lease.
+            timeout = min(timeout,budget())
+            if method == 'Drive':
+                request.watchdog_timeout = min(request.watchdog_timeout,int(timeout*1000)*1_000_000)
+        value = invoke(request, timeout=timeout)
         if descriptor.server_streaming:
             stream = value
             try:

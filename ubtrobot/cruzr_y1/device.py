@@ -39,6 +39,10 @@ class WorkerClient:
         self._request_id = 0
         self._request_id_lock = threading.Lock()
 
+    def clone(self, *, timeout_s):
+        transport = None if self._transport == self._http_transport else self._transport
+        return WorkerClient(self.base_url, timeout_s, transport)
+
     def _http_transport(self, path: str, payload: dict | None):
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         request = Request(

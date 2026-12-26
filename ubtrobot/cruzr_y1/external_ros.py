@@ -15,6 +15,14 @@ from xml.sax.saxutils import escape
 from telemetry import header_stamp_ns, odom_motion, source_timing
 
 
+def odom_clock_bound(environ):
+    try:
+        return json.loads(environ.get('CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS', 'null'))
+    except (ValueError, RecursionError):
+        # Invalid deployment data disables servo admission, not the reader.
+        return None
+
+
 def network_settings(environ=None, address_lookup=None):
     env = os.environ if environ is None else environ
     interface = env.get('CRUZR_Y1_ROBOT_INTERFACE', 'eno1')
@@ -206,8 +214,7 @@ def main():
         from http.server import ThreadingHTTPServer
         snapshots = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
         from native_backend import NativeBackend
-        backend = NativeBackend(snapshots, odom_clock_error_bound_ms=json.loads(
-            os.environ.get('CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS', 'null')))
+        backend = NativeBackend(snapshots, odom_clock_error_bound_ms=odom_clock_bound(os.environ))
         port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
         rclpy.init()
         node = rclpy.create_node('cruzr_y1_external_reader')

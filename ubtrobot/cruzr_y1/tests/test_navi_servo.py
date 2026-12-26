@@ -196,6 +196,29 @@ class CanvasTests(unittest.TestCase):
             self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
 
+    def test_slew_between_valid_vectors_can_exceed_circular_limit(self):
+        callback = self.activate(dry_run=False,confirm_motion=True)
+        # Both endpoints have norm < .8. Independent .03 steps visit
+        # (.63, .499), which lies outside Y1's circular velocity envelope.
+        self.card.sink.rebase((.6,.529,0,0,0,0))
+        self.worker.reset_mock()
+        callback(command(1,x=.63,y=.492,w=0))
+        self.card._tick()
+        self.assertEqual('intermediate_linear_speed_outside_limits',self.card.last['reason'])
+        self.assertEqual(ZERO,self.card.output)
+        self.worker.call.assert_not_called()
+
+    def test_minimum_watchdog_is_not_the_preflight_time_budget(self):
+        self.card.watchdog_ms = 20
+        callback = self.activate(dry_run=False,confirm_motion=True)
+        with patch('time.monotonic',return_value=250.):
+            callback(command(1))
+            self.card._tick()
+            sent = self.worker.call.call_args.kwargs
+        self.assertEqual(20,sent['watchdog_ms'])
+        self.assertGreater(sent['expires_mono_ms']-250000,20)
+        self.assertLessEqual(sent['expires_mono_ms']-250000,100)
+
     def test_cancel_does_not_refresh_previous_velocity_between_samples(self):
         callback = self.activate(dry_run=False, confirm_motion=True)
         callback(command(1))
@@ -213,6 +236,67 @@ class CanvasTests(unittest.TestCase):
         self.card._tick()
         self.assertEqual('dropped',self.card.last['verdict'])
         self.assertEqual(ZERO,self.card.output)
+
+    def _zero_during_drive(self, *, accepted, brake_failed=False):
+        callback = self.activate(dry_run=False,confirm_motion=True)
+        self.card.cancel_worker = Mock()
+        self.card.cancel_worker.call.return_value = {'cancelled_through':1}
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def call(method, **p):
+            calls.append((method,p.get('write_seq')))
+            if method == 'chassis.drive':
+                entered.set()
+                release.wait(2)
+                return {'accepted':accepted,'cancelled':not accepted}
+            if method == 'chassis.stop' and brake_failed:
+                raise TimeoutError('zero_brake_unknown')
+            return {'accepted':True,'moving':False}
+        self.worker.call.side_effect = call
+        callback(command(1))
+        # Run exactly one tick, so a brake deferred to a later tick cannot pass.
+        with patch.object(self.card.event,'wait',side_effect=[False,True]):
+            thread = threading.Thread(target=self.card._run)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                callback(command(1,x=0,w=0))
+                callback(command(2,x=0,w=0,frame_id='map'))
+                self.card.cancel_worker.call.assert_not_called()
+                callback(command(2,x=0,w=0))
+                self.assertEqual(ZERO,self.card.output)
+            finally:
+                release.set()
+                thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.card.cancel_worker.call.assert_called_once_with(
+            'chassis.cancel_pending',servo_id=self.card.servo_id,write_seq=1)
+        expected = [('chassis.drive',1),('chassis.stop',2)]
+        if not brake_failed:
+            expected.append(('chassis.status',None))
+        self.assertEqual(expected,calls)
+        info = self.card.dispatch('info',{})
+        self.assertEqual(not brake_failed,info['stop_confirmed'])
+        self.assertEqual(accepted,info['last_drive']['accepted'])
+        self.assertEqual(2,info['last']['seq'])
+        if brake_failed:
+            self.assertIn('zero_brake_unknown',info['error'])
+            self.assertEqual('cruzr_servo',info['owner'])
+            self.card._tick()
+            self.assertEqual(expected,calls)
+        else:
+            self.assertEqual('ready',info['state'])
+            if not accepted:
+                self.assertTrue(info['last_drive']['cancelled'])
+
+    def test_zero_cancels_pending_preflight_without_pausing(self):
+        self._zero_during_drive(accepted=False)
+
+    def test_zero_brakes_inflight_drive_before_first_tick_exits(self):
+        self._zero_during_drive(accepted=True)
+
+    def test_zero_during_drive_does_not_retry_failed_first_brake(self):
+        self._zero_during_drive(accepted=True,brake_failed=True)
 
     def test_axis_cancellation_does_not_add_steps_or_replay_translation(self):
         callback = self.activate()
@@ -453,6 +537,123 @@ class ReaderTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.backend.call('chassis.servo_admit',self.admit)
         self.assertEqual([],self.actions)
+
+    def test_invalid_clock_declaration_keeps_reader_available_but_servo_blocked(self):
+        from external_ros import odom_clock_bound
+        self.sample()
+        for value in ('not JSON','[','1.0.0'):
+            env = {'CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS':value}
+            self.backend.odom_clock_error_bound_ms = odom_clock_bound(env)
+            self.assertIsNone(self.backend.odom_clock_error_bound_ms)
+            with self.assertRaisesRegex(RuntimeError,'clock_unverified'):
+                self.backend.call('chassis.servo_admit',self.admit)
+        self.assertEqual([],self.actions)
+
+    def test_wire_deadline_rechecked_after_setup_and_during_service_discovery(self):
+        from firmware_rpc import FirmwareRpc
+        from native_backend import CHASSIS
+        with patch('grpc.insecure_channel') as open_channel:
+            rpc = FirmwareRpc()
+            self.addCleanup(rpc.close)
+            invoke = open_channel.return_value.unary_unary.return_value
+            drive = rpc.pool.FindServiceByName(CHASSIS).methods_by_name['Drive']
+            invoke.return_value = rpc.factory.GetMessageClass(drive.output_type)()
+            request = {'velocity':{'linear_x':.05}, 'watchdog_timeout':100_000_000}
+            rpc.call('navigation',CHASSIS,'Drive',request,timeout=.100,budget=lambda:.044)
+            self.assertEqual(44_000_000,invoke.call_args.args[0].watchdog_timeout)
+            self.assertEqual(.044,invoke.call_args.kwargs['timeout'])
+            invoke.reset_mock()
+            def out_of_time():
+                raise RuntimeError('budget_exhausted')
+            with self.assertRaisesRegex(RuntimeError,'budget_exhausted'):
+                rpc.call('navigation',CHASSIS,'Drive',request,budget=out_of_time)
+            invoke.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError,'budget_exhausted'):
+                rpc.discover('example',budget=out_of_time)
+            invoke.assert_not_called()
+
+    def test_spatial_checks_use_the_same_remaining_lease(self):
+        from spatial_backend import SpatialBackend
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        self.backend.spatial = SpatialBackend(self.rpc,self.backend.skills)
+        records = []
+        with patch('native_backend.time.monotonic',return_value=321.) as clock:
+            def delayed(board,service,method,*args,**kwargs):
+                records.append((method,kwargs.get('timeout',3)))
+                clock.return_value += .05
+                if method == 'InFlightWorkflowStatus':
+                    return {'current_none':{}}
+                if board == 'navigator':
+                    return {'value':{'state':'NAVIGATION_STATE_STOPPED'}}
+                self.fail('health checks continued after the deadline')
+            self.rpc.call.side_effect = delayed
+            out = self.backend.call('chassis.drive',dict(self.target,expires_mono_ms=321100))
+            self.assertTrue(out['expired'])
+        self.assertEqual(['InFlightWorkflowStatus','GetStatus'],[name for name,_ in records])
+        self.assertAlmostEqual(.100,records[0][1],places=3)
+        self.assertAlmostEqual(.050,records[1][1],places=3)
+
+    def test_checks_share_one_budget_and_expiry_stops_further_rpcs(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        rpc = self.rpc.call.side_effect
+        seen=[]
+        with patch('native_backend.time.monotonic',return_value=121.) as clock:
+            def delayed(board,service,method,*args,**kwargs):
+                seen.append((method,kwargs.get('timeout',3)))
+                clock.return_value += .041
+                return rpc(board,service,method,*args,**kwargs)
+            self.rpc.call.side_effect = delayed
+            out = self.backend.call('chassis.drive',dict(self.target,expires_mono_ms=121100))
+            self.assertFalse(self.actions)
+            self.assertTrue(out['expired'])
+            self.assertEqual(['ObserveStatus','GetStatus'],[name for name,_ in seen])
+            self.assertAlmostEqual(.1,seen[0][1],places=3)
+            self.assertAlmostEqual(.059,seen[1][1],places=3)
+
+    def test_waiting_stop_prevents_drive_after_preflight(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        original = self.rpc.call.side_effect
+        checking,release = threading.Event(),threading.Event()
+        def delayed(board,service,method,*args,**kwargs):
+            if method=='GetBatteryStatus':
+                checking.set()
+                release.wait(1)
+            if method=='Stop':
+                threading.Timer(.01,self.sample).start()
+            return original(board,service,method,*args,**kwargs)
+        self.rpc.call.side_effect = delayed
+        result = []
+        drive = threading.Thread(target=lambda:result.append(self.backend.call('chassis.drive',self.target)))
+        drive.start()
+        try:
+            self.assertTrue(checking.wait(1))
+            # Model a stop arriving while the reader's chassis lock is busy.
+            threading.Timer(.025,release.set).start()
+            self.backend.call('chassis.stop',dict(servo_id=15,write_seq=2))
+        finally:
+            release.set()
+            drive.join(1)
+        self.assertFalse(self.actions)
+        self.assertEqual([{'accepted':False,'cancelled':True}],result)
+        self.assertTrue(self.backend.call('chassis.drive',dict(self.target,write_seq=3))['accepted'])
+
+    def test_each_drive_refreshes_health_with_a_decreasing_timeout(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        self.rpc.reset_mock()
+        for seq in (1,2):
+            self.backend.call('chassis.drive',dict(self.target,write_seq=seq))
+        calls = self.rpc.call.call_args_list
+        self.assertEqual(['ObserveStatus','GetStatus','GetBatteryStatus','Drive']*2,
+                         [call.args[2] for call in calls])
+        for start in (0,4):
+            timeouts=[c.kwargs.get('timeout',3) for c in calls[start:start+4]]
+            self.assertEqual(sorted(timeouts,reverse=True),timeouts)
+            self.assertLessEqual(timeouts[0],.2)
+            self.assertGreater(timeouts[-1],0)
 
     def test_recheck_before_drive_and_watchdog_in_nanoseconds(self):
         self.sample()

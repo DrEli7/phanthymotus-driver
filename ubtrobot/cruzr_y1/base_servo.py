@@ -66,9 +66,12 @@ class BaseServoPlugin:
         self.worker,self.gate,self.ros2,self.namespace=worker,gate,ros2,namespace
         # Control paths must not inherit the general 50-second camera/skill
         # timeout. Custom transports in offline tests retain their fake worker.
+        self.cancel_worker = None
+        self.inflight = None
+        self.zero_during_drive = False
         if isinstance(worker, WorkerClient):
-            transport = None if worker._transport == worker._http_transport else worker._transport
-            self.worker = WorkerClient(worker.base_url, timeout_s=1., transport=transport)
+            self.worker = worker.clone(timeout_s=1.)
+            self.cancel_worker = worker.clone(timeout_s=.05)
         self.io_lock = threading.Lock()
         self.hold_pending = False
         self.brake_error = None
@@ -299,6 +302,7 @@ class BaseServoPlugin:
 
     def _receive(self, message, sink):
         receipt, receipt_wall = time.monotonic(), time.time()*1000
+        pending = None
         try:
             raw = json.loads(message.data) if isinstance(message.data, str) and len(message.data) <= 65536 else None
         except (ValueError, RecursionError):
@@ -325,6 +329,9 @@ class BaseServoPlugin:
                     self._submit(raw, receipt, receipt_wall, early_cancel=not self._due())
                     if self.applied > passed:
                         self.inbox = None
+                        if self.hold_pending and self.inflight and not self.zero_during_drive:
+                            self.zero_during_drive = True
+                            pending = self.inflight
                 else:
                     if self.inbox:
                         previous = self.inbox[0]
@@ -332,6 +339,7 @@ class BaseServoPlugin:
                             self._reject('out_of_order_pending_seq')
                             return
                     self.inbox = (raw, receipt, receipt_wall)
+        self._cancel_pending(pending)
 
     def _tick(self):
         command = None
@@ -377,25 +385,41 @@ class BaseServoPlugin:
                     self.hardware_active = True
                     self.stop_confirmed = False
                     self.drive_deadline = now + min(self.watchdog_ms, expiry-wall)
+                    # The configured hardware watchdog starts on delivery.
+                    # Reserving just 20 ms for all checks and transport would
+                    # make a legal 20 ms watchdog impossible to use.
+                    drive_expiry = min(deadline,now+100)
+                    self.inflight = (self.servo_id,self.write_seq+1)
                     self.last_drive = {'seq':self.last_seq, 'source':self.source, 'values':values,
                                        'expires_wall_ms':expiry, 'accepted':None}
                 reply = self._write('chassis.drive', vx=values[0], vy=values[1], wz=values[5],
                                     watchdog_ms=self.watchdog_ms, expires_wall_ms=expiry,
-                                    expires_mono_ms=deadline)
+                                    expires_mono_ms=drive_expiry)
                 with self.lock:
                     self.last_drive['accepted'] = reply.get('accepted') is True
                     if reply.get('accepted') is not True:
                         self._hold()
+                        if reply.get('cancelled') and self.zero_during_drive:
+                            # Keep the accepted zero frame in info.last. The
+                            # earlier drive's cancellation belongs to last_drive.
+                            self.last_drive['cancelled'] = True
+                            return
+                        if reply.get('cancelled') and self.event.is_set():
+                            self._reject('drive_cancelled')
+                            return
                         self._reject('drive_expired' if reply.get('expired') else 'drive_not_accepted')
                         raise RuntimeError(self.last['reason'])
                     self.accepted += 1
                     self.measured = reply.get('measured')
             finally:
                 try:
-                    # A pause/stop waiter can time out while Drive owns this
-                    # lane. The loop exits on event, so finish the first brake
-                    # here, before any waiting writer can take the lane.
-                    if self.event.is_set():
+                    with self.lock:
+                        brake = self.zero_during_drive or self.event.is_set()
+                        self.zero_during_drive = False
+                        self.inflight = None
+                    # Zero can arrive while a drive is already in the firmware.
+                    # Finish the first brake here, before releasing the lane.
+                    if brake:
                         self._brake_while_owned()
                 finally:
                     self.io_lock.release()
@@ -508,6 +532,22 @@ class BaseServoPlugin:
                 'output':self.output,'owner':self.gate.owner,'hardware_active':self.hardware_active,
                 'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed})
 
+    def _cancel_pending(self, pending):
+        # Never hold the subscription or control locks during the local RPC.
+        if not pending or not self.cancel_worker:
+            return
+        try:
+            reply = self.cancel_worker.call('chassis.cancel_pending',servo_id=pending[0],write_seq=pending[1])
+            through = reply.get('cancelled_through')
+            if type(through) is not int or through < pending[1]:
+                raise RuntimeError('pending_sequence_not_confirmed')
+        except Exception as exc:
+            # Cancellation never replaces the actual brake. Don't overwrite
+            # a later session's telemetry with an old notification failure.
+            with self.lock:
+                if self.inflight == pending:
+                    self._reject('cancel_unconfirmed: '+str(exc))
+
     def dispatch(self, action, args):
         if action in ('info', 'read'):
             return self._info()
@@ -522,6 +562,8 @@ class BaseServoPlugin:
                 self.stopping += 1
                 self.generation += 1
             generation = self.generation
+            pending = self.inflight if halt else None
+        self._cancel_pending(pending)
         with self.lifecycle:
             try:
                 if halt:
