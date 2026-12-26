@@ -1668,3 +1668,27 @@ def test_preset_action_from_whole_body_walking_returns_to_walking_first(monkeypa
     prepared = plugin._prepare_workmode(2, "wave")
     assert prepared["state"] == "completed" and prepared["workmode"] == 2
     assert [step["command"] for step in prepared["steps"]] == ["WALK"]
+
+
+def test_failed_servo_zero_blocks_explicit_move_but_not_manual_stop(monkeypatch):
+    device, _ = _load_device(monkeypatch)
+    from loco_servo import LocoServoPlugin
+
+    ctrl = FakeHighCtrl()
+    loco = device.LocoPlugin({}, 'robot', None, ctrl)
+    servo = LocoServoPlugin({"dry_run": False}, '', None, ctrl, loco)
+    servo._running = True
+    calls = []
+    def fail_zero(*args):
+        calls.append(args)
+        raise RuntimeError("servo stop unavailable")
+    monkeypatch.setattr(loco, "publish_velocity", fail_zero)
+    monkeypatch.setattr(loco, "_do_move", lambda *_: pytest.fail("motion while stop unconfirmed"))
+    monkeypatch.setattr(loco, "_stop_move", lambda: {"state": "stopped"})
+    for _ in range(2):
+        result = loco.dispatch("move", {"_tool_name": "loco", "vx": .1})
+        assert result["state"] == "error" and not result["command_sent"]
+        assert "stop unavailable" in result["error"]
+    assert calls == [(0., 0., 0.)]
+    assert loco.dispatch("stop_move", {"_tool_name": "loco"})["state"] == "stopped"
+    assert servo._info()["output_fault"]

@@ -170,3 +170,21 @@ def test_existing_bumi_plugin_loading_is_unchanged(bundle_module):
     assert [tool["name"] for tool in bundle.get_all_tools()] == [
         "loco", "loco_servo", "speaker"]
 
+
+@pytest.mark.parametrize("section", [
+    None, {}, {"dry_run": True}, {"dry_run": False, "require_standing": False}, "packaged",
+])
+def test_navi_default_and_legacy_registration_is_inert(bundle_module, section):
+    import yaml
+
+    if section == "packaged":
+        section = yaml.safe_load((BUMI / "config.yaml").read_text())["plugins"]["loco_servo"]
+    cfg = {"plugins": {} if section is None else {"loco_servo": section}}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), None)
+    assert [t["name"] for t in bundle.get_all_tools()] == ["loco_servo"]
+    bundle.start_all()
+    info = bundle.dispatch("loco_servo", {"action": "info"})
+    assert info["state"] == "idle" and info["dry_run"] is True
+    assert info["require_standing"] is True
+    assert info["topic_in"] == [] and info["published"] == 0
+

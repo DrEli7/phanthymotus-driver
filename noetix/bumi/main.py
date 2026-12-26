@@ -148,11 +148,14 @@ class BumiDeviceBundle:
             self._plugins.append(loco_plugin)
             print("[bundle] LocoPlugin loaded")
 
-        if (plugins_cfg.get("loco_servo", {}).get("enabled", False)
-                and high_ctrl is not None):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if servo_cfg.get("enabled", True) is True and high_ctrl is not None:
             from loco_servo import LocoServoPlugin
+            if "enabled" not in servo_cfg:
+                # This legacy mount did not previously enable the card.
+                servo_cfg = {**servo_cfg, "dry_run": True, "require_standing": True}
             self._plugins.append(LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, executor, high_ctrl,
+                servo_cfg, namespace, executor, high_ctrl,
                 # When the call-shaped card is enabled, both paths share its
                 # lock/rate limiter and explicit actions preempt the stream.
                 loco_plugin=loco_plugin,

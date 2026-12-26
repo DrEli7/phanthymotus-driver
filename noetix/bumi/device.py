@@ -398,6 +398,10 @@ class StatePlugin:
 
 # ── LocoPlugin (actuator, multi-tool) ────────────────────────────────────────
 
+class _ServoHandoffError(RuntimeError):
+    """A new motion cannot take over a failed servo brake."""
+
+
 class LocoPlugin:
     PREFIX = "loco"
 
@@ -486,12 +490,22 @@ class LocoPlugin:
         """
         if self._servo is None:
             return False
-        return bool(self._servo.pause_for_explicit_command(reason))
+        preempted = bool(self._servo.pause_for_explicit_command(reason))
+        if reason != "loco.stop" and not reason.endswith(".stop_move"):
+            self._check_servo_handoff()
+        return preempted
+
+    def _check_servo_handoff(self):
+        check = getattr(self._servo, "handoff_problem", None)
+        problem = check() if check else ""
+        if problem:
+            raise _ServoHandoffError(problem)
 
     def _set_servo_velocity_owner(self, owned: bool) -> None:
         """Transfer the shared velocity publisher after/before loco.move."""
         if self._servo is not None:
-            self._servo.set_explicit_velocity_owner(owned)
+            if self._servo.set_explicit_velocity_owner(owned) is False and owned:
+                self._check_servo_handoff()
 
     def get_tools(self) -> list:
         return [
@@ -792,6 +806,8 @@ class LocoPlugin:
             if preempted and isinstance(result, dict):
                 result["preempted_loco_servo"] = True
             return result
+        except _ServoHandoffError as exc:
+            return {"state": "error", "command_sent": False, "error": str(exc)}
         finally:
             if body_action:
                 with self._rotate_lock:
