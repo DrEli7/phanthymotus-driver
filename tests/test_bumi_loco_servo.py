@@ -461,7 +461,8 @@ def test_resume_after_explicit_preemption_rechecks_workmode():
     high_ctrl.mode = 30
     assert card.pause_for_explicit_command("stand_up_lie_prone") is True
     assert card.dispatch("resume", {})["state"] == "running"
-    _stream_submit(card, _command([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], seq=2), sink)
+    fresh = int(time.time() * 1000) + 1
+    _stream_submit(card, _command([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], seq=2, stamp_ms=fresh), sink)
 
     assert high_ctrl.mode_reads == 2
     assert card._last_command["verdict"] == "REJECTED"
@@ -774,8 +775,9 @@ def test_the_card_declares_a_control_velocity_input():
 def test_start_and_stop_are_not_offered_to_the_llm():
     """`start` needs an input topic the model does not have, so a model that
     stopped this card could not start it again."""
-    params = _card().get_tool()["inputSchema"]["x-action-params"]
-    assert set(params) == {"pause", "resume"}
+    schema = _card().get_tool()["inputSchema"]
+    assert set(schema["x-action-params"]) == {"pause", "info"}
+    assert {"start", "stop", "resume", "config"} <= set(schema["properties"]["action"]["enum"])
 
 
 def test_explicit_pause_serializes_with_inflight_dds_command():
@@ -998,13 +1000,13 @@ def test_navi_dry_run_config_and_resume_do_not_replay_queued_frames(navi_stream)
     assert any(card._target) and not card._loco.published
     assert card.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
     assert not any(card._target)
-    assert _deliver(card, twist, 2)["verdict"] == "DROPPED"
+    assert _deliver(card, twist, 2)["verdict"] == "REJECTED"
     clock[0] += 10
     _deliver(card, twist, 2)
     assert card._target[0] == pytest.approx(.25/.55)
     assert card.dispatch("pause", {})["state"] == "paused"
     assert card.dispatch("resume", {})["state"] == "running"
-    assert _deliver(card, twist, 3)["verdict"] == "DROPPED"
+    assert _deliver(card, twist, 3)["verdict"] == "REJECTED"
     assert card._loco.published[-1] == (0, 0, 0)
 
 
@@ -1220,3 +1222,254 @@ def test_navi_head_or_wrong_frame_never_drives_chassis(navi_stream, fields):
     assert _deliver(card, twist, 2, **fields)["verdict"] == "REJECTED"
     assert len(card._loco.published) == 2 and card._loco.published[-1] == (0, 0, 0)
     assert _deliver(card, twist, 2)["verdict"] == "APPLIED"
+
+
+@pytest.mark.parametrize("field", [
+    {"frame_id": "map"}, {"format": "control/head_velocity"}, {"mode": "position"},
+    {"joint_names": ["wz"] * 6}, {"units": {"linear": "mm/s"}},
+    {"units": {"angular": "degrees/s"}}, {"units": {"time": "ms"}},
+    {"units": ["m/s"]}, {"units": None}, {"dof": 2},
+])
+@pytest.mark.parametrize("echo", [False, True])
+def test_bumi_rejects_conflicting_metadata_before_mode_read(navi_stream, field, echo):
+    card, _ = navi_stream
+    fields = {"control_interface": field} if echo else field
+    twist = [0, 0, 0, 0, 0, .1]
+    assert _deliver(card, twist, **fields)["verdict"] == "REJECTED"
+    assert not card._loco.published and not card._high_ctrl.mode_reads
+    desc = card._info()["control_interface"]
+    result = _deliver(card, twist, control_interface=desc, units=desc["units"], frame_id="base_link")
+    assert result["verdict"] == "APPLIED" and card._loco.published[-1][2] > 0
+
+
+@pytest.mark.parametrize("source", ["other_head", "mcp__actucore__different_head", " navi_head "])
+def test_bumi_head_channel_is_independent_of_policy_name(navi_stream, source):
+    card, _ = navi_stream
+    assert _deliver(card, [0, 0, 0, 0, 0, .1], source=source)["verdict"] == "REJECTED"
+    assert not card._loco.published and not card._high_ctrl.mode_reads
+
+
+def test_bumi_clock_skew_uses_timestamps_even_if_sink_reason_changes(navi_stream, monkeypatch, capsys):
+    card, clock = navi_stream
+    validate = card._sink.validate
+    def reworded(*args, **kwargs):
+        outcome = validate(*args, **kwargs)
+        if outcome is not None:
+            outcome.reason = "bad stamp"
+        return outcome
+    monkeypatch.setattr(card._sink, "validate", reworded)
+    for seq in range(1, 21):
+        twist = [.1, 0, 0, 0, 0, 0]
+        assert _deliver(card, twist, seq, stamp_ms=clock[0] + 1)["verdict"] == "REJECTED"
+        assert _deliver(card, twist, seq)["verdict"] == "APPLIED"
+    info = card._info()
+    assert info["clock_rejections"] == 20
+    assert info["last_clock_rejection"] == {"driver_ms": clock[0], "lead_ms": {"stamp_ms": 1}}
+    logs = capsys.readouterr().out
+    assert "stamp_ms" in logs and len(logs.splitlines()) < 10
+
+
+@pytest.mark.parametrize("reason", ["pause", "zero", "stop", "config", "explicit"])
+@pytest.mark.parametrize("path", ["input", "repeat"])
+def test_bumi_slow_posture_never_blocks_brake_or_replays_after_it(navi_stream, monkeypatch, path, reason):
+    card, clock = navi_stream
+    twist = [.2, 0, 0, 0, 0, 0]
+    _deliver(card, twist)
+    assert card._loco.published[-1][0] > 0
+    reading, release, braked = (threading.Event() for _ in range(3))
+    def slow_mode():
+        reading.set()
+        release.wait(3)
+        return loco_servo.WALKING_MODE
+    monkeypatch.setattr(card._high_ctrl, "get_mode", slow_mode)
+    monkeypatch.setattr(card._repeat_stop, "wait", lambda _: card._repeat_stop.set())
+    worker = threading.Thread(target=(lambda: _deliver(card, twist, 2)) if path == "input" else
+                              (lambda: card._repeat_loop(card._repeat_stop)))
+    def brake():
+        if reason == "zero":
+            _deliver(card, [0]*6, 3)
+        elif reason == "explicit":
+            card.pause_for_explicit_command("test")
+        elif reason == "config":
+            card.dispatch("config", {"rotate_only": True})
+        else:
+            card.dispatch(reason, {})
+        braked.set()
+    stopper = threading.Thread(target=brake)
+    worker.start()
+    try:
+        assert reading.wait(1)
+        stopper.start()
+        assert braked.wait(.4), "stop path waited on controller.get_mode"
+        assert card._loco.published[-1] == (0, 0, 0)
+        if reason in ("pause", "explicit"):
+            assert card.dispatch("resume", {})["state"] == "running"
+            clock[0] += 10
+    finally:
+        release.set()
+        worker.join(1)
+        if stopper.ident is not None:
+            stopper.join(1)
+    assert not worker.is_alive() and not stopper.is_alive()
+    assert card._loco.published[1:] == [(0, 0, 0)] and not any(card._target)
+
+
+def test_bumi_rearm_same_ms_rollback_and_replay(navi_stream):
+    card, clock = navi_stream
+    twist = [.1, 0, 0, 0, 0, 0]
+    assert _deliver(card, twist, 5)["verdict"] == "APPLIED"
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert card.dispatch("resume", {})["state"] == "running"
+    assert _deliver(card, twist, 6)["verdict"] == "REJECTED"
+    clock[0] -= 20
+    assert card.dispatch("config", {"rotate_only": True})["ok"]
+    clock[0] += 10
+    assert _deliver(card, twist, 6)["verdict"] == "REJECTED"
+    assert card._high_ctrl.mode_reads == 1
+    clock[0] += 20
+    assert "seq" in _deliver(card, twist, 5)["reason"]
+    assert _deliver(card, [0, 0, 0, 0, 0, .1], 6)["verdict"] == "APPLIED"
+
+
+def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypatch):
+    card = _card(loco=FakeLoco())
+    card._executor = object()
+    card._open = lambda _: object()
+    reading, release, stopped = (threading.Event() for _ in range(3))
+    def slow_repeat_mode():
+        if card._applied:
+            reading.set()
+            release.wait(3)
+        return loco_servo.WALKING_MODE
+    monkeypatch.setattr(card._high_ctrl, "get_mode", slow_repeat_mode)
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    worker = card._repeat_thread
+    reader = card._mode_thread
+    result = []
+    def stop():
+        result.append(card.dispatch("stop", {}))
+        stopped.set()
+    stopper = threading.Thread(target=stop)
+    try:
+        time.sleep(.005)
+        _deliver(card, [.1, 0, 0, 0, 0, 0])
+        assert reading.wait(1)
+        assert card._info()["last"]["verdict"] == "APPLIED"
+        stopper.start()
+        assert stopped.wait(.4) and result == [{"state": "idle"}]
+        assert card._loco.published[-1] == (0, 0, 0) and not card._info()["topic_in"]
+        count = len(card._loco.published)
+        assert card.dispatch("config", {"dry_run": True})["ok"]
+        assert card.dispatch("start", {"input_topic": "/other"})["state"] == "running"
+        assert card._mode_thread is reader and reader.is_alive()
+        release.set()
+        worker.join(1)
+        assert not worker.is_alive() and len(card._loco.published) == count
+    finally:
+        release.set()
+        if stopper.ident is not None:
+            stopper.join(1)
+        card.stop()
+    reader.join(1)
+    assert not reader.is_alive() and card._mode_thread is None
+
+
+def test_bumi_watchdog_brakes_during_hung_refresh_without_another_frame(monkeypatch):
+    card = _card(loco=FakeLoco())
+    card._executor = object()
+    card._open = lambda _: object()
+    reading, release, returned, braked = (threading.Event() for _ in range(4))
+    nonzero = []
+    publish = card._loco.publish_velocity
+    def record(*target):
+        publish(*target)
+        if any(target):
+            nonzero.append(time.monotonic())
+        elif nonzero:
+            braked.set()
+    def mode():
+        if nonzero:
+            reading.set()
+            release.wait(3)
+            returned.set()
+        return loco_servo.WALKING_MODE
+    monkeypatch.setattr(card._high_ctrl, "get_mode", mode)
+    monkeypatch.setattr(card._loco, "publish_velocity", record)
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    try:
+        time.sleep(.005)
+        _deliver(card, [.1, 0, 0, 0, 0, 0], ttl_ms=200)
+        assert reading.wait(1)
+        # No new frame, stop, pause, tick or info call until the brake.
+        assert braked.wait(.6), "watchdog is stranded inside get_mode()"
+        assert not returned.is_set() and not any(card._target)
+        assert card._info()["activity"]["event"] == "watchdog_hold"
+        release.set()
+        assert returned.wait(1)
+        time.sleep(.07)
+        assert len(nonzero) == 1 and card._loco.published[-1] == (0, 0, 0)
+    finally:
+        release.set()
+        card.stop()
+
+
+def test_bumi_serial_ros_callbacks_do_not_queue_zero_behind_slow_mode(monkeypatch):
+    card = _card(loco=FakeLoco())
+    card._executor = object()
+    card._open = lambda _: object()
+    reading, release, zero_done = (threading.Event() for _ in range(3))
+    reads = []
+    def mode():
+        reads.append(threading.current_thread())
+        reading.set()
+        release.wait(3)
+        return loco_servo.WALKING_MODE
+    monkeypatch.setattr(card._high_ctrl, "get_mode", mode)
+    def serial_callbacks():
+        _deliver(card, [.1, 0, 0, 0, 0, 0])
+        if not reading.wait(1):
+            return
+        for seq in range(2, 32):
+            _deliver(card, [.1, 0, 0, 0, 0, 0], seq)
+        _deliver(card, [0] * 6, 32)
+        zero_done.set()
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    time.sleep(.005)
+    executor = threading.Thread(target=serial_callbacks)
+    executor.start()
+    try:
+        assert reading.wait(1)
+        assert zero_done.wait(.4), "the subscription callback waited on get_mode()"
+        assert card._info()["last"]["seq"] == 32 and card._applied == 1
+        assert len(reads) == 1 and reads[0] is not executor
+        release.set()
+        executor.join(1)
+        time.sleep(.07)
+        assert card._applied == 1 and not any(any(v) for v in card._loco.published)
+        assert len(reads) == 1
+    finally:
+        release.set()
+        executor.join(1)
+        card.stop()
+    reads[0].join(1)
+    assert not reads[0].is_alive()
+
+
+def test_bumi_watchdog_start_failure_does_not_orphan_mode_worker(monkeypatch):
+    card = _card(loco=FakeLoco())
+    card._executor = object()
+    card._open = lambda _: object()
+    start = threading.Thread.start
+    readers = []
+    def fail_second_worker(thread):
+        if thread.name == "bumi_loco_servo":
+            raise RuntimeError("watchdog unavailable")
+        readers.append(thread)
+        start(thread)
+    monkeypatch.setattr(threading.Thread, "start", fail_second_worker)
+    result = card.dispatch("start", {"input_topic": "/nav/cmd"})
+    assert result["state"] == "error" and "watchdog unavailable" in result["message"]
+    assert len(readers) == 1
+    readers[0].join(1)
+    assert not readers[0].is_alive() and card._mode_thread is None
+    assert card._sink is card._sub_node is card._repeat_thread is None and not card._loco.published

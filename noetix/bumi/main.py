@@ -362,9 +362,13 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
+                    servo_config = name == "loco_servo" and args.get("action") == "config"
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
+                    elif servo_config and result.get("ok") is not True:
+                        # Core checks JSON-RPC errors before issuing start.
+                        err(-32602, result.get("error", "底盘伺服配置未生效"))
                     else:
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                 else:

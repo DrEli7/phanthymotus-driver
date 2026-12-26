@@ -49,6 +49,7 @@ outranks a running policy, never the other way round.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import threading
@@ -383,13 +384,19 @@ class LocoServoPlugin:
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
+        # One controller reader per card, even across a stop/restart while
+        # the SDK is blocked. Neither the watchdog nor ROS waits for it.
+        self._mode_ready = threading.Condition(self._lock)
+        self._mode_thread = None
+        self._mode_request = None
+        self._mode_busy = False
+        self._motion_generation = 0
         self._sink = None
         self._sub_node = None
         self._input_topic = ""
         self._running = False
         self._stopping = False
-        self._barrier_ms = 0
-        self._validation_ms = 0
+        self._validation_ms = None
         self._last_clock_rejection = None
         self._clock_rejections = 0
         self._output_fault = ""
@@ -453,21 +460,19 @@ class LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "stop", "pause", "resume", "info"]},
+                               "enum": ["start", "stop", "pause", "resume", "info", "config"]},
                     "input_topic": {"type": "string",
                                     "description": "control/velocity 指令流话题"},
                     "input_topics": {"type": "array", "items": {"type": "string"},
                                      "minItems": 1, "maxItems": 1},
                 },
                 "required": ["action"],
-                # `start`/`stop` are absent on purpose: agent-core expands each
-                # entry into an LLM-callable function, and this card's `start`
-                # needs an input topic the model does not have. A model that
-                # stopped it could not start it again.
+                # Core expands these into model-callable functions. Only the
+                # operator can resume motion or change safety settings.
                 "x-action-params": {
                     "pause": {"params": [],
                               "description": "立即停止底盘并保持订阅；resume 可继续"},
-                    "resume": {"params": [], "description": "继续执行"},
+                    "info": {"params": [], "description": "查看底盘速度卡状态"},
                 },
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
@@ -517,7 +522,16 @@ class LocoServoPlugin:
 
     def dispatch(self, action: str, args: dict):
         if action == "config":
-            return self._config(args)
+            with self._lock:
+                result = self._config(args)
+                # Core replays saved config before pause too. If that fails,
+                # the following pause won't reach this driver.
+                if not result["ok"] and self._running and not self._paused:
+                    brake = self._halt(True)
+                    if brake["state"] == "error":
+                        return {"ok": False, "state": "error", "error": brake["message"]}
+                    result["state"] = brake["state"]
+                return result
         if action == "start":
             return self._start(args)
         if action == "stop":
@@ -591,7 +605,7 @@ class LocoServoPlugin:
                     return {"ok": False, "state": "error", "error": self._output_fault}
                 if self._sink is not None:
                     self._sink.rebase([0.] * DOF)
-                self._barrier_ms = max(self._barrier_ms, int(time.time() * 1000))
+                    self._rearm()
                 for key, value in changed.items():
                     setattr(self, f"_{key}", value)
             state = ("error" if self._output_fault else
@@ -605,6 +619,13 @@ class LocoServoPlugin:
         return result
 
     # ── lifecycle ────────────────────────────────────────────────────────────
+
+    def _rearm(self):
+        # ControlSink accepts the lower bound inclusively. Start at the next
+        # Unix millisecond so even same-ms queued frames remain ineligible.
+        self._motion_generation += 1
+        self._mode_request = None
+        self._sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
 
     def start(self):
         """Bundle lifecycle. Deliberately inert.
@@ -696,7 +717,8 @@ class LocoServoPlugin:
                     startup_error = f"重发线程启动失败: {exc}"
                 else:
                     self._sub_node = node
-                    self._barrier_ms = int(time.time() * 1000)
+                    self._rearm()
+                    self._last_command = None
                     self._set_activity("waiting", "started",
                                        "waiting for a valid command")
         if startup_error:
@@ -739,8 +761,8 @@ class LocoServoPlugin:
                 if not self._paused:
                     return {"state": "running", "input": self._input_topic}
             self._paused = bool(halted)
-            if not halted:
-                self._barrier_ms = max(self._barrier_ms, int(time.time() * 1000))
+            if not halted and self._sink is not None:
+                self._rearm()
             # A pause may be caused by a card that changes workmode; clear its
             # displayed status before the next per-command controller read.
             self._invalidate_mode_cache()
@@ -832,7 +854,7 @@ class LocoServoPlugin:
         difference can reach an operator. `calibration` is in the descriptor for
         the same reason.
         """
-        out = dict(self._descriptor_raw)
+        out = copy.deepcopy(self._descriptor_raw)
         if self._dry_run:
             out["dry_run"] = True
         if self._rotate_only:
@@ -865,14 +887,11 @@ class LocoServoPlugin:
         says nothing about whether the wiring is right, and by the time a
         command arrives the robot may well have stood up anyway.
 
-        This reads the controller for **every** streamed command.  A cached
+        This reads the controller for every nonzero streamed command. A cached
         ``walking`` result can outlive an asynchronous fall or protection
         transition; waiting even one policy tick would keep publishing motion
         after the state that authorises it has disappeared.
         """
-        if not self._require_standing:
-            return ""
-
         try:
             mode = self._high_ctrl.get_mode()
             if isinstance(mode, bool) or int(mode) != mode:
@@ -880,19 +899,17 @@ class LocoServoPlugin:
             mode = int(mode)
         except Exception as exc:                              # noqa: BLE001
             # Acting on a failed read is how a "safe" call becomes a fall.
-            self._posture_problem_text = f"读不到 workmode（{exc}）"
+            return f"读不到 workmode（{exc}）"
         else:
             if mode == PROTECTION_MODE:
-                self._posture_problem_text = (
+                return (
                     "机器人处于保护模式（workmode=26），不执行速度指令。"
                     "请把它平放、面朝上，再用 stand_up_lie_prone 的 stand_up 起身")
             elif mode != WALKING_MODE:
-                self._posture_problem_text = (
+                return (
                     f"机器人当前 workmode={mode}，不是 walking({WALKING_MODE})，"
                     "不执行速度指令。请先用 stand_up_lie_prone 的 stand_up 让它站起来")
-            else:
-                self._posture_problem_text = ""
-        return self._posture_problem_text
+        return ""
 
     def handoff_problem(self) -> str:
         """Only a confirmed brake permits a new explicit motion."""
@@ -970,9 +987,22 @@ class LocoServoPlugin:
         return self._validation_ms
 
     def _report_clock_skew(self, command):
-        leads = {key: command[key] - self._validation_ms
-                 for key in ("stamp_ms", "obs_stamp_ms")
-                 if command[key] > self._validation_ms}
+        # Diagnostics depend on the sample used for this validation, never
+        # on wording in an Outcome or on a previous packet's clock sample.
+        if self._validation_ms is None or not isinstance(command, dict):
+            return
+        leads = {}
+        for key in ("stamp_ms", "obs_stamp_ms"):
+            stamp = command.get(key)
+            try:
+                if type(stamp) not in (int, float) or not math.isfinite(stamp):
+                    return
+            except OverflowError:
+                return
+            if stamp > self._validation_ms + FUTURE_TOLERANCE_MS:
+                leads[key] = stamp - self._validation_ms
+        if not leads:
+            return
         self._clock_rejections += 1
         self._last_clock_rejection = {"driver_ms": self._validation_ms, "lead_ms": leads}
         reason = f"时间戳超前（毫秒）{leads}，请核对 Navi、观测源与驱动的系统时间"
@@ -989,40 +1019,80 @@ class LocoServoPlugin:
             if (sink is None or self._paused or self._output_fault
                     or (node is not None and node is not self._sub_node)):
                 return
+            self._validation_ms = None
+            if isinstance(sink, ControlSink):
+                invalid = sink.validate(command, record_rejection=True)
+                if invalid is None:
+                    invalid = self._contract_problem(command)
+                if invalid is not None:
+                    self._tick_watchdog(sink)
+                    self._record_outcome(invalid, command)
+                    return
+            # A valid zero must still win arbitration, but never waits on a
+            # DDS workmode query. It invalidates all outstanding mode reads.
+            if not self._require_standing or not any(command["values"]):
+                self._record_outcome(self._submit(sink, command), command)
+                return
+            if isinstance(sink, ControlSink):
+                # Brake any previous expired lease before queuing work. A
+                # brake while a read is in progress revokes that read.
+                self._tick_watchdog(sink)
+                if self._output_fault:
+                    self._record_outcome(Outcome(Verdict.REJECTED, self._output_fault), command)
+                    return
+            generation = self._motion_generation
+            if self._queue_mode_read(generation, sink, command):
+                return
+        self._check_mode(generation, sink, command)
 
-            resuming = self._activity.get("state") in (
-                "holding", "stood_down"
-            )
-
-            outcome = self._submit(sink, command)
-            if outcome.verdict is Verdict.REJECTED and any(self._target):
+    def _record_outcome(self, outcome, command):
+        if outcome.verdict is Verdict.REJECTED:
+            if any(self._target):
                 self._hold()
-            if (outcome.verdict is Verdict.REJECTED and
-                    outcome.reason == "command or observation timestamp is in the future"):
-                self._report_clock_skew(command)
+            else:
+                # Also revoke a pending mode read for the first nonzero
+                # command, before there is any published target to brake.
+                self._motion_generation += 1
+            self._report_clock_skew(command)
+        event = None
+        if outcome.applied:
+            resumed = self._activity["state"] in ("holding", "stood_down")
+            event = "resumed" if resumed else "command"
+            self._set_activity("running", event, "fresh valid command resumed motion"
+                               if resumed else "valid command accepted")
+        self._last_command = {"verdict": outcome.verdict.name, "reason": outcome.reason,
+                              "activity_event": event, "at": time.time()}
+        if isinstance(command, dict):
+            if isinstance(command.get("source"), str):
+                self._last_command["source"] = command["source"]
+            if type(command.get("seq")) is int:
+                self._last_command["seq"] = command["seq"]
 
-            if outcome is not None and getattr(outcome, "verdict", None) is not None:
-                resumed = bool(getattr(outcome, "applied", False) and resuming)
-                event = "resumed" if resumed else "command"
-
-                if getattr(outcome, "applied", False):
-                    self._set_activity(
-                        "running",
-                        event,
-                        "fresh valid command resumed motion"
-                        if resumed else "valid command accepted",
-                    )
-
-                self._last_command = {
-                    "verdict": str(
-                        getattr(outcome.verdict, "name", outcome.verdict)
-                    ),
-                    "reason": getattr(outcome, "reason", ""),
-                    "activity_event": (
-                        event if getattr(outcome, "applied", False) else None
-                    ),
-                    "at": time.time(),
-                }
+    def _contract_problem(self, command):
+        # A ROS String publisher can bypass the canvas format negotiation.
+        # Core's head channel uses the same twist schema as a chassis command.
+        if command["source"].strip().casefold().endswith("_head"):
+            return Outcome(Verdict.REJECTED, "头部指令不能接到底盘，请连接底盘速度输出")
+        interface = command.get("control_interface", {})
+        if not isinstance(interface, dict):
+            return Outcome(Verdict.REJECTED, "control_interface 必须为接口描述")
+        # ControlSink checks the top-level schema, mode and dof. The optional
+        # echo must agree as well. Never infer an axis conversion or rescale.
+        for key, expected in (("mode", self._descriptor.mode), ("dof", DOF),
+                              ("control_interface", "motus.control/1"), ("schema", "motus.control/1")):
+            if key in interface and interface[key] != expected:
+                return Outcome(Verdict.REJECTED, f"接口描述要求 {key}={expected}")
+        units = self._descriptor_raw["units"]
+        for fields in (command, interface):
+            for key, expected in (("frame", self._descriptor.frame), ("frame_id", self._descriptor.frame),
+                                  ("joint_names", AXIS_NAMES), ("format", "control/velocity")):
+                if key in fields and fields[key] != expected:
+                    return Outcome(Verdict.REJECTED, f"底盘速度要求 {key}={expected}")
+            supplied = fields.get("units", units)
+            if (not isinstance(supplied, dict) or not supplied
+                    or any(key not in units or value != units[key] for key, value in supplied.items())):
+                return Outcome(Verdict.REJECTED, "底盘速度单位必须为 m/s、rad/s 和 s")
+        return None
 
     def _invalidate_mode_cache(self):
         """Clear the displayed posture status after an explicit mode change.
@@ -1045,36 +1115,11 @@ class LocoServoPlugin:
         return Outcome(Verdict.REJECTED, posture)
 
     def _submit(self, sink: ControlSink, command: dict) -> Outcome:
-        """Apply posture gating before `ControlSink.submit` records success."""
-        if isinstance(sink, ControlSink):
-            # Reject malformed, stale or out-of-range inputs before a DDS
-            # mode read. submit() checks again after that read, including age.
-            invalid = sink.validate(command, record_rejection=True)
-            if invalid is not None:
-                self._tick_watchdog(sink)
-                return invalid
-            # Navi's head output uses the same six-axis twist schema. A
-            # miswired yaw-only head command must not rotate the chassis.
-            if command["source"].strip() in ("navi_head", "mcp__actucore__navi_head"):
-                return Outcome(Verdict.REJECTED, "头部指令不能接到底盘，请连接 Navi 的 cmd 输出")
-            # Stock Navi omits frame on most packets. Reject any explicitly
-            # conflicting frame, including the periodic descriptor echo.
-            for fields in (command, command.get("control_interface")):
-                if isinstance(fields, dict) and fields.get("frame", "base_link") != "base_link":
-                    return Outcome(Verdict.REJECTED, "底盘速度指令必须使用 base_link 坐标系")
-        posture = self._posture_problem()
-        if posture:
-            return self._refuse_posture(posture)
-        # A frame can arrive between the deadline and the next 50 Hz tick.
-        # Brake first, retaining the sink's arbitration and replay history.
+        """Recheck expiry after any posture read and before accepting new motion."""
         if isinstance(sink, ControlSink):
             self._tick_watchdog(sink)
             if self._output_fault:
                 return Outcome(Verdict.REJECTED, self._output_fault)
-        if isinstance(command, dict):
-            stamp = command.get("stamp_ms")
-            if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
-                return Outcome(Verdict.DROPPED, "command predates start/resume/config")
         try:
             outcome = sink.submit(command)
         except _OutputError as exc:
@@ -1088,57 +1133,139 @@ class LocoServoPlugin:
 
     def _start_repeat(self):
         # A restart must not wake a previous worker after a timed-out join.
-        self._repeat_stop = threading.Event()
-        thread = threading.Thread(target=self._repeat_loop, args=(self._repeat_stop,), daemon=True,
-                                  name="bumi_loco_servo")
-        self._repeat_thread = thread
-        thread.start()
+        with self._mode_ready:
+            self._repeat_stop = threading.Event()
+            self._mode_request = None
+            try:
+                if self._mode_thread is None:
+                    reader = threading.Thread(target=self._mode_loop, daemon=True, name="bumi_workmode")
+                    reader.start()
+                    self._mode_thread = reader
+                thread = threading.Thread(target=self._repeat_loop, args=(self._repeat_stop,), daemon=True,
+                                          name="bumi_loco_servo")
+                thread.start()
+                self._repeat_thread = thread
+            except Exception:
+                self._repeat_stop.set()
+                self._mode_ready.notify_all()
+                raise
 
     def _stop_repeat(self):
-        self._repeat_stop.set()
-        thread = self._repeat_thread
-        self._repeat_thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=1.0)
+        with self._mode_ready:
+            self._repeat_stop.set()
+            self._motion_generation += 1
+            self._mode_request = None
+            self._mode_ready.notify_all()
+            workers = (self._repeat_thread, self._mode_thread)
+            self._repeat_thread = None
+        for thread in workers:
+            if thread is not None and thread is not threading.current_thread():
+                # A hung SDK read is not cancellable. Keep its slot reserved
+                # until it returns rather than spawning another on restart.
+                thread.join(timeout=0.05)
 
     def _repeat_loop(self, stop):
         """Refresh the target and watchdog, serialized with preemption."""
         period = 1.0 / REPEAT_HZ
         while not stop.is_set():
-            with self._lock:
-                if stop.is_set():
-                    break
-                self._repeat_once()
+            self._repeat_once(stop)
             stop.wait(period)
 
-    def _repeat_once(self):
-        if self._paused:
-            self._publish_zero()
-            return
-        holds = self._holds
-        if self._sink is not None:
-            self._tick_watchdog(self._sink)
-        if self._dry_run or self._holds != holds:
-            return  # The watchdog already sent this tick's brake.
-        if any(self._target):
-            # As in loco.move, verify each live nonzero refresh, up to 50 Hz.
-            # Never reuse an earlier walking mode across a posture change.
-            posture = self._posture_problem()
-            if posture:
-                self._refuse_posture(posture)
+    def _repeat_once(self, stop):
+        with self._lock:
+            if stop.is_set():
                 return
+            if self._paused:
+                self._publish_zero()
+                return
+            holds = self._holds
             if self._sink is not None:
-                self._tick_watchdog(self._sink)  # DDS may have consumed the lease.
-                if self._holds != holds:
+                self._tick_watchdog(self._sink)
+            if self._dry_run or self._holds != holds:
+                return  # The watchdog already sent this tick's brake.
+            if not self._require_standing or not any(self._target):
+                self._publish(*self._target)
+                return
+            generation = self._motion_generation
+
+            sink = self._sink
+            if self._queue_mode_read(generation, sink, None):
+                return
+        self._check_mode(generation, sink, None)
+
+    def _queue_mode_read(self, generation, sink, command):
+        """Called under the velocity lock; one in flight and at most one pending."""
+        if self._mode_thread is None:
+            return False  # Synchronous callers without a background loop.
+        # Never accumulate periodic work, and never displace an input with
+        # a refresh. Pending ROS frames follow the subscription's depth of 1.
+        if command is not None or (not self._mode_busy and self._mode_request is None):
+            self._mode_request = (generation, sink, command)
+            self._mode_ready.notify()
+        return True
+
+    def _mode_loop(self):
+        while True:
+            with self._mode_ready:
+                self._mode_ready.wait_for(lambda: self._repeat_stop.is_set() or self._mode_request is not None)
+                if self._repeat_stop.is_set():
+                    self._mode_thread = None
                     return
-        self._publish(*self._target)
+                request, self._mode_request = self._mode_request, None
+                if request[0] != self._motion_generation or self._paused or self._output_fault:
+                    continue
+                self._mode_busy = True
+            try:
+                self._check_mode(*request)
+            except Exception as exc:
+                # Do not leave a live subscription with a dead mode worker.
+                with self._lock:
+                    if request[0] == self._motion_generation and request[1] is self._sink:
+                        self._paused = True
+                        self._hold()
+                        self._last_command = {"verdict": "REJECTED", "reason": str(exc), "at": time.time()}
+            finally:
+                with self._lock:
+                    self._mode_busy = False
+
+    def _check_mode(self, generation, sink, command):
+        posture = self._posture_problem()
+        with self._lock:
+            if (generation != self._motion_generation or self._sink is not sink
+                    or self._paused or self._output_fault):
+                return
+            self._posture_problem_text = posture
+            if posture:
+                outcome = self._refuse_posture(posture)
+                if command is not None:
+                    self._validation_ms = None
+                    self._record_outcome(outcome, command)
+                return
+            if isinstance(sink, ControlSink):
+                # A read can finish between the deadline and the next tick.
+                # tick clears a consumed deadline and rate-limits strikes.
+                self._tick_watchdog(sink)
+                if generation != self._motion_generation:
+                    return
+            if self._mode_request is not None:
+                return  # A newer input needs its own posture check.
+            if command is None:
+                if not self._dry_run:
+                    self._publish(*self._target)
+            else:
+                self._validation_ms = None
+                self._record_outcome(self._submit(sink, command), command)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):
         """Expose control safety transitions through the card's info state."""
         with self._lock:
             previous = self._activity.get("state")
+            previous_event = self._activity.get("event")
             self._activity = {"state": state, "event": event,
                               "reason": reason, "at": time.time()}
+        if event == "clock_skew" or (previous_event == "clock_skew" and event == "resumed"):
+            if self._clock_rejections > 1 and self._clock_rejections % 100:
+                return
         if previous != state or event == "resumed":
             print(f"[loco_servo] activity {previous or 'none'} -> {state}: {reason}",
                   flush=True)
@@ -1211,6 +1338,8 @@ class LocoServoPlugin:
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
 
         with self._lock:
+            self._motion_generation += 1
+            self._mode_request = None
             if self._rotate_only and (vx or vy):
                 if self._suppressed == 0:
                     print(
@@ -1247,6 +1376,8 @@ class LocoServoPlugin:
     def _hold(self, *_args, retry_fault=False):
         """Clear and publish zero atomically with the command path."""
         with self._lock:
+            self._motion_generation += 1
+            self._mode_request = None
             self._holds += 1
             self._target = (0.0, 0.0, 0.0)
             self._last_dry_run_target = None

@@ -196,3 +196,73 @@ def test_loco_servo_reports_invalid_enabled_and_stays_disabled(bundle_module, ca
     assert bundle.get_all_tools() == []
     assert "loco_servo.enabled" in capsys.readouterr().out
 
+
+def test_bumi_mcp_config_replay_start_pause_and_stop(bundle_module, monkeypatch):
+    import io
+    import json
+    import time
+    cfg = {"plugins": {"loco": {"enabled": True},
+                       "loco_servo": {"dry_run": False, "require_standing": False}}}
+    controller = FakeHighCtrl()
+    controller.get_mode = lambda: 2
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), controller, None)
+    monkeypatch.setattr(bundle_module, "_bundle", bundle)
+    card = bundle._plugins[-1]
+    sent = []
+    card._loco.publish_velocity = lambda *v: sent.append(v)
+    card._open = lambda _: object()
+    card._start_repeat = lambda: None
+    wall = [10000]
+    monkeypatch.setattr(time, "time", lambda: wall[0] / 1000)
+
+    def rpc(action, **extra):
+        # Exercise the real tools/call handler with an in-memory HTTP body.
+        raw = json.dumps({"jsonrpc": "2.0", "id": 71, "method": "tools/call",
+                          "params": {"name": "loco_servo", "arguments": {"action": action, **extra}}}).encode()
+        handler = object.__new__(bundle_module.make_handler())
+        handler.path, handler.rfile = "/mcp", io.BytesIO(raw)
+        handler.headers = {"Content-Length": str(len(raw))}
+        replies = []
+        handler._send = lambda status, body: replies.append((status, json.loads(body)))
+        handler.do_POST()
+        status, reply = replies[0]
+        assert status == 200 and reply["id"] == 71
+        return reply if "error" in reply else json.loads(reply["result"]["content"][0]["text"])
+
+    def frame(seq):
+        wall[0] += 10
+        body = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
+                "source": "mcp__actucore__navi", "stamp_ms": wall[0], "obs_stamp_ms": wall[0],
+                "ttl_ms": 200, "priority": 50, "seq": seq, "values": [.2, 0, 0, 0, 0, .1]}
+        card._on_message(types.SimpleNamespace(data=json.dumps(body)), card._sub_node)
+    try:
+        assert rpc("info")["dry_run"] and rpc("info")["require_standing"]
+        assert rpc("start", input_topic="/nav/cmd", instance_id="body")["dry_run"]
+        frame(1)
+        assert not sent and rpc("info")["applied"] == 1
+        assert rpc("stop")["state"] == "idle"
+        # Core aborts start only for an actual JSON-RPC error, not a text
+        # result containing ok=false. An old saved row cannot enable motion.
+        rejected = rpc("config", dry_run=False, require_standing=False)
+        assert "error" in rejected and "confirm" in rejected["error"]["message"]
+        assert rpc("info")["state"] == "idle" and rpc("info")["dry_run"] and not sent
+        live = {"dry_run": False, "require_standing": True, "confirm": True}
+        assert rpc("config", **live)["ok"]
+        assert not rpc("start", input_topic="/nav/cmd", instance_id="body")["dry_run"]
+        frame(1)
+        assert sent[-1][0] > 0
+        assert rpc("config", **live)["ok"]  # Replay before the model's pause.
+        assert rpc("pause")["state"] == "paused" and sent[-1] == (0, 0, 0)
+        assert rpc("resume")["state"] == "running"  # canvas action
+        frame(2)
+        assert sent[-1][0] > 0
+        # Core also replays saved settings before pause. A rejected replay
+        # must brake here since the subsequent pause will not be dispatched.
+        assert "error" in rpc("config", require_standing=False)
+        assert sent[-1] == (0, 0, 0) and rpc("info")["state"] == "paused"
+        assert rpc("stop")["state"] == "idle" and not rpc("info")["topic_in"]
+        params = card.get_tool()["inputSchema"]["x-action-params"]
+        assert set(params) == {"pause", "info"}
+    finally:
+        bundle.stop_all()
+
