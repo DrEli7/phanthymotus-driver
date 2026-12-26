@@ -15,7 +15,6 @@ import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
-from common.control.sink import Outcome
 
 
 # Initial indoor visual-navigation envelope. These are deliberately far below
@@ -50,15 +49,6 @@ WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
 TICK_S = 0.02
 ZERO = (0.0,) * 6
-
-STANDING_STATES = {
-    "STAND_UP", "BALANCE_STAND", "RECOVERY_STAND", "STANDING",
-    "AI_STAND_UP", "AI_BALANCE_STAND", "AI_RECOVERY_STAND",
-}
-MOVING_STATES = {
-    "WALK", "WALKING", "RUN", "RUNNING", "MOVE", "MOVING",
-    "REGULAR_WALK", "REGULAR_RUN", "AI_FREE_WALK", "AI_WALK", "AI_RUN",
-}
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 
@@ -99,23 +89,6 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
             "source": "vendor-spec",
         },
     }
-
-
-class _VelocitySink(ControlSink):
-    def screen(self, command):
-        """Read-only until submit. Reuse the sink's actual bounds before slew.
-
-        Twist has no max_velocity derivative limit. Other cards keep their
-        existing clamp order. Only submit may acquire priority or advance seq.
-        """
-        error = self._check_contract(command)
-        if error is not None:
-            return error
-        values = tuple(command["values"])
-        validity = self._check_freshness(command, self._wall_clock(), hold_on_expiry=any(values))
-        if isinstance(validity, Outcome):
-            return validity
-        return self._check_hard_limits(values, self._clock())
 
 
 class LocoServoPlugin:
@@ -291,8 +264,7 @@ class LocoServoPlugin:
             return {"state": "error", "message": "只能连接一路底盘速度话题，请检查 Navi 的 cmd 接线"}
         topic = distinct.pop()
         if self._loco is not None and self._loco.is_moving():
-            return {"state": "error", "message":
-                    "loco 正在占用底盘，请先调用 stop_move"}
+            return {"state": "error", "message": self._loco.busy_reason()}
         owner = self._other_owner()
         if owner:
             return {"state": "error", "message":
@@ -307,10 +279,11 @@ class LocoServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        self._sink = _VelocitySink(
+        self._sink = ControlSink(
             self._descriptor, self._apply, on_watchdog=self._expired,
             on_abort=self._expired, hold_on_command_expiry=True,
-            require_live_lease=True, require_observation=True, future_tolerance_ms=0)
+            require_live_lease=True, require_observation=True, future_tolerance_ms=0,
+            reject_raw_bounds=True)
         self._input_topic = topic
         self._last_command = None
         self._running = True
@@ -374,8 +347,7 @@ class LocoServoPlugin:
             if paused and self._paused:
                 return {"state": "paused", "input": self._input_topic}
             if not paused and self._loco is not None and self._loco.is_moving():
-                return {"state": "error", "message":
-                        "loco 正在占用底盘，请先调用 stop_move"}
+                return {"state": "error", "message": self._loco.busy_reason()}
             if not paused:
                 owner = self._other_owner()
                 if owner:
@@ -479,6 +451,22 @@ class LocoServoPlugin:
             return "controlled_spatial"
         return ""
 
+    def _timing(self):
+        # RpcProxy.__getattr__ maps absent instance attributes to callable RPCs.
+        # Only consult class constants. Unknown implementations have no budget.
+        channel = getattr(type(self._proxy), "SPORT_TIMEOUT_S", None)
+        sdk = getattr(type(self._proxy), "SPORT_SDK_TIMEOUT_S", None)
+        return {
+            "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "tick_ms": int(TICK_S * 1000),
+            "sport_timeout_ms": None if channel is None else int(channel * 1000),
+            "sport_sdk_timeout_ms": None if sdk is None else int(sdk * 1000),
+            "one_query_then_stop_budget_ms": None if channel is None else int(channel * 2000),
+            "stop_latency_upper_bound_ms": None,
+            "warning": "GetState 与 StopMove 串行。排队和调度耗时无确定上限，"
+                       "看门狗周期和 RPC 超时均不保证实际停稳时间。",
+        }
+
     def _info(self):
         with self._lock:
             return {
@@ -488,6 +476,8 @@ class LocoServoPlugin:
                 "topic_in": ([{"topic": self._input_topic, "format": "control/velocity"}]
                              if self._running else []),
                 "stop_error": self._stop_error,
+                "timing": self._timing(),
+                "sink_counters": self._sink.stats()["counters"] if self._sink else {},
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing,
@@ -557,7 +547,7 @@ class LocoServoPlugin:
                     self._last_command = {"verdict": "DROPPED", "reason": "指令早于本次启动或恢复",
                                           "at": time.time()}
                     return
-            error = sink.screen(command)
+            error = sink.validate(command, record_rejection=True)
             if error is not None:
                 self._last_command = {"verdict": error.verdict.name, "reason": error.reason,
                                       "at": time.time()}
@@ -613,6 +603,11 @@ class LocoServoPlugin:
         return self._posture_error
 
     def _read_posture(self):
+        # Descriptor-only consumers need neither the ROS nor the Unitree SDK.
+        if __package__:
+            from .device import LocoPlugin
+        else:  # flat /work layout in the driver image
+            from device import LocoPlugin
         try:
             code, state = self._proxy.GetState()
         except Exception as exc:
@@ -620,7 +615,7 @@ class LocoServoPlugin:
         if type(code) is not int or code != 0 or not isinstance(state, dict):
             return f"读不到运动状态（code={code}）"
         name = str(state.get("fsm_name", "")).strip().upper()
-        standing = name in STANDING_STATES or name in MOVING_STATES
+        standing = LocoPlugin.motion_allowed(name)
         return "" if standing else f"机器人当前状态 {name or 'UNKNOWN'} 不允许移动"
 
     def _apply(self, values, _gripper=None):

@@ -808,6 +808,14 @@ class LocoPlugin:
                     or self._transition_stop is not None
                     or self._chassis_action_id is not None or bool(self._stop_error))
 
+    def busy_reason(self):
+        with self.motion_lock:
+            if self._stop_error:
+                return self._stop_error
+            if self._chassis_action_id is not None:
+                return f"loco 动作 {self._chassis_action_id} 尚未结束"
+            return "loco 正在移动，请先停止并确认结果" if self.is_moving() else ""
+
     def _preempt_servo(self, reason):
         if self._servo is None:
             return False
@@ -820,15 +828,22 @@ class LocoPlugin:
     _BALANCE_REQUIRED = {"PASSIVE", "STAND"}
     _MOVING = {"WALK", "WALKING", "RUN", "RUNNING", "MOVE", "MOVING",
                "REGULAR_WALK", "REGULAR_RUN", "AI_FREE_WALK", "AI_WALK",
-               "AI_RUN"}
+               "AI_RUN", "FREE_WALK"}
     _DOWN = {"STAND_DOWN", "DAMPING", "LYING", "FALL", "FALLEN",
              "SQUAT", "AI_STAND_DOWN", "AI_DAMPING", "AI_FALL",
              "AI_FALLEN"}
 
     @classmethod
     def _is_moving(cls, state):
-        return (state in cls._MOVING or "WALK" in state or "RUN" in state or
-                "MOVE" in state or state.endswith("FREE_WALK"))
+        return state in cls._MOVING
+
+    @classmethod
+    def motion_allowed(cls, state):
+        return state in cls._STANDING or cls._is_moving(state)
+
+    @classmethod
+    def _known_nonwalking(cls, state):
+        return state in cls._STANDING or state in cls._DOWN or state in cls._BALANCE_REQUIRED
 
     def _read_state(self):
         result = self.proxy.GetState()
@@ -839,7 +854,7 @@ class LocoPlugin:
                                  "reason": "SportClient.GetState did not return a state",
                                  "suggested_actions": ["get_state"]}
         code, state = result
-        if code != 0 or not isinstance(state, dict):
+        if type(code) is not int or code != 0 or not isinstance(state, dict):
             return None, state if isinstance(state, dict) else {}, {
                 "ret": code, "current_state": "UNKNOWN",
                 "error": "Unable to read robot locomotion state",
@@ -1291,7 +1306,7 @@ class LocoPlugin:
                 _, result = self._start_balance_move(
                     state_name, vx, vy, yaw, duration)
                 return result
-            if state_name not in self._STANDING and not self._is_moving(state_name):
+            if not self.motion_allowed(state_name):
                 return self._move_error_for_state(state_name)
             self._cancel_transition()
             self._state_override = None
@@ -1380,6 +1395,8 @@ class LocoPlugin:
             state_name, state, state_error = self._read_state()
             if state_error:
                 return {**state_error, "action": action}
+            if not self._known_nonwalking(state_name) and not self._is_moving(state_name):
+                return self._not_allowed(action, state_name, "运动状态未知，请现场确认", ["get_state"])
             if action == "stand_up" and self._is_moving(state_name):
                 return self._not_allowed(action, state_name,
                     "StandUp cannot be issued while the robot is walking",
@@ -1417,8 +1434,8 @@ class LocoPlugin:
                 if error:
                     return error
             self._cancel_transition()
-            method, expected_name = methods[action]
             if not stop_first:
+                method, expected_name = methods[action]
                 ret = getattr(self.proxy, method)()
                 if type(ret) is not int or ret != 0:
                     return self._rpc_rejected(action, state_name, ret,
@@ -1456,7 +1473,7 @@ class LocoPlugin:
             state_name, state, state_error = self._read_state()
             if state_error:
                 return {**state_error, "action": action, "height_m": height}
-            if state_name in self._DOWN or self._is_moving(state_name):
+            if state_name in self._DOWN or not self._known_nonwalking(state_name):
                 return self._not_allowed(
                     action, state_name,
                     "BodyHeight requires a standing, non-walking posture",
@@ -1521,8 +1538,7 @@ class LocoPlugin:
             "action": "move", "ret": 0, "duration": -1,
             "reason": "Continuous move stopped by stop_move or card shutdown"})
 
-    def _await_stopped(self, action_id, completed_action="stop_move",
-                       completion_extra=None):
+    def _await_stopped(self, action_id):
         """Normalize AS2's stale walking label after an accepted stop."""
         deadline = time.monotonic() + 2.0
         last_state = "UNKNOWN"
@@ -1534,16 +1550,15 @@ class LocoPlugin:
             name, state, error = self._read_state()
             if error:
                 return ("error", {
-                    **error, "action": completed_action,
+                    **error, "action": "stop_move",
                     "reason": "StopMove was accepted, but state confirmation failed"})
             last_state = name
             if not self._is_moving(name):
-                result = {"action": completed_action, "ret": 0,
-                          "state": state,
-                          "reason": "controller left walking state"}
-                if completion_extra:
-                    result.update(completion_extra)
-                return ("completed", result)
+                if not self._known_nonwalking(name):
+                    return ("error", {"action": "stop_move", "current_state": name,
+                                      "reason": "未知运动状态，无法确认停止"})
+                return ("completed", {"action": "stop_move", "ret": 0,
+                                      "state": state, "reason": "controller left walking state"})
             if not balance_requested:
                 with self.motion_lock:
                     if self._chassis_action_id != action_id:
@@ -1562,17 +1577,15 @@ class LocoPlugin:
                     self._state_hint = "BALANCE_STAND"
             time.sleep(0.1)
         if balance_ret == 0:
-            result = {"action": completed_action, "ret": 0,
+            result = {"action": "stop_move", "ret": 0,
                       "current_state": last_state, "balance_ret": 0,
                       "state_stale": True,
                       "reason": (
                           "StopMove and BalanceStand were accepted; AS2 "
                           "GetState still reports a stale walking label")}
-            if completion_extra:
-                result.update(completion_extra)
             return ("completed", result)
         return ("error", {
-            "action": completed_action, "ret": 0,
+            "action": "stop_move", "ret": 0,
             "current_state": last_state, "balance_ret": balance_ret,
             "error": "StopMove was accepted but balance normalization failed",
             "reason": (

@@ -178,6 +178,8 @@ class ControlSink:
         max_ttl_ms: optional upper bound on the requested lifetime.
         future_tolerance_ms: optional maximum lead for command and observation stamps.
         require_observation: reject commands without an observation timestamp.
+        reject_raw_bounds: also reject out-of-range inputs before step
+            clamping. Disabled by default to preserve the legacy order.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
     """
@@ -198,6 +200,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        reject_raw_bounds: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -232,6 +235,7 @@ class ControlSink:
         self._max_ttl_ms = max_ttl_ms
         self._future_tolerance_ms = future_tolerance_ms
         self._require_observation = require_observation
+        self._reject_raw_bounds = reject_raw_bounds
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
 
@@ -260,21 +264,42 @@ class ControlSink:
 
     # ── public API ───────────────────────────────────────────────────────────
 
-    def submit(self, message: dict) -> Outcome:
-        """Run one command through the chain. Calls `apply` only if it passes."""
+    def validate(self, message: dict, *, record_rejection: bool = False) -> Outcome | None:
+        """Screen a request without applying, consuming seq or reserving priority.
+
+        Returns a rejection or None. Read-only unless the caller explicitly
+        counts a discarded packet. A successful check is not an authorization:
+        submit rechecks the request, arbitrates and enforces output limits.
+        """
+        result = self._validate_request(message)
+        if isinstance(result, Outcome):
+            return self._count(result) if record_rejection else result
+        return None
+
+    def _validate_request(self, message: dict) -> Outcome | tuple[float, bool]:
         if self._latched:
-            return self._count(Outcome(Verdict.ABORTED, "sink is aborted; call reset()"))
-
-        now = self._clock()
-
+            return Outcome(Verdict.ABORTED, "sink is aborted; call reset()")
         outcome = self._check_contract(message)
         if outcome is not None:
-            return self._count(outcome)
+            return outcome
 
         hold_on_expiry = self._hold_on_command_expiry and any(message["values"])
         freshness = self._check_freshness(message, self._wall_clock(), hold_on_expiry=hold_on_expiry)
         if isinstance(freshness, Outcome):
-            return self._count(freshness)
+            return freshness
+        if self._reject_raw_bounds:
+            outcome = self._check_bounds(tuple(message["values"]))
+            if outcome is not None:
+                return outcome
+        return freshness, hold_on_expiry
+
+    def submit(self, message: dict) -> Outcome:
+        """Run one command through the chain. Calls `apply` only if it passes."""
+        now = self._clock()
+        result = self._validate_request(message)
+        if isinstance(result, Outcome):
+            return self._count(result)
+        freshness, hold_on_expiry = result
         expires_at_ms = now + freshness
 
         outcome = self._check_arbitration(message, now)
@@ -683,7 +708,7 @@ class ControlSink:
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_bounds(self, values: tuple[float, ...]) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -712,6 +737,12 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
+        return None
+
+    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+        outcome = self._check_bounds(values)
+        if outcome is not None:
+            return outcome
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None

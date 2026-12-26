@@ -20,7 +20,7 @@ def _serve(commands, results, interface, kind):
         if kind == "sport":
             from unitree_sdk2py.as2.sport.sport_client import SportClient
             client = SportClient()
-            client.SetTimeout(5.0)
+            client.SetTimeout(RpcProxy.SPORT_SDK_TIMEOUT_S)
         else:
             from unitree_sdk2py.a2.audio.audio_client import AudioClient
             client = AudioClient()
@@ -118,8 +118,11 @@ class _RpcChannel:
 
 
 class RpcProxy:
+    SPORT_SDK_TIMEOUT_S = 5.0
+    SPORT_TIMEOUT_S = 7.0
+
     def __init__(self, network_interface=""):
-        self._sport = _RpcChannel(network_interface, "sport", 7.0)
+        self._sport = _RpcChannel(network_interface, "sport", self.SPORT_TIMEOUT_S)
         # The speaker card has its own verified backend. Keep LED refreshes in
         # a separate audio client so they cannot delay either locomotion RPCs
         # or speaker PCM delivery.

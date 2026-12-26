@@ -118,6 +118,39 @@ def make_sink(clock, apply, descriptor=None, **kwargs):
     )
 
 
+def test_validate_is_read_only_and_submit_rechecks_without_consuming_seq():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, reject_raw_bounds=True, require_observation=True)
+    initial = sink.stats()
+    valid = message(clock, [.1, .1])
+    invalid = message(clock, [1.01, .1])
+    assert sink.validate(valid) is None
+    assert sink.validate(invalid).verdict == Verdict.REJECTED
+    assert sink.stats() == initial
+    assert not apply.calls
+    clock.advance(101)
+    assert sink.submit(valid).verdict == Verdict.DROPPED
+    assert not apply.calls
+    assert sink.submit(message(clock, [.1, .1])).applied
+
+
+def test_strict_raw_bounds_are_opt_in_and_rejections_count_once():
+    clock, apply = FakeClock(), Recorder()
+    legacy = make_sink(clock, apply)
+    strict = make_sink(clock, apply, reject_raw_bounds=True)
+    for sink in (legacy, strict):
+        assert sink.submit(message(clock, [0, 0])).applied
+    raw = message(clock, [1.1, 0], seq=2)
+    assert legacy.submit(raw).verdict == Verdict.CLAMPED
+    assert apply.last == (.1, 0.)
+    assert strict.validate(raw, record_rejection=True).verdict == Verdict.REJECTED
+    assert strict.stats()["counters"][Verdict.REJECTED.value] == 1
+    assert strict.submit(raw).verdict == Verdict.REJECTED
+    assert strict.stats()["counters"][Verdict.REJECTED.value] == 2
+    assert len(apply.calls) == 3
+    assert strict.submit(message(clock, [.5, 0], seq=2)).verdict == Verdict.CLAMPED
+
+
 def _twist_descriptor(*, zero_immediate=False):
     raw = descriptor_dict(mode="twist", joint_names=["vx", "wz"],
                           units={"linear": "m/s", "angular": "rad/s"})
