@@ -42,6 +42,13 @@ def open_card(dry=False):
     return card, client
 
 
+@pytest.fixture
+def wall(monkeypatch):
+    clock = SimpleNamespace(ms=1000000)
+    monkeypatch.setattr(time, "time", lambda: clock.ms / 1000)
+    return clock
+
+
 @pytest.mark.parametrize("args", [
     {}, {"input_topics": [TOPIC, "/second"], "input_topic": TOPIC},
     {"input_topic": TOPIC, "input_topics": "bad"}, {"input_topics": [1]},
@@ -106,7 +113,7 @@ def test_sdk_failure_is_not_an_applied_velocity():
     assert card._info()["last"]["verdict"] == "REFUSED"
 
 
-def test_live_dry_handoff_brakes_and_discards_pre_resume_frames():
+def test_live_dry_handoff_brakes_and_discards_pre_resume_frames(wall):
     card, client = open_card()
     card._on_message(frame())
     assert card.dispatch("config", {"dry_run": True})["ok"]
@@ -117,11 +124,13 @@ def test_live_dry_handoff_brakes_and_discards_pre_resume_frames():
     card.dispatch("resume", {})
     card._on_message(frame(2, stamp_ms=card._since_ms - 1))
     assert client.SetVelocity.call_count == 1
+    wall.ms += 1
     card._on_message(frame(3))
+    assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(0.15)
 
 
-def test_timer_checks_expiry_and_ignores_previous_subscription():
+def test_timer_checks_expiry_and_ignores_previous_subscription(wall):
     card, client = open_card()
     old_sink = card._sink
     now = 1000
@@ -132,6 +141,7 @@ def test_timer_checks_expiry_and_ignores_previous_subscription():
     client.StopMove.assert_called_once()
     card.dispatch("stop", {})
     card.dispatch("start", {"input_topic": "/updated"})
+    wall.ms += 1
     card._on_message(frame(9), old_sink)
     assert client.SetVelocity.call_count == 1
     card._on_message(frame())
@@ -182,7 +192,7 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
 
 
 
-def test_rejected_config_cannot_persist_disabled_standing_check():
+def test_rejected_config_cannot_persist_disabled_standing_check(wall):
     card, client = open_card()
     card._on_message(frame())
     client.StopMove.return_value = 9
@@ -194,6 +204,7 @@ def test_rejected_config_cannot_persist_disabled_standing_check():
     card.dispatch("stop", {})
     card.dispatch("start", {"input_topic": TOPIC})
     card._fsm_reader = lambda: {}
+    wall.ms += 1
     card._on_message(frame())
     assert client.SetVelocity.call_count == 1
 
@@ -253,6 +264,23 @@ def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency(monkeypatch
     card, client = open_card()
     card._on_message(frame())
     client.StopMove.return_value = 9
+    check_blocked_handoff(monkeypatch, card, client)
+
+
+@pytest.mark.parametrize("reply", [
+    {"state": "running"}, {"state": "ready", "ok": True}, {},
+    {"state": "paused", "ok": False}, {"state": "idle", "stop_fault": True},
+    {"state": "paused", "error": "not confirmed"}, None,
+])
+def test_unconfirmed_pause_reply_cannot_handoff_to_either_owner(monkeypatch, reply):
+    card = Mock()
+    card.dispatch.return_value = reply
+    check_blocked_handoff(monkeypatch, card, Mock())
+    assert card.dispatch.call_count >= 3
+    assert all(call.args == ("pause", {}) for call in card.dispatch.call_args_list)
+
+
+def check_blocked_handoff(monkeypatch, card, client):
     src = (BASE / "device.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
@@ -356,7 +384,7 @@ def test_miswired_start_preserves_dry_subscription(args):
     client.SetVelocity.assert_not_called()
 
 
-def test_frame_never_queries_slow_arbitration_and_live_config_is_guarded():
+def test_frame_never_queries_slow_arbitration_and_live_config_is_guarded(wall):
     card, client = open_card(True)
     card._on_message(frame(0))
     assert card._info()["last_twist"] == [.15, 0., 0.]
@@ -367,6 +395,7 @@ def test_frame_never_queries_slow_arbitration_and_live_config_is_guarded():
     assert card.dispatch("config", {"dry_run": False})["ok"]
     assert card._info()["last_twist"] is None
     card._can_start.reset_mock()
+    wall.ms += 1
     card._on_message(frame())
     card._on_message(frame(2, vx=0.))
     card._can_start.assert_not_called()
@@ -414,7 +443,7 @@ def test_pending_arbitration_never_delays_braking_or_overrides_it(interrupt):
     client.StopMove.assert_called_once()
 
 
-def test_rejection_and_pause_preserve_sequence_until_explicit_restart():
+def test_rejection_and_pause_preserve_sequence_until_explicit_restart(wall):
     card, client = open_card()
     owner = card._sink
     card._on_message(frame(10))
@@ -426,12 +455,14 @@ def test_rejection_and_pause_preserve_sequence_until_explicit_restart():
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
     card.dispatch("pause", {})
     card.dispatch("resume", {})
+    wall.ms += 1
     card._on_message(frame(1))
     card._on_message(frame(12, source="another"))
     assert client.SetVelocity.call_count == 2
     card.dispatch("stop", {})
     card.dispatch("start", {"input_topic": TOPIC})
     assert card._info()["last"] is None
+    wall.ms += 1
     card._on_message(frame(99), owner)
     assert client.SetVelocity.call_count == 2
     card._on_message(frame(1))
@@ -453,3 +484,118 @@ def test_repeated_pause_invalidates_a_pending_resume():
     card._on_message(frame(2))
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
+
+
+@pytest.mark.parametrize("transition", ["enable", "resume", "restart"])
+@pytest.mark.parametrize("fraction", [0., .75])
+def test_delayed_higher_sequence_in_transition_millisecond_is_rejected(wall, transition, fraction):
+    wall.ms += fraction
+    card, client = open_card(dry=transition == "enable")
+    delayed = frame(2)
+    card._on_message(frame(1))
+    assert card._info()["last"]["seq"] == 1
+    if transition == "enable":
+        assert card.dispatch("config", {"dry_run": False})["ok"]
+    elif transition == "resume":
+        assert card.dispatch("pause", {})["state"] == "paused"
+        assert card.dispatch("resume", {})["state"] == "running"
+    else:
+        assert card.dispatch("stop", {})["state"] == "idle"
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "ready"
+    calls = list(client.method_calls)
+    card._on_message(delayed)
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert client.method_calls == calls
+    wall.ms = int(wall.ms) + 1
+    card._on_message(frame(2))
+    assert card._info()["last"]["seq"] == 2
+    assert len(client.method_calls) == len(calls) + 1
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+@pytest.mark.parametrize("echo", [False, True])
+@pytest.mark.parametrize("fields", [
+    {"frame_id": "map"}, {"units": {"linear": "cm/s"}}, {"units": {"angular": "deg/s"}},
+    {"units": {"time": "ms"}}, {"dof": 4}, {"mode": "joint_position"},
+])
+def test_conflicting_wire_declaration_brakes_even_when_twist_is_finite(echo, fields):
+    card, client = open_card()
+    card._on_message(frame(1))
+    card._on_message(frame(2, **({"control_interface": fields} if echo else fields)))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    good = dict(frame_id="base_link", units={"linear": "m/s", "angular": "rad/s", "time": "s"})
+    card._on_message(frame(2, **({"control_interface": good} if echo else good)))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+@pytest.mark.parametrize("ret", [0, 9])
+def test_brake_publishes_one_coherent_result_under_state_lock(ret):
+    card, client = open_card()
+    card._on_message(frame(1))
+    requested, finished = threading.Event(), threading.Event()
+    client.StopMove.side_effect = lambda: requested.set() or ret
+
+    def brake():
+        with card._sdk_lock:
+            card._brake()
+        finished.set()
+
+    worker = threading.Thread(target=brake)
+    try:
+        with card._lock:
+            worker.start()
+            assert requested.wait(1.), "StopMove must not wait for the status reader"
+            assert not finished.wait(.05), "brake result written outside the state lock"
+            assert card._active_motion and not card._stop_fault and not card._paused
+            assert card._holds == 0 and card._last_stop_ret is None
+    finally:
+        worker.join(2.)
+    assert finished.is_set()
+    info = card._info()
+    assert info["holds"] == 1 and info["last_stop_ret"] == ret
+    assert info["stop_fault"] is bool(ret)
+    assert info["state"] == ("paused" if ret else "running")
+    assert card._active_motion is bool(ret)
+    assert info["last_twist"] == ([.15, 0., 0.] if ret else [0., 0., 0.])
+
+
+def test_sequence_binary64_magnitude_boundary_and_rejected_huge_values():
+    card, client = open_card()
+    card._on_message(frame(1 << 1023))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_not_called()
+    largest = (1 << 1023) - 1
+    card._on_message(frame(largest))
+    assert card._info()["last"]["seq"] == largest
+    client.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("field", ["seq", "vx", "stamp_ms", "ttl_ms", "obs_stamp_ms", "priority"])
+def test_huge_wire_integer_brakes_without_consuming_next_sequence(field):
+    card, client = open_card()
+    card._on_message(frame())
+    card._on_message(frame(**{"seq": 2, field: 10 ** 350}))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    card._on_message(frame(2))
+    assert card._info()["last"]["seq"] == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):
+    card, client = open_card()
+    card._on_message(frame(1, obs_stamp_ms=wall.ms - 350))
+    assert client.SetVelocity.call_args.args[3] == .15
+    card._on_message(frame(2, obs_stamp_ms=wall.ms - 351))
+    for age in (600, 900):
+        card._on_message(frame(2, obs_stamp_ms=wall.ms - age))
+        assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    card._on_message(frame(2))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)

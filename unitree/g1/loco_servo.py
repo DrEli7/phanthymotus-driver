@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import threading
 import time
 
@@ -35,6 +36,10 @@ MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = 0.5
 MIN_CMD_DURATION_MS = 150  # G1 card policy, not a measured firmware limit.
 VELOCITY_FORMAT = "control/velocity"
+# G1 echoes seq in JSON status. Conservatively cap its magnitude at the
+# largest whole bit width guaranteed finite for binary64 consumers. Keep
+# exact integer ordering here. This is a local guard, not a protocol limit.
+MAX_SEQ_BITS = sys.float_info.max_exp - 1
 STANDING_FSMS = frozenset((500, 501, 801, 802))
 FSM_MAX_AGE_S = 1.0
 
@@ -164,7 +169,7 @@ def _single_topic(args):
     return "" if topic.rsplit("/", 1)[-1] == "head_cmd" else topic
 
 
-def _wire_problem(command, source):
+def _wire_problem(command, source, descriptor):
     """Reject wrong-port hints even on frames without a descriptor echo."""
     if not isinstance(command, dict) or command.get("gripper") is not None:
         return "只接受底盘 twist 对象"
@@ -172,29 +177,34 @@ def _wire_problem(command, source):
     if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
         return "来源缺失或变化，请停止后重新接线"
     # The source suffix also appears between descriptor echoes. Navi uses
-    # the same six-axis twist layout on the head and chassis ports.
+    # the same six-axis twist layout on the head and chassis ports. These
+    # hints cannot distinguish a renamed, unmarked same-shaped stream.
     if sender.strip().casefold().rsplit("_", 1)[-1] == "head":
         return "头部速度不能接到底盘"
     contract = command.get("control_interface", {})
     if not isinstance(contract, dict):
         return "无效的底盘控制描述"
-    if (command.get("format", VELOCITY_FORMAT) != VELOCITY_FORMAT
-            or contract.get("format", VELOCITY_FORMAT) != VELOCITY_FORMAT):
-        return "底盘只接受 control/velocity"
-    # Current senders omit frame on ordinary packets. Never reinterpret an
-    # explicit conflicting frame, unit or axis declaration as base velocity.
-    units = contract.get("units", {})
-    if (command.get("frame", "base_link") != "base_link"
-            or contract.get("frame", "base_link") != "base_link"
-            or contract.get("control_interface", "motus.control/1") != "motus.control/1"
-            or contract.get("mode", "twist") != "twist"
-            or contract.get("dof", 6) != 6
-            or not isinstance(units, dict) or units.get("linear", "m/s") != "m/s"
-            or units.get("angular", "rad/s") != "rad/s"
-            or contract.get("joint_names", AXIS_NAMES) != AXIS_NAMES):
-        return "底盘只接受 base_link 坐标系的标准 twist 轴序和单位"
+    if ("control_interface" in contract
+            and contract["control_interface"] != descriptor["control_interface"]):
+        return "控制描述版本不匹配"
+    # Ordinary frames may omit these hints. A conflicting declaration on
+    # either the command or the descriptor echo must never override the other.
+    for declaration in (command, contract):
+        if declaration.get("format", VELOCITY_FORMAT) != VELOCITY_FORMAT:
+            return "底盘只接受 control/velocity"
+        if any(key in declaration and declaration[key] != descriptor["frame"]
+               for key in ("frame", "frame_id")):
+            return "底盘只接受 base_link 坐标系"
+        if any(key in declaration and declaration[key] != descriptor[key]
+               for key in ("mode", "dof", "joint_names")):
+            return "底盘只接受标准六轴 twist"
+        units = declaration.get("units", {})
+        if not isinstance(units, dict) or any(
+                key not in descriptor["units"] or unit != descriptor["units"][key]
+                for key, unit in units.items()):
+            return "底盘速度单位必须为 m/s、rad/s，时间单位为 s"
     seq = command.get("seq")
-    if type(seq) is not int or seq < 0 or seq.bit_length() > 1023:
+    if type(seq) is not int or seq < 0 or seq.bit_length() > MAX_SEQ_BITS:
         return "无效序号"
     return ""
 
@@ -260,7 +270,7 @@ class G1LocoServoPlugin:
         self._stream_lock = threading.RLock()
         self._sdk_lock = threading.Lock()
         self._source = ""
-        self._since_ms = 0
+        self._since_ms: int | None = None
         self._stop_fault = False
         self._command = None
         self._apply_error = ""
@@ -285,7 +295,6 @@ class G1LocoServoPlugin:
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
         self._watchdog_held = False
-        self._fsm_problem = ""
 
     # ── bundle lifecycle (deliberately inert on boot) ────────────────────────
 
@@ -621,7 +630,8 @@ class G1LocoServoPlugin:
         try:
             # Only an explicit, confirmed stop releases an unconfirmed brake.
             if must_brake and self._hold(force_live=self._stop_fault):
-                self._stop_fault = False
+                with self._lock:
+                    self._stop_fault = False
         finally:
             self._close_node(node, ticker)
         if self._stop_fault:
@@ -698,7 +708,7 @@ class G1LocoServoPlugin:
                 command = json.loads(message.data)
             except (ValueError, TypeError, RecursionError):
                 command = None
-            problem = _wire_problem(command, self._source)
+            problem = _wire_problem(command, self._source, self._descriptor_raw)
             if not problem and not self._dry_run:
                 problem = self._posture_problem()
             if problem:
@@ -751,7 +761,11 @@ class G1LocoServoPlugin:
 
     def _rearm(self):
         self._epoch += 1
-        self._since_ms = max(self._since_ms, int(time.time() * 1000))
+        now_ms = int(time.time() * 1000)
+        # Navi stamps have millisecond resolution. On a transition an already
+        # queued packet can share the new timestamp even with a higher seq.
+        # ControlSink uses an inclusive floor, so wait for the next millisecond.
+        self._since_ms = now_ms if self._since_ms is None else max(self._since_ms, now_ms + 1)
         if self._sink is not None:
             self._sink.rearm(min_stamp_ms=self._since_ms)
         self._rebase_zero()
@@ -781,7 +795,6 @@ class G1LocoServoPlugin:
 
     def _posture_problem(self) -> str:
         if not self._require_standing:
-            self._fsm_problem = ""
             return ""
         try:
             fsm = self._fsm_reader() or {}
@@ -792,14 +805,12 @@ class G1LocoServoPlugin:
                 and math.isfinite(stamp)
             )
             if not valid_stamp or not (0.0 <= time.time() - stamp < FSM_MAX_AGE_S):
-                self._fsm_problem = "FSM 状态缺失或过期（等待 rt/sportmodestate）"
-            elif type(fsm.get("fsm_id")) is not int or fsm["fsm_id"] not in STANDING_FSMS:
-                self._fsm_problem = f"G1 FSM={fsm.get('fsm_id')}，不在站立运控态（500/501/801/802）"
-            else:
-                self._fsm_problem = ""
+                return "FSM 状态缺失或过期（等待 rt/sportmodestate）"
+            if type(fsm.get("fsm_id")) is not int or fsm["fsm_id"] not in STANDING_FSMS:
+                return f"G1 FSM={fsm.get('fsm_id')}，不在站立运控态（500/501/801/802）"
+            return ""
         except Exception as exc:
-            self._fsm_problem = f"读取 FSM 状态失败：{exc}"
-        return self._fsm_problem
+            return f"读取 FSM 状态失败：{exc}"
 
     def _apply(self, values, _gripper=None):
         with self._lock:
@@ -855,34 +866,37 @@ class G1LocoServoPlugin:
                 ret = self._client.SetVelocity(vx, vy, wz, duration_s)
             except Exception:
                 ret = None
-            self._last_ret = ret
-            if type(ret) is not int or ret != 0:
+            with self._lock:
+                self._last_ret = ret
+                if type(ret) is int and ret == 0:
+                    self._applied += 1
+                    self._last_twist = (vx, vy, wz)
+                    self._active_motion = True
+                    self._watchdog_held = False
+                    return
                 self._sdk_errors += 1
                 self._apply_error = f"SetVelocity 未确认，ret={ret}"
-                self._brake()
-                return
-            self._applied += 1
-            self._last_twist = (vx, vy, wz)
-            self._active_motion = True
-            self._watchdog_held = False
+            self._brake()
 
     def _brake(self):
         """Called under the SDK lock. Only an integer zero confirms the RPC."""
-        self._holds += 1
         try:
             ret = self._client.StopMove()
         except Exception:
             ret = None
-        self._last_stop_ret = ret
-        if type(ret) is not int or ret != 0:
+        # Publish the acknowledgement, hold count and motion state together.
+        with self._lock:
+            self._holds += 1
+            self._last_stop_ret = ret
+            if type(ret) is int and ret == 0:
+                self._last_twist = (0.0, 0.0, 0.0)
+                self._active_motion = False
+                return True
             self._sdk_errors += 1
             self._stop_fault = True
             self._paused = self._running
             self._apply_error = f"StopMove 未确认，ret={ret}"
             return False
-        self._last_twist = (0.0, 0.0, 0.0)
-        self._active_motion = False
-        return True
 
     def _hold(self, *, force_live: bool = False):
         with self._lock:

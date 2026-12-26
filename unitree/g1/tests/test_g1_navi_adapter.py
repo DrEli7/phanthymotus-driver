@@ -17,6 +17,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -357,6 +358,9 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 10.0)
 
     def test_dry_run_default_and_live_safety_gates(self):
+        wall = patch.object(time, "time", return_value=1000.)
+        now = wall.start()
+        self.addCleanup(wall.stop)
         client = _FakeLocoClient()
         fsm = {"fsm_id": 500, "ts": time.time()}
         servo = _TestableServo(
@@ -377,6 +381,7 @@ class TestG1LocoServo(unittest.TestCase):
         # Switch to live + FSM 500: the 300 ms frame expires before the 0.5 s SDK cap.
         res_live = servo.dispatch("config", {"dry_run": False})
         self.assertTrue(res_live["ok"])
+        now.return_value = 1000.001
         servo._on_message(self._make_cmd(101, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
         vx, vy, wz, dur = client.vel_calls[-1]
@@ -401,6 +406,7 @@ class TestG1LocoServo(unittest.TestCase):
         # Restore standing + rotate_only zeros translation
         fsm["fsm_id"] = 500
         servo.dispatch("config", {"rotate_only": True})
+        now.return_value = 1000.002
         servo._on_message(self._make_cmd(104, vx=0.15, wz=0.25))
         vx, vy, wz, _ = client.vel_calls[-1]
         self.assertEqual((vx, vy), (0.0, 0.0))
