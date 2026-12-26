@@ -13,6 +13,17 @@ import protocol
 STATUS_TIMEOUT_S = 0.5
 COMMAND_HZ = 50.0
 
+# Only these static safety diagnostics may be exposed through servo info.
+TX_FAULT = "CAN servo transmission or safety fault"
+TARGET_EXPIRED = "Navi frame expired before CAN target update"
+STALE_FEEDBACK = "CAN system-state feedback is missing or stale"
+ABNORMAL_STATE = "底盘状态异常或急停；拒绝运动指令"
+CRITICAL_FAULT = "底盘故障位指示遥控器失联、电机通讯故障或急停；拒绝运动"
+NOT_IN_CAN_MODE = "底盘不在 CAN 控制模式；请先通过物理遥控器切换控制权"
+SERVO_GUARD_REASONS = frozenset((
+    TX_FAULT, TARGET_EXPIRED, STALE_FEEDBACK, ABNORMAL_STATE, CRITICAL_FAULT, NOT_IN_CAN_MODE,
+))
+
 # Bound the shortest signed delta between consecutive motor position frames.
 ODOMETRY_PULSE_JUMP_LIMIT = 100_000
 
@@ -270,17 +281,17 @@ class BunkerCAN:
             state = dict(self._system_state or {})
             age = time.monotonic() - self._system_state_at
         if not state or age > STATUS_TIMEOUT_S:
-            raise RuntimeError("CAN system-state feedback is missing or stale")
+            raise RuntimeError(STALE_FEEDBACK)
         return state
 
     def validate_target(self, linear: float, angular: float) -> tuple[float, float]:
         state = self._fresh_system_state()
         if state["vehicle_state"] != protocol.VEHICLE_NORMAL:
-            raise RuntimeError("底盘状态异常或急停；拒绝运动指令")
+            raise RuntimeError(ABNORMAL_STATE)
         if state.get("error_flags", 0) & 0xB5:
-            raise RuntimeError("底盘故障位指示遥控器失联、电机通讯故障或急停；拒绝运动")
+            raise RuntimeError(CRITICAL_FAULT)
         if state["control_mode"] != protocol.CONTROL_CAN:
-            raise RuntimeError("底盘不在 CAN 控制模式；请先通过物理遥控器切换控制权")
+            raise RuntimeError(NOT_IN_CAN_MODE)
         linear = self._limit(linear, float(self.config.get("max_linear_m_s", 1.0)), "linear")
         angular_limit = math.radians(float(self.config.get("max_angular_deg_s", 60.0)))
         angular = self._limit(angular, angular_limit, "angular")
@@ -329,10 +340,10 @@ class BunkerCAN:
                 with self._lock:
                     if self._last_tx_error or self._target_cancel_reason not in (
                             None, "motion stopped", "motion lease expired"):
-                        raise RuntimeError("CAN servo transmission or safety fault")
+                        raise RuntimeError(TX_FAULT)
                     remaining = (servo_deadline_ms - time.time() * 1000) / 1000
                     if remaining <= 0:
-                        raise RuntimeError("Navi frame expired before CAN target update")
+                        raise RuntimeError(TARGET_EXPIRED)
                     self._set_target(linear, angular, min(lease_s, remaining))
             return
         self._set_target(linear, angular, lease_s)

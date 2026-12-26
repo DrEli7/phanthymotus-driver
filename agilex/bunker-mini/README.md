@@ -124,6 +124,10 @@ permission defaults to enabled and can be disabled with
 查明总线或反馈故障并排除风险，另行获得授权后才可重启。不得用重启代替停车确认。
 若停车时底盘反馈过期或已切出 CAN 模式，驱动不争抢控制权。此时 `last_error` 报
 `StopSkipped` 并保持锁定。定时动作的停车回执在 `result.stop`，与动作本身的终态分开。
+定时动作因安全条件取消时也保留成功返回的停车回执。如果停车抛错，检查
+`result.stop_failed`。伺服异常暂停后，先读 `info.last_fault` 核对异常类型和可公开的
+底盘拒绝原因，再检查 `last_error` 与 `stop_failed`。未知异常的原因留空。
+成功重新启动或恢复接收时清除 `last_fault`。底盘自身的通信保护无法证明车辆已经停稳。
 短暂断流且停车发送成功时，新的有效帧会恢复输入，恢复事件见日志和 `info.last_activity`。
 默认部署仍执行原始 CAN 初始化与降权步骤。显式指定测试命令时只运行该命令，不启动硬件服务。
    本次仅做离线模拟，真机未验证。

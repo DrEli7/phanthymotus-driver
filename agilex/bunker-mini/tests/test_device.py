@@ -129,7 +129,8 @@ def test_move_worker_reports_safety_cancellation_as_error(reason):
     with patch("device._acp_notify") as notify:
         device._run_move("action-safety", threading.Event(), 0.1, 0.0, 1.0)
     notify.assert_called_once_with("action-safety", "error", {
-        "error": "MotionSafetyCancellation", "message": reason})
+        "error": "MotionSafetyCancellation", "message": reason,
+        "stop": {"state": "stopped"}})
 
 
 def test_move_advertises_async_completion_contract():

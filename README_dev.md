@@ -1802,6 +1802,21 @@ startup must also be step-limited. For compatible live limit changes, use
 `reconfigure(descriptor)` to preserve admission and arbitration state rather
 than calling `reset()`.
 
+For a pause and resume on the same subscription, call
+`sink.rearm(min_stamp_ms=...)` before accepting new commands. The lower
+bound is inclusive and can only advance. For integer millisecond stamps,
+use the transition timestamp plus one to exclude messages from the same
+millisecond. This preserves source, sequence, priority, step baseline,
+watchdog, lease and abort state. It neither stops motion nor clears a fault.
+Use `rebase` separately when the actual output has changed.
+
+`sink.validate(msg)` returns an early refusal or `None`. It checks the
+contract, freshness and any enabled raw bounds without applying a target,
+consuming a sequence or reserving priority. A clean result does not grant
+permission to move. Always use `submit` for the final decision. Pass
+`record_rejection=True` only when discarding a refused packet immediately,
+so it is counted once.
+
 
 **Give an unactuatable axis `lower == upper == 0`, do not omit it.** A ground
 base has no `vz`, `wx` or `wy`, and the vector is six wide regardless. Pinning
@@ -1978,6 +1993,7 @@ The chain, in order:
 |---|-------|---------|
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
+| 2a | optional raw bounds before arbitration (`reject_raw_bounds=True`, default off) | **REJECTED** |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |
@@ -1986,6 +2002,11 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
+
+Step 2a uses the position and velocity bounds from step 5 on the original
+input, before slew limiting can hide an out-of-range request. Step 5 still
+checks the resulting output. A stamp older than the session floor is
+**REJECTED** during the freshness check.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

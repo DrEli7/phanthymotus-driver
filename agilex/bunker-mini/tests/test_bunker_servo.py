@@ -161,6 +161,22 @@ def test_malformed_json_or_can_failure_pauses_and_stops():
     d.servo.on_command(command())
     assert d.servo.paused
     assert d.servo.last_error == "RuntimeError"
+    assert d.servo.dispatch("info", {})["last_fault"] == {"type": "RuntimeError", "reason": None}
+
+
+def test_target_expiry_reason_survives_the_brake_receipt():
+    d = device()
+    start(d)
+    with patch.object(d.can, "set_target", side_effect=RuntimeError(
+            "Navi frame expired before CAN target update")):
+        d.servo.on_command(command())
+    info = d.servo.dispatch("info", {})
+    assert info["state"] == "paused"
+    assert not info["stop_failed"]
+    assert info["last_fault"]["reason"] == "Navi frame expired before CAN target update"
+    assert info["last_fault"]["type"] == "RuntimeError"
+    resume(d)
+    assert d.servo.dispatch("info", {})["last_fault"] is None
 
 
 def test_direct_move_pauses_servo_and_stream_cannot_replace_or_stop_direct_move():

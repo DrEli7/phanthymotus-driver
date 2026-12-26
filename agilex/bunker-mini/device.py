@@ -475,8 +475,7 @@ class BunkerMiniDevice:
                 if target_started:
                     try:
                         stopped = self.servo.stop_locked()
-                        if not result:
-                            result["stop"] = stopped
+                        result["stop"] = stopped
                     except Exception as exc:
                         status = "error"
                         result.setdefault("error", type(exc).__name__)

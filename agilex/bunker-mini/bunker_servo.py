@@ -4,6 +4,7 @@ import json
 import math
 import time
 
+from can_runtime import SERVO_GUARD_REASONS, TX_FAULT
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
@@ -74,6 +75,7 @@ class BunkerServo:
         self.last_error = ""
         self._generation = 0
         self.stop_failed = False
+        self.last_fault = None
         self.last_activity = None
 
     def get_tool(self):
@@ -137,12 +139,17 @@ class BunkerServo:
         status = self.device.can.target_status()
         if status["last_tx_error"] or status["cancel_reason"] not in (
                 None, "motion lease expired", "motion stopped"):
-            raise RuntimeError("CAN servo transmission or safety fault")
+            raise RuntimeError(TX_FAULT)
 
     def _fault(self, exc):
         if self.stop_failed:
             return
         self.last_error = type(exc).__name__
+        # Keep the cause separate from the subsequent zero-send outcome.
+        # Never echo a malformed payload or arbitrary exception details.
+        reason = str(exc) if isinstance(exc, RuntimeError) else ""
+        self.last_fault = {"type": self.last_error,
+                           "reason": reason if reason in SERVO_GUARD_REASONS else None}
         self.paused = True
         try:
             self.stop_locked()
@@ -214,6 +221,7 @@ class BunkerServo:
                         "topic_in": ([{"format": "control/velocity", "topic": self.topic}]
                                      if self.running and self.topic else []),
                         "last_error": self.last_error, "stop_failed": self.stop_failed,
+                        "last_fault": self.last_fault,
                         "last_activity": self.last_activity,
                         "sink": self.sink.stats() if self.sink else {}}
             if action == "stop":
@@ -279,5 +287,6 @@ class BunkerServo:
             self.running = True
             self.paused = False
             self.last_error = ""
+            self.last_fault = None
             return {"state": "running", "input_topic": self.topic,
                     "control_interface": self.descriptor}
