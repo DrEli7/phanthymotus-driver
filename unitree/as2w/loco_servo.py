@@ -104,6 +104,10 @@ class LocoServoPlugin:
         self._namespace = namespace
         self._executor = executor
         self._proxy = proxy
+        # RpcProxy.__getattr__ forwards arbitrary names to the sport SDK.
+        # Bind the dedicated reader only when the proxy class declares it.
+        open_reader = getattr(type(proxy), "open_servo_reader", None)
+        self._state_reader = open_reader(proxy) if open_reader is not None else None
         self._loco = loco_plugin
         self._special_motion = special_motion_plugin
         self._controlled_spatial = controlled_spatial_plugin
@@ -130,6 +134,7 @@ class LocoServoPlugin:
         self._applied = 0
         self._holds = 0
         self._dropped_while_paused = 0
+        self._dropped_window_changes = 0
         self._refused = 0
         self._sdk_errors = 0
         self._last_ret = 0
@@ -503,16 +508,21 @@ class LocoServoPlugin:
         # Only consult class constants. Unknown implementations have no budget.
         channel = getattr(type(self._proxy), "SPORT_TIMEOUT_S", None)
         sdk = getattr(type(self._proxy), "SPORT_SDK_TIMEOUT_S", None)
+        isolated = self._state_reader is not None
+        read = getattr(type(self._proxy), "SERVO_STATE_TIMEOUT_S", None) if isolated else channel
+        read_sdk = getattr(type(self._proxy), "SERVO_STATE_SDK_TIMEOUT_S", None) if isolated else sdk
         return {
             "watchdog_ms": self._descriptor.watchdog_ms,
             "max_obs_age_ms": self._descriptor.max_obs_age_ms,
             "tick_ms": int(TICK_S * 1000),
             "sport_timeout_ms": None if channel is None else int(channel * 1000),
             "sport_sdk_timeout_ms": None if sdk is None else int(sdk * 1000),
-            "one_query_then_stop_budget_ms": None if channel is None else int(channel * 2000),
+            "servo_state_isolated": isolated,
+            "servo_state_timeout_ms": None if read is None else int(read * 1000),
+            "servo_state_sdk_timeout_ms": None if read_sdk is None else int(read_sdk * 1000),
+            "one_query_then_stop_budget_ms": None if isolated or channel is None else int(channel * 2000),
             "stop_latency_upper_bound_ms": None,
-            "warning": "GetState 与 StopMove 串行。排队和调度耗时无确定上限，"
-                       "看门狗周期和 RPC 超时均不保证实际停稳时间。",
+            "warning": "运动调用、设备响应和调度耗时无确定上限，看门狗周期和 RPC 超时均不保证实际停稳时间。",
         }
 
     def _info(self):
@@ -531,6 +541,7 @@ class LocoServoPlugin:
                 "applied": self._applied,
                 "holds": self._holds,
                 "dropped_while_paused": self._dropped_while_paused,
+                "dropped_window_changes": self._dropped_window_changes,
                 "refused": self._refused,
                 "sdk_errors": self._sdk_errors,
                 "last_ret": self._last_ret,
@@ -614,6 +625,7 @@ class LocoServoPlugin:
                 self._dropped_while_paused += 1
                 return
             if window is not self._window:
+                self._dropped_window_changes += 1
                 return
             if any(self._last_output):
                 sink.tick()
@@ -621,6 +633,7 @@ class LocoServoPlugin:
                     self._dropped_while_paused += 1
                     return
                 if window is not self._window:
+                    self._dropped_window_changes += 1
                     return
             if check:
                 self._posture_error = posture
@@ -665,7 +678,10 @@ class LocoServoPlugin:
         else:  # flat /work layout in the driver image
             from device import LocoPlugin
         try:
-            code, state = self._proxy.GetState()
+            if self._state_reader is not None:
+                code, state = self._state_reader.call("GetState")
+            else:
+                code, state = self._proxy.GetState()
         except Exception as exc:
             return f"读不到运动状态（{exc}）"
         if type(code) is not int or code != 0 or not isinstance(state, dict):

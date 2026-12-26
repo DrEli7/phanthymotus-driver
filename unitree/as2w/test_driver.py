@@ -506,6 +506,123 @@ class TestDriverContracts(unittest.TestCase):
     def test_led_keepalive_interval_is_half_a_second(self):
         self.assertEqual(0.5, self.device.LedPlugin.KEEPALIVE_INTERVAL_S)
 
+    def test_navi_rpc_brake_reaches_worker_before_blocked_posture_read_finishes(self):
+        import queue
+        rpc = _load("as2w_rpc_isolation", ROOT / "rpc_proxy.py")
+        entered, release, brake = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        class Client:
+            def Init(self): pass
+            def SetTimeout(self, timeout): self.timeout = timeout
+            def GetState(self, state):
+                calls.append(("read", self))
+                if len(calls) > 2:
+                    entered.set()
+                    release.wait(3)
+                state["fsm_name"] = "AI_STAND_UP"
+                return 0
+            def Move(self, *_):
+                calls.append(("move", self))
+                return 0
+            def StopMove(self):
+                calls.append(("stop", self))
+                brake.set()
+                return 0
+
+        modules = {
+            "unitree_sdk2py.core.channel": types.SimpleNamespace(ChannelFactoryInitialize=lambda *_: None),
+            "unitree_sdk2py.as2.sport.sport_client": types.SimpleNamespace(SportClient=Client),
+            "unitree_sdk2py.a2.audio.audio_client": types.SimpleNamespace(AudioClient=Client),
+        }
+        # Run the real channel, dispatcher and workers with local queues.
+        ctx = types.SimpleNamespace(Queue=queue.Queue, Process=threading.Thread)
+        with patch.dict(sys.modules, modules), patch.object(rpc, "_install_logsafe"), \
+                patch.object(rpc.multiprocessing, "get_context", return_value=ctx):
+            proxy = rpc.RpcProxy()
+            try:
+                s, _ = self._started_servo(proxy)
+                now = [1000]
+                s._sink._clock = lambda: now[0]
+                s._on_message(self._velocity_message(ttl_ms=200))
+                reader = threading.Thread(target=s._on_message, args=(self._velocity_message(2),))
+                reader.start()
+                self.assertTrue(entered.wait(1))
+                now[0] += 201
+                timer = threading.Thread(target=s._tick)
+                timer.start()
+                try:
+                    self.assertTrue(brake.wait(.6), "brake was queued behind GetState")
+                    self.assertFalse(release.is_set())
+                finally:
+                    release.set()
+                    timer.join(2)
+                    reader.join(2)
+                self.assertEqual(["read", "read", "move", "read", "stop"], [k for k, _ in calls])
+                self.assertIs(calls[2][1], calls[4][1])
+                self.assertIsNot(calls[3][1], calls[4][1])
+                timing = s.dispatch("info", {})["timing"]
+                self.assertTrue(timing["servo_state_isolated"])
+                self.assertEqual(200, timing["servo_state_timeout_ms"])
+                self.assertEqual(100, timing["servo_state_sdk_timeout_ms"])
+                self.assertEqual(.1, calls[3][1].timeout)
+                self.assertEqual(5., calls[4][1].timeout)
+                self.assertIsNone(timing["stop_latency_upper_bound_ms"])
+                self.assertEqual(1, s.dispatch("info", {})["dropped_window_changes"])
+                self.assertEqual(3104, proxy.open_servo_reader().call("Move", 1, 0, 0))
+                self.assertEqual(5, len(calls))
+            finally:
+                release.set()
+                proxy.stop()
+            for channel in (proxy._sport, proxy._audio_led, proxy._servo_state):
+                self.assertFalse(channel._process.is_alive())
+
+    def test_navi_rpc_sdk_timeout_removes_only_the_expired_request(self):
+        # Use the bundled Future and queue. No DDS transport or robot needed.
+        sdk = ROOT / "unitree_sdk2py"
+        with patch.dict(sys.modules, {
+                "test_as2w_sdk.idl.unitree_api.msg.dds_": types.SimpleNamespace(Response_=object)}):
+            _load("test_as2w_sdk.utils.future", sdk / "utils/future.py")
+            rpc = _load("test_as2w_sdk.rpc.request_future", sdk / "rpc/request_future.py")
+            pending = rpc.RequestFutureQueue()
+            active = rpc.RequestFuture()
+            pending.Set(101, active)
+            for key in range(100):
+                future = rpc.RequestFuture()
+                pending.Set(key, future)
+                self.assertEqual(rpc.FutureResult.FUTUTE_ERR_TIMEOUT, future.GetResult(.0001).code)
+                pending.Remove(key)
+                pending.Remove(key)
+            self.assertEqual(0, sum(pending.Get(i) is not None for i in range(100)))
+            self.assertIs(active, pending.Get(101))
+            self.assertIsNone(pending.Get(101))
+
+    def test_navi_rpc_read_timeout_has_no_backlog_or_fallback_to_motion_channel(self):
+        import queue
+        rpc = _load("as2w_rpc_timeout", ROOT / "rpc_proxy.py")
+        ctx = types.SimpleNamespace(Queue=queue.Queue, Process=threading.Thread)
+        def delayed(commands, results, interface, kind):
+            results.put({"ready": True})
+        with patch.object(rpc, "_serve", side_effect=delayed), \
+                patch.object(rpc.multiprocessing, "get_context", return_value=ctx):
+            proxy = rpc.RpcProxy()
+            try:
+                channel = proxy.open_servo_reader()
+                channel._timeout = .005
+                self.assertEqual((3104, {}), channel.call("GetState"))
+                for _ in range(10):
+                    self.assertEqual((3104, {}), channel.call("GetState"))
+                self.assertEqual(1, channel._commands.qsize())
+                channel._results.put({"request_id": 1, "result": (0, {"fsm_name": "AI_STAND_UP"})})
+                channel._results.put({"request_id": 2, "result": (0, {"fsm_name": "AI_FALL"})})
+                self.assertEqual((0, {"fsm_name": "AI_FALL"}), channel.call("GetState"))
+                channel._startup_error = "unavailable"
+                s = self.loco_servo.LocoServoPlugin({}, "test", object(), proxy)
+                self.assertEqual("error", s.dispatch("start", {"input_topic": "/cmd"})["state"])
+                self.assertTrue(proxy._sport._commands.empty())
+            finally:
+                proxy.stop()
+
     def test_rpc_channel_ignores_late_timed_out_results(self):
         rpc = _load("as2w_rpc_under_test", ROOT / "rpc_proxy.py")
         channel = rpc._RpcChannel.__new__(rpc._RpcChannel)

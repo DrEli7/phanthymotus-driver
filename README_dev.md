@@ -2010,6 +2010,12 @@ and the original watchdog and lease deadlines survive a resume. Use
 `rebase` separately if the driver has confirmed a new output baseline.
 Even `reset()` retains the timestamp threshold while clearing sequence history.
 
+For AS2-W, persistent `configSchema` fields for `dry_run` and
+`require_standing` restrict the boolean to `enum: [true]` so Core can
+restore enabled protections. Do not rely on a modal to enforce this.
+The driver also rejects disabling a protection without explicit confirmation
+in that request. Keep confirmation out of persistent and model-facing fields.
+
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
 wired something up wrong, and has to be visible. Do not collapse the two.
