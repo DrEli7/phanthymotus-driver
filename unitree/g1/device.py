@@ -1607,13 +1607,18 @@ class LocoPlugin:
     def set_loco_servo(self, servo) -> None:
         self._loco_servo = servo
 
-    def _pause_loco_servo(self) -> None:
+    def _pause_loco_servo(self) -> dict | None:
         servo = getattr(self, "_loco_servo", None)
-        if servo is not None:
-            try:
-                servo.dispatch("pause", {})
-            except Exception as exc:
-                print(f"[Loco] Failed to pause loco_servo before explicit command: {exc}", flush=True)
+        if servo is None:
+            return None
+        try:
+            reply = servo.dispatch("pause", {})
+        except Exception as exc:
+            return {"error": f"loco_servo 暂停失败：{exc}"}
+        if (not isinstance(reply, dict) or reply.get("state") not in ("paused", "idle")
+                or reply.get("error") or reply.get("ok") is False or reply.get("stop_fault")):
+            return {"error": "loco_servo 未确认暂停，拒绝交接底盘", "servo": reply}
+        return None
 
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""
@@ -1846,7 +1851,9 @@ class LocoPlugin:
                 return {"state": "running", "topic_out": [{"topic": topic, "format": "data/json"}]}
             return None
         if action == "move":
-            self._pause_loco_servo()
+            error = self._pause_loco_servo()
+            if error:
+                return error
             from uuid import uuid4
             vx = float(args.get("vx", 0))
             vy = float(args.get("vy", 0))
@@ -1892,11 +1899,14 @@ class LocoPlugin:
             return result
         elif action in ("switch_mode", "lie2standup", "standup2lie", "standup2squat",
                         "squat2standup", "emergency_stop", "get_current_mode"):
-            if action != "get_current_mode":
-                self._pause_loco_servo()
             # x-action-params split: action is the mode directly
             # Legacy: action == "switch_mode" with mode in args
             mode = action if action != "switch_mode" else args.get("mode", "")
+
+            if mode != "get_current_mode":
+                error = self._pause_loco_servo()
+                if error and mode != "emergency_stop":
+                    return error
 
             # 阻尼 is the guaranteed fallback mode — the vendor doc states it can
             # always be entered, so emergency_stop must not be gated on anything.
@@ -2008,7 +2018,9 @@ class LocoPlugin:
                                  f"standup2squat, squat2standup, emergency_stop, "
                                  f"get_current_mode"}
         elif action == "switch_mode_expert":
-            self._pause_loco_servo()
+            error = self._pause_loco_servo()
+            if error:
+                return error
             fid = int(args.get("fsm_id", 0))
             ret = self._client.SetFsmId(fid)
             return {"ret": ret, "fsm_id": fid}

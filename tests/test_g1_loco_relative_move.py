@@ -421,12 +421,14 @@ class TestLocoServoArbitration(unittest.TestCase):
         card.active = None
         self.assertEqual(servo.calls, [])
 
-    def test_a_failing_servo_does_not_block_the_point_move(self):
+    def test_a_failing_servo_blocks_the_point_move(self):
         servo = _RecordingServo(refuse=True)
-        card, _ = self.card(servo)
+        card, backend = self.card(servo)
         result = card.dispatch('move', {'x': .5})
-        self.addCleanup(card.cancel_and_stop)
-        self.assertEqual(result.get('state'), 'moving', msg=result)
+        self.assertIn('servo refused', result.get('error', ''), msg=result)
+        self.assertEqual(servo.calls, ['pause'])
+        self.assertIsNone(card.active)
+        self.assertEqual(backend.calls, [])
 
     def test_pause_and_info_reach_the_peer_card_while_this_one_holds_the_base(self):
         card, _ = self.card()

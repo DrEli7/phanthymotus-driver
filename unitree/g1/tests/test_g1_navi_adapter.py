@@ -374,7 +374,7 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 0)
         self.assertEqual(servo._info()["applied"], 1)
 
-        # Switch to live + standing FSM 500 -> bounded SetVelocity(duration=0.5)
+        # Switch to live + FSM 500: the 300 ms frame expires before the 0.5 s SDK cap.
         res_live = servo.dispatch("config", {"dry_run": False})
         self.assertTrue(res_live["ok"])
         servo._on_message(self._make_cmd(101, vx=0.15, wz=0.20))
@@ -382,7 +382,9 @@ class TestG1LocoServo(unittest.TestCase):
         vx, vy, wz, dur = client.vel_calls[-1]
         self.assertAlmostEqual(vx, 0.15)
         self.assertAlmostEqual(wz, 0.20)
-        self.assertAlmostEqual(dur, 0.5)
+        self.assertEqual(servo._info()["cmd_duration_s"], 0.5)
+        self.assertGreater(dur, 0)
+        self.assertLessEqual(dur, 0.3)
 
         # Non-standing FSM (1 = Damp) refuses SDK dispatch AND actively brakes
         # the preceding live velocity lease once on the posture transition.

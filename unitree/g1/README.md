@@ -17,6 +17,7 @@
 | 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
 | 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
+| 导航底盘 | `loco_servo` | 默认启用并空跑，接收 Navi 的单路速度流 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -25,6 +26,13 @@
 | 外接设备 | `ext_mic`、`ext_camera` | 启用；外接麦克风和相机 |
 
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
+
+## 连接 Navi 底盘速度流
+
+1. 启用 `plugins.loco`，搜索 `loco_servo`。随包配置和旧挂载缺开关时默认空跑，明确设置 `plugins.loco_servo.enabled: false` 时不注册。配置文件在驱动启动时读取。
+2. 将 Navi 的 `cmd`（端口 0，`control/velocity`）只接到一张 `loco_servo`。先在画布勾选空跑，保存后立即生效。项目启动时检查 `info` 中的话题、`dry_run`、来源、序号和 `last_twist`。前后和横向速度用 m/s，偏航用 rad/s。空跑只验证数据，不向 SDK 发运动指令。
+3. 指令须来自同一来源，序号递增。核对 10 Hz 时 Navi 给出的有效期 200 ms，观测年龄小于 500 ms。实控还须有底盘控制权和新鲜站立状态。确认现场、安全条件和动作授权后才能手动关闭空跑。仅转向可设 `rotate_only`，切回空跑会先请求停车。
+4. 先验证首帧从零限步、分轴归零不残留，再验全零、暂停、失联、旧帧、失败和恢复。停车回执异常会锁止，确认现场后手动执行 `stop`，收到成功回执才能重启。SDK 回执不证明已经停稳。本次仅有离线模拟结果，真实画布、传感器、制动时延和距离均待验证。
 
 ## 实时动作调速
 

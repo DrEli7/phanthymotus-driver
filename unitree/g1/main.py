@@ -137,15 +137,19 @@ class G1DeviceBundle:
             self._plugins.append(loco_plugin)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
-        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        # Legacy mounts with loco enabled also expose the card, initially dry.
+        if servo_cfg.get("enabled", plugins_cfg.get("loco", {}).get("enabled", False)) is True:
             if not plugins_cfg.get("loco", {}).get("enabled", False):
                 raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            if "enabled" not in servo_cfg:
+                servo_cfg = {**servo_cfg, "dry_run": True}
             from loco_servo import G1LocoServoPlugin, create_servo_client
             from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
             # Init() resets SDK timeout to 5s, so SetTimeout(0.05) must run after Init().
             servo_client = create_servo_client(LocoClient, 0.05)
             servo_plugin = G1LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, executor,
+                servo_cfg, namespace, executor,
                 servo_client, loco_state.node.get_fsm,
                 can_start=loco_plugin.is_base_available)
             loco_plugin.set_loco_servo(servo_plugin)

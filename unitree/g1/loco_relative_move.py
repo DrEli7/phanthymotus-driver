@@ -95,7 +95,7 @@ class LocoRelativeMovePlugin:
         """Wire the streaming velocity card so this one can pause it (see `_pause_loco_servo`)."""
         self._loco_servo = servo
 
-    def _pause_loco_servo(self) -> None:
+    def _pause_loco_servo(self) -> dict | None:
         """Hand the base over from a running policy stream to this explicit motion.
 
         `LocoPlugin` already does this for `loco`'s own moves, but `can_start`
@@ -105,11 +105,16 @@ class LocoRelativeMovePlugin:
         outranks a running policy, never the other way round.
         """
         servo = getattr(self, "_loco_servo", None)
-        if servo is not None:
-            try:
-                servo.dispatch("pause", {})
-            except Exception as exc:
-                print(f"[loco_relative_move] Failed to pause loco_servo: {exc}", flush=True)
+        if servo is None:
+            return None
+        try:
+            reply = servo.dispatch("pause", {})
+        except Exception as exc:
+            return {"error": f"loco_servo 暂停失败：{exc}"}
+        if (not isinstance(reply, dict) or reply.get("state") not in ("paused", "idle")
+                or reply.get("error") or reply.get("ok") is False or reply.get("stop_fault")):
+            return {"error": "loco_servo 未确认暂停，拒绝交接底盘", "servo": reply}
+        return None
 
     def get_tools(self):
         return [{
@@ -226,7 +231,9 @@ class LocoRelativeMovePlugin:
             # Take the base from a running velocity stream before, not after,
             # committing to this motion. A no-op or an already-busy refusal
             # above must not brake a policy that was running fine.
-            self._pause_loco_servo()
+            error = self._pause_loco_servo()
+            if error:
+                return error
             if self.can_start:
                 try:
                     ownership = self.can_start()

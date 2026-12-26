@@ -8,7 +8,7 @@ step clamp, hard limits, 300ms watchdog), and forwards bounded-duration velocity
 commands to G1's `LocoClient.SetVelocity(vx, vy, wz, duration)`.
 
 Safety properties:
-  * **Bounded velocity duration (`0.5s`)**: never sends the SDK's 10-day
+  * **Velocity duration capped by the frame lease and `cmd_duration_s`**: never sends the SDK's 10-day
     `continuous_move=True` command. Even if this container crashes or is killed,
     G1's onboard controller stops locomotion once the short duration expires.
   * **300ms software watchdog + serialized SDK lock**: watchdog, pause, stop,
@@ -136,6 +136,45 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
     }
 
 
+def _single_topic(args):
+    topics = args.get("input_topics", [])
+    if not isinstance(topics, list) or len(topics) > 1:
+        return ""
+    names = ([args["input_topic"]] if "input_topic" in args else []) + topics
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        return ""
+    unique = {name.strip() for name in names}
+    return unique.pop() if len(unique) == 1 else ""
+
+
+def _wire_problem(command, descriptor, source, since_ms):
+    """Check the *requested* twist before the sink applies slew limiting."""
+    if not isinstance(command, dict) or command.get("gripper") is not None:
+        return "只接受底盘 twist 对象"
+    sender = command.get("source")
+    if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
+        return "来源缺失或变化，请停止后重新接线"
+    if sender in ("navi_head", "mcp__actucore__navi_head"):
+        return "Navi 头部速度不能接到底盘"
+    contract = command.get("control_interface", {})
+    if (not isinstance(contract, dict) or command.get("frame", "base_link") != "base_link"
+            or contract.get("frame", "base_link") != "base_link"
+            or contract.get("joint_names", AXIS_NAMES) != AXIS_NAMES):
+        return "底盘只接受 base_link 坐标系的标准 twist 轴序"
+    seq = command.get("seq")
+    if type(seq) is not int or seq < 0 or seq.bit_length() > 1023:
+        return "无效序号"
+    stamp = command.get("stamp_ms")
+    if type(stamp) in (int, float) and stamp < since_ms:
+        return "指令早于当前启动或恢复时间"
+    values = command.get("values")
+    if isinstance(values, list):
+        for name, value, lo, hi in zip(descriptor.joint_names, values, descriptor.lower, descriptor.upper):
+            if type(value) not in (int, float) or not lo <= value <= hi:
+                return f"{name} 无效或超出 [{lo}, {hi}]"
+    return ""
+
+
 class G1LocoServoPlugin:
     PREFIX = "loco_servo"
     _TOGGLES = ("dry_run", "rotate_only", "require_standing")
@@ -163,6 +202,12 @@ class G1LocoServoPlugin:
         if not (math.isfinite(self._min_wz) and 0.0 <= self._min_wz <= 1.0):
             raise ValueError("loco_servo.min_wz must be in [0.0, 1.0]")
 
+        for key in self._TOGGLES:
+            if key in cfg and not isinstance(cfg[key], bool):
+                raise ValueError(f"loco_servo.{key} 必须是布尔值")
+        width = cfg.get("footprint_half_width", FOOTPRINT_HALF_WIDTH_M)
+        if type(width) not in (int, float) or not math.isfinite(width) or width <= 0:
+            raise ValueError("loco_servo.footprint_half_width 必须为正数")
         self._dry_run = bool(cfg.get("dry_run", True))
         self._rotate_only = bool(cfg.get("rotate_only", False))
         self._require_standing = bool(cfg.get("require_standing", True))
@@ -177,7 +222,15 @@ class G1LocoServoPlugin:
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
+        # ControlSink is stateful. Serialize submit/tick/rebase with lifecycle
+        # changes, including a live-to-dry switch on the HTTP thread.
+        self._stream_lock = threading.RLock()
         self._sdk_lock = threading.Lock()
+        self._source = ""
+        self._since_ms = 0
+        self._stop_fault = False
+        self._command = None
+        self._apply_error = ""
         self._epoch = 0
 
         self._sink: ControlSink | None = None
@@ -198,10 +251,8 @@ class G1LocoServoPlugin:
         self._last_command: dict | None = None
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
+        self._awaiting_sdk = False
         self._watchdog_held = False
-        self._apply_rejected_posture = False
-        self._sdk_err_streak = 0
-        self._stop_err_streak = 0
         self._fsm_problem = ""
 
     # ── bundle lifecycle (deliberately inert on boot) ────────────────────────
@@ -213,7 +264,8 @@ class G1LocoServoPlugin:
     def stop(self):
         with self._lock:
             self._shutdown = True
-        self._stop()
+        with self._stream_lock:
+            self._stop()
 
     # ── MCP tool schema & dispatch ───────────────────────────────────────────
 
@@ -309,6 +361,10 @@ class G1LocoServoPlugin:
         }
 
     def dispatch(self, action: str, args: dict):
+        with self._stream_lock:
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action: str, args: dict):
         if action == "info":
             return self._info()
         if action == "start":
@@ -325,35 +381,33 @@ class G1LocoServoPlugin:
 
     # ── actions ──────────────────────────────────────────────────────────────
 
-    def _apply_toggles(self, args: dict) -> dict | None:
-        changed = {}
+    def _toggle_error(self, args):
         for key in self._TOGGLES:
-            if key in args and args[key] is not None:
-                if not isinstance(args[key], bool):
-                    return {"error": f"{key} 必须是布尔值", "code": "INVALID_ARGUMENT"}
-                changed[key] = args[key]
-        if not changed:
-            return None
-        need_stop = False
-        enabled_live = False
-        with self._lock:
-            if "dry_run" in changed:
-                if not self._dry_run and changed["dry_run"] and self._running:
-                    need_stop = True
-                if self._dry_run and not changed["dry_run"]:
-                    enabled_live = True
-                self._dry_run = changed["dry_run"]
-            if "rotate_only" in changed:
-                self._rotate_only = changed["rotate_only"]
-            if "require_standing" in changed:
-                self._require_standing = changed["require_standing"]
-        if enabled_live:
-            print("[loco_servo] live control enabled (dry_run=False)", flush=True)
-        if need_stop:
-            # Switching live -> dry_run while running should actively brake first.
-            self._hold(force_live=True)
-            self._rebase_zero()
-        return changed
+            if key in args and not isinstance(args[key], bool):
+                return {"ok": False, "state": "error", "code": "INVALID_ARGUMENT",
+                        "message": f"{key} 必须是布尔值"}
+        if self._stop_fault:
+            return self._fault_reply()
+        return None
+
+    def _apply_toggles(self, args):
+        changes = {k: args[k] for k in self._TOGGLES
+                   if k in args and args[k] != getattr(self, "_" + k)}
+        if changes:
+            if self._running and not self._paused and not self._dry_run:
+                if not self._hold():
+                    return self._fault_reply()
+            for key, value in changes.items():
+                setattr(self, "_" + key, value)
+            self._rearm()
+            if changes.get("dry_run") is False:
+                print("[loco_servo] live control enabled (dry_run=False)", flush=True)
+        return changes
+
+    def _fault_reply(self):
+        return {"state": "error", "ok": False, "code": "STOP_UNCONFIRMED",
+                "message": "停车未确认，禁止恢复。请检查现场并手动执行 stop。",
+                "last_stop_ret": self._last_stop_ret}
 
     def _status_summary(self) -> dict:
         posture_problem = self._posture_problem()
@@ -379,6 +433,8 @@ class G1LocoServoPlugin:
                 "holds": self._holds,
                 "refused": self._refused,
                 "sdk_errors": self._sdk_errors,
+                "stop_fault": self._stop_fault,
+                "source": self._source,
                 "suppressed_translations": self._suppressed_translations,
                 "last_twist": list(self._last_twist) if self._last_twist else None,
                 "fsm": fsm_snapshot,
@@ -387,41 +443,22 @@ class G1LocoServoPlugin:
             }
 
     def _config(self, args: dict) -> dict:
+        error = self._toggle_error(args)
+        if error:
+            return error
         changed = self._apply_toggles(args)
-        if isinstance(changed, dict) and "error" in changed:
-            summary = self._status_summary()
-            return {
-                "ok": False,
-                "state": summary["state"],
-                "code": changed.get("code", "INVALID_ARGUMENT"),
-                "message": changed["error"],
-                "dry_run": summary["dry_run"],
-                "require_standing": summary["require_standing"],
-            }
-        return {
-            "ok": True,
-            "status": "configured",
-            "config": changed or {},
-            **self._status_summary(),
-        }
+        if self._stop_fault:
+            return self._fault_reply()
+        return {"ok": True, "status": "configured", "config": changed, **self._status_summary()}
 
     def _start(self, args: dict) -> dict:
-        toggle_res = self._apply_toggles(args)
-        if isinstance(toggle_res, dict) and "error" in toggle_res:
-            return {
-                "ok": False,
-                "state": "error",
-                "code": toggle_res.get("code", "INVALID_ARGUMENT"),
-                "message": toggle_res["error"],
-            }
-
-        topic = (args.get("input_topic") or "").strip()
+        # A rejected start must never turn an existing dry subscription live.
+        topic = _single_topic(args)
         if not topic:
-            topics = args.get("input_topics") or []
-            if topics:
-                topic = str(topics[0] or "").strip()
-        if not topic:
-            return {"state": "error", "message": "缺少 input_topic，请在画布上将 control/velocity 连入 loco_servo"}
+            return {"state": "error", "message": "请在画布上仅接一路 control/velocity 到 loco_servo"}
+        error = self._toggle_error(args)
+        if error or self._stop_fault:
+            return error or self._fault_reply()
 
         busy_reason = self._check_base_available()
         if busy_reason:
@@ -430,9 +467,11 @@ class G1LocoServoPlugin:
         with self._lock:
             if self._shutdown:
                 return {"state": "error", "message": "驱动正在关闭"}
-            if self._running:
+            rewiring = self._running
+            if rewiring:
                 if topic == self._input_topic:
-                    return self._start_reply()
+                    self._apply_toggles(args)
+                    return self._fault_reply() if self._stop_fault else self._start_reply()
                 # Rewiring to a new topic: tear down old subscription first.
                 old_node, old_ticker = self._sub_node, self._ticker
                 self._sub_node = self._ticker = self._sink = None
@@ -441,9 +480,11 @@ class G1LocoServoPlugin:
             else:
                 old_node = old_ticker = None
 
-        if old_node is not None:
+        if rewiring:
             self._hold()
             self._close_node(old_node, old_ticker)
+            if self._stop_fault:
+                return self._fault_reply()
 
         with self._lock:
             self._epoch += 1
@@ -455,7 +496,8 @@ class G1LocoServoPlugin:
                 apply=self._apply,
                 on_watchdog=self._on_watchdog,
                 on_abort=self._on_abort,
-                hold_on_command_expiry=True,
+                hold_on_command_expiry=True, require_observation=True,
+                require_live_lease=True, future_tolerance_ms=0, max_ttl_ms=WATCHDOG_MS,
             )
             try:
                 self._open(topic)
@@ -463,6 +505,9 @@ class G1LocoServoPlugin:
                 self._sink = None
                 self._input_topic = ""
                 return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
+            self._apply_toggles(args)
+            self._source = ""
+            self._rearm()
             self._running = True
             return self._start_reply()
 
@@ -484,12 +529,16 @@ class G1LocoServoPlugin:
             verdict = self._can_start()
         except Exception as exc:
             return f"底盘仲裁状态不可读：{exc}"
-        if isinstance(verdict, dict) and verdict.get("available") is False:
+        if not isinstance(verdict, dict):
+            return "底盘仲裁状态不可读"
+        if verdict.get("available") is not True:
             reason = verdict.get("reason") or verdict.get("state") or "底盘正被显式运动占用"
             return f"无法启动 loco_servo：{reason}"
         return ""
 
     def _halt(self, halted: bool) -> dict:
+        if self._stop_fault:
+            return self._fault_reply()
         if not halted:
             busy_reason = self._check_base_available()
             if busy_reason:
@@ -500,6 +549,8 @@ class G1LocoServoPlugin:
                 return {"state": "error", "message": "驱动正在关闭"}
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            if halted and self._paused:
+                return self._status_summary()
             if not halted and self._paused:
                 resumed = True
             self._paused = bool(halted)
@@ -508,7 +559,10 @@ class G1LocoServoPlugin:
         if halted:
             self._hold()
             self._rebase_zero()
+            if self._stop_fault:
+                return self._fault_reply()
         elif resumed:
+            self._rearm()
             print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
         return {
             **self._status_summary(),
@@ -517,8 +571,9 @@ class G1LocoServoPlugin:
 
     def _stop(self) -> dict:
         with self._lock:
-            if not self._running:
+            if not self._running and not self._stop_fault:
                 return {"state": "idle"}
+            must_brake = self._stop_fault or not self._paused
             self._running = False
             self._paused = False
             self._watchdog_held = False
@@ -527,9 +582,13 @@ class G1LocoServoPlugin:
             node, ticker = self._sub_node, self._ticker
             self._sub_node = self._ticker = None
         try:
-            self._hold()
+            # Only an explicit, confirmed stop releases an unconfirmed brake.
+            if must_brake and self._hold(force_live=self._stop_fault):
+                self._stop_fault = False
         finally:
             self._close_node(node, ticker)
+        if self._stop_fault:
+            return self._fault_reply()
         return {"state": "idle", "last_stop_ret": self._last_stop_ret}
 
     def _interface(self) -> dict:
@@ -564,11 +623,16 @@ class G1LocoServoPlugin:
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
-        node.create_subscription(String, topic, self._on_message, qos)
-        ticker = node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
-        self._executor.add_node(node)
-        self._sub_node = node
-        self._ticker = ticker
+        owner = self._sink
+        ticker = None
+        try:
+            node.create_subscription(String, topic, lambda m: self._on_message(m, owner), qos)
+            ticker = node.create_timer(0.02, lambda: self._tick(owner))
+            self._executor.add_node(node)
+        except Exception:
+            self._close_node(node, ticker)
+            raise
+        self._sub_node, self._ticker = node, ticker
 
     def _close_node(self, node, ticker):
         if node is None:
@@ -587,85 +651,81 @@ class G1LocoServoPlugin:
         except Exception:
             pass
 
-    def _on_message(self, message):
-        with self._lock:
+    def _on_message(self, message, owner=None):
+        epoch = self._epoch
+        with self._stream_lock:
             sink = self._sink
-            dry_run = self._dry_run
-            if self._shutdown or not self._running or self._paused or sink is None:
+            if (self._shutdown or not self._running or self._paused or sink is None
+                    or self._stop_fault or epoch != self._epoch
+                    or (owner is not None and owner is not sink)):
                 return
-        try:
-            command = json.loads(message.data)
-        except (ValueError, TypeError):
-            return
-        if not dry_run:
-            problem = self._posture_problem()
+            try:
+                command = json.loads(message.data)
+            except (ValueError, TypeError, RecursionError):
+                command = None
+            problem = _wire_problem(command, self._descriptor, self._source, self._since_ms)
+            if not problem and not self._dry_run:
+                problem = self._check_base_available() or self._posture_problem()
             if problem:
-                with self._lock:
-                    self._refused += 1
-                    self._last_command = {
-                        "verdict": "REFUSED",
-                        "reason": problem,
-                        "at": time.time(),
-                    }
-                    need_brake = self._active_motion
-                    self._active_motion = False
-                if need_brake:
-                    self._hold()
-                self._rebase_zero()
+                self._refuse(problem)
                 return
-        with self._lock:
-            self._apply_rejected_posture = False
-        outcome = sink.submit(command)
-        need_rebase = False
-        with self._lock:
-            if self._apply_rejected_posture:
-                self._apply_rejected_posture = False
-                need_rebase = True
-                self._last_command = {
-                    "verdict": "REFUSED",
-                    "reason": self._fsm_problem or "posture rejected",
-                    "at": time.time(),
-                }
-            else:
-                self._last_command = {
-                    "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
-                    "reason": outcome.reason,
-                    "at": time.time(),
-                }
-                if not outcome.applied:
-                    self._refused += 1
-        if need_rebase:
-            # Post-submit rebase guarantees ControlSink's _last_values is reset
-            # to zero even if FSM flipped between pre-submit check and _apply().
-            self._rebase_zero()
-
-    def _tick(self):
-        with self._lock:
-            sink = self._sink if (self._running and not self._paused) else None
-        if sink is not None:
+            # A new frame can win the race with the 20 ms timer. Retire the
+            # previous lease before submit can overwrite its deadline.
             sink.tick()
+            if self._paused or self._stop_fault:
+                return
+            self._apply_error = ""
+            self._command = command
+            try:
+                outcome = sink.submit(command)
+            finally:
+                self._command = None
+            if not outcome.applied or self._apply_error:
+                self._refuse(self._apply_error or outcome.reason)
+                return
+            self._source = command["source"]
+            self._last_command = {"verdict": outcome.verdict.name, "reason": outcome.reason,
+                                  "at": time.time(), "seq": command["seq"]}
+
+    def _refuse(self, reason):
+        self._refused += 1
+        self._last_command = {"verdict": "REFUSED", "reason": reason, "at": time.time()}
+        if self._active_motion and not self._stop_fault:
+            self._hold()
+        # submit commits its baseline after apply returns, even when the
+        # posture changed or the SDK rejected the command.
+        self._rebase_zero()
+
+    def _tick(self, owner=None):
+        with self._stream_lock:
+            sink = self._sink
+            if (self._running and not self._paused and sink is not None
+                    and (owner is None or owner is sink)):
+                sink.tick()
+
+    def _rearm(self):
+        self._epoch += 1
+        self._since_ms = int(time.time() * 1000)
+        self._rebase_zero()
 
     def _rebase_zero(self):
         """Reset ControlSink slew baseline to zero after a confirmed hold (outside submit)."""
         with self._lock:
             sink = self._sink
         if sink is not None:
-            try:
-                sink.rebase((0.0,) * 6)
-            except Exception:
-                pass
+            sink.rebase((0.0,) * 6)
 
     def _on_watchdog(self):
         with self._lock:
-            self._watchdog_held = True
-        self._hold()
+            need_brake = (self._active_motion or self._awaiting_sdk) and not self._stop_fault
+            if need_brake:
+                self._watchdog_held = True
+        if need_brake:
+            self._hold()
         self._rebase_zero()
 
     def _on_abort(self, _reason: str = ""):
-        with self._lock:
-            self._watchdog_held = True
-        self._hold()
-        self._rebase_zero()
+        self._on_watchdog()
 
     # ── FSM admission & serialized SDK dispatch ──────────────────────────────
 
@@ -701,7 +761,7 @@ class G1LocoServoPlugin:
             duration_s = self._cmd_duration_s
 
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
-        if rotate_only and (abs(vx) > 1e-6 or abs(vy) > 1e-6):
+        if rotate_only and (vx or vy):
             vx, vy = 0.0, 0.0
             with self._lock:
                 self._suppressed_translations += 1
@@ -714,22 +774,19 @@ class G1LocoServoPlugin:
 
         problem = self._posture_problem()
         if problem:
-            with self._lock:
-                self._refused += 1
-                self._apply_rejected_posture = True
-                need_brake = self._active_motion
-                self._active_motion = False
-            if need_brake:
-                self._hold()
+            self._apply_error = problem
             return
 
+        with self._lock:
+            self._awaiting_sdk = True
         with self._sdk_lock:
             # Re-verify epoch inside SDK lock so a stale Move can never run after StopMove.
             resuming_from_hold = False
             with self._lock:
+                self._awaiting_sdk = False
                 if self._shutdown or not self._running or self._paused or self._epoch != epoch or self._dry_run:
                     return
-                if self._watchdog_held and not (abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) <= 1e-6):
+                if self._watchdog_held and (vx or vy or wz):
                     self._watchdog_held = False
                     resuming_from_hold = True
             if resuming_from_hold:
@@ -740,64 +797,56 @@ class G1LocoServoPlugin:
                     f"(vx={vx:+.2f}, vy={vy:+.2f}, wz={wz:+.2f})",
                     flush=True,
                 )
+            if not (vx or vy or wz):
+                self._brake()
+                return
+            if self._command is not None:
+                cmd = self._command
+                now = time.time() * 1000
+                left_ms = min(cmd["ttl_ms"] - (now - cmd["stamp_ms"]),
+                              MAX_OBS_AGE_MS - (now - cmd["obs_stamp_ms"]))
+                if left_ms <= 0 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
+                    self._apply_error = "等待 SDK 期间指令或观测过期"
+                    return
+                duration_s = min(duration_s, left_ms / 1000)
             try:
-                if abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) <= 1e-6:
-                    ret = self._client.StopMove()
-                    with self._lock:
-                        self._holds += 1
-                        self._last_stop_ret = ret
-                        self._last_twist = (0.0, 0.0, 0.0)
-                        self._active_motion = False
-                        if ret not in (0, None):
-                            self._sdk_errors += 1
-                        else:
-                            self._sdk_err_streak = 0
-                else:
-                    ret = self._client.SetVelocity(vx, vy, wz, duration_s)
-                    with self._lock:
-                        self._applied += 1
-                        self._last_ret = ret
-                        self._last_twist = (vx, vy, wz)
-                        self._active_motion = True
-                        if ret not in (0, None):
-                            self._sdk_errors += 1
-                        else:
-                            self._sdk_err_streak = 0
-            except Exception as exc:
-                with self._lock:
-                    self._sdk_errors += 1
-                    self._sdk_err_streak += 1
-                    streak = self._sdk_err_streak
-                if streak == 1 or streak % 100 == 0:
-                    print(f"[loco_servo] SDK command failed (n={streak}): {exc}", flush=True)
+                ret = self._client.SetVelocity(vx, vy, wz, duration_s)
+            except Exception:
+                ret = None
+            self._last_ret = ret
+            if type(ret) is not int or ret != 0:
+                self._sdk_errors += 1
+                self._apply_error = f"SetVelocity 未确认，ret={ret}"
+                self._brake()
+                return
+            self._applied += 1
+            self._last_twist = (vx, vy, wz)
+            self._active_motion = True
+
+    def _brake(self):
+        """Called under the SDK lock. Only an integer zero confirms the RPC."""
+        self._holds += 1
+        try:
+            ret = self._client.StopMove()
+        except Exception:
+            ret = None
+        self._last_stop_ret = ret
+        if type(ret) is not int or ret != 0:
+            self._sdk_errors += 1
+            self._stop_fault = True
+            self._paused = self._running
+            self._apply_error = f"StopMove 未确认，ret={ret}"
+            return False
+        self._last_twist = (0.0, 0.0, 0.0)
+        self._active_motion = False
+        return True
 
     def _hold(self, *, force_live: bool = False):
-        # Always advance _epoch under _lock before waiting on _sdk_lock so any
-        # already-admitted _apply() blocked on _sdk_lock is invalidated and
-        # cannot issue SetVelocity() after a watchdog/abort/pause/posture hold.
         with self._lock:
             self._epoch += 1
-            self._active_motion = False
             if self._dry_run and not force_live:
                 self._holds += 1
                 self._last_twist = (0.0, 0.0, 0.0)
-                return
+                return True
         with self._sdk_lock:
-            try:
-                ret = self._client.StopMove()
-                with self._lock:
-                    self._holds += 1
-                    self._last_stop_ret = ret
-                    self._last_twist = (0.0, 0.0, 0.0)
-                    self._active_motion = False
-                    if ret not in (0, None):
-                        self._sdk_errors += 1
-                    else:
-                        self._stop_err_streak = 0
-            except Exception as exc:
-                with self._lock:
-                    self._sdk_errors += 1
-                    self._stop_err_streak += 1
-                    streak = self._stop_err_streak
-                if streak == 1 or streak % 100 == 0:
-                    print(f"[loco_servo] StopMove failed (n={streak}): {exc}", flush=True)
+            return self._brake()
