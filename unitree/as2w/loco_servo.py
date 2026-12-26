@@ -138,6 +138,7 @@ class LocoServoPlugin:
         self._last_output = ZERO  # Slew reference only, never measured velocity.
         self._stop_error = ""
         self._pending = None
+        self._announce_restart = False
 
         if loco_plugin is not None:
             loco_plugin.attach_servo(self)
@@ -162,7 +163,8 @@ class LocoServoPlugin:
                     "action": {"type": "string", "enum": [
                         "start", "stop", "pause", "resume", "info", "config"]},
                     "input_topic": {"type": "string"},
-                    "input_topics": {"type": "array", "items": {"type": "string"}},
+                    "input_topics": {"type": "array", "items": {"type": "string"},
+                                     "description": "兼容旧画布传入同一路速度话题，不接受多路控制。"},
                     "dry_run": {"type": "boolean"},
                     "rotate_only": {"type": "boolean"},
                     "require_standing": {"type": "boolean"},
@@ -197,11 +199,11 @@ class LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "dry_run": {"type": "boolean", "default": True,
-                                "description": "空跑校验，不发送底盘指令。保持开启。"},
+                                "description": "空跑校验，不发送底盘指令。此窗口不能关闭空跑。"},
                     "rotate_only": {"type": "boolean", "default": False,
                                     "description": "仅保留转向，禁止前后和横向速度。"},
                     "require_standing": {"type": "boolean", "default": True,
-                                         "description": "校验站立或行走状态。保持开启。"},
+                                         "description": "校验站立或行走状态。此窗口不能关闭保护。"},
                 },
             },
             "topic_in": [{
@@ -303,6 +305,7 @@ class LocoServoPlugin:
     def _new_window(self):
         """Discard queued commands without resetting source arbitration or seq."""
         self._window = object()
+        self._announce_restart = False
         self._accept_from_ms = int(time.time() * 1000)
         self._last_output = ZERO
         self._sink.rebase(ZERO)
@@ -622,6 +625,9 @@ class LocoServoPlugin:
         with self._lock:
             if not self._running or self._paused:
                 return
+            if self._pending is None:
+                raise RuntimeError("loco_servo requires a validated command context")
+            cmd, problem = self._pending
             vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
             if self._rotate_only:
                 vx = vy = 0.0
@@ -632,12 +638,11 @@ class LocoServoPlugin:
                 elif not self._stop_error:
                     self._refused += 1
                 return
-            cmd, problem = self._pending if self._pending is not None else (None, self._posture_problem())
             if self._loco is not None and self._loco.is_moving():
                 problem = self._loco.busy_reason()
             elif self._other_owner():
                 problem = "其他控制器正在占用底盘"
-            if not problem and cmd is not None:
+            if not problem:
                 # GetState is synchronous; a valid packet can expire mid-RPC.
                 now = int(time.time() * 1000)
                 if (not 0 <= now - cmd["stamp_ms"] < min(cmd["ttl_ms"], WATCHDOG_MS)
@@ -669,12 +674,15 @@ class LocoServoPlugin:
                 self._last_output = (vx, vy, 0., 0., 0., wz)
                 self._applied += 1
                 self._sdk_errors = 0
+                if self._announce_restart:
+                    self._announce_restart = False
+                    print(f"[loco_servo] 断流停车后重新受理移动指令 seq={cmd['seq']}", flush=True)
 
     def _expired(self, *_args):
         # Expired dry-run commands from before a mode change must never
         # translate into real RPCs. A successful stop already rebased to zero.
-        if any(self._last_output):
-            self._hold()
+        if any(self._last_output) and self._hold() and not self._dry_run:
+            self._announce_restart = True
 
     def _hold(self):
         with self._lock:

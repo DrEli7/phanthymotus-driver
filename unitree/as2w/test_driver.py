@@ -1782,10 +1782,11 @@ class TestDriverContracts(unittest.TestCase):
     def test_loco_servo_applies_twist_and_explicit_loco_preempts_it(self):
         proxy = _Proxy()
         loco = self.device.LocoPlugin({}, "test", None, proxy)
-        servo = self.loco_servo.LocoServoPlugin(
-            {"dry_run": False}, "test", None, proxy, loco_plugin=loco)
-        servo._running = True
-        servo._apply([0.2, -0.1, 0, 0, 0, 0.3])
+        servo, _ = self._started_servo(proxy, loco)
+        for seq in range(1, 8):
+            servo._on_message(self._velocity_message(seq, values=[0.2, -0.1, 0, 0, 0, 0.3]))
+        self.assertEqual(7, len(proxy.moves))
+        self.assertEqual((.03, -.02, .05), proxy.moves[0])
         self.assertEqual((0.2, -0.1, 0.3), proxy.moves[-1])
         result = loco.dispatch(
             "move", {"vx": 0.1, "vy": 0.0, "vyaw": 0.0})
@@ -2918,6 +2919,29 @@ class TestDriverContracts(unittest.TestCase):
                     card = module.LocoServoPlugin({}, "test", None, _Proxy())
                     self.assertTrue(card._posture_problem())
                 self.assertEqual(2, gate.call_count)
+
+    def test_navi_announces_stream_restart_only_once_after_expiry(self):
+        s, proxy = self._started_servo()
+        clock = [1000]
+        s._sink._clock = lambda: clock[0]
+        with patch("builtins.print") as log:
+            s._on_message(self._velocity_message(ttl_ms=200))
+            clock[0] += 201
+            s._tick()
+            self.assertEqual(1, proxy.stops)
+            s._on_message(self._velocity_message(2, values=[0] * 6))
+            s._on_message(self._velocity_message(3, values=[.31, 0, 0, 0, 0, 0]))
+            log.assert_not_called()
+            s._on_message(self._velocity_message(4))
+            s._on_message(self._velocity_message(5))
+            self.assertEqual(3, len(proxy.moves))
+            log.assert_called_once()
+            self.assertIn("seq=4", log.call_args.args[0])
+            clock[0] += 301
+            s._tick()
+            s._on_message(self._velocity_message(6))
+            self.assertEqual(2, log.call_count)
+            self.assertIn("seq=6", log.call_args.args[0])
 
     def test_navi_stop_retry_cannot_interrupt_a_different_owner(self):
         s, proxy = self._started_servo()

@@ -1978,6 +1978,7 @@ The chain, in order:
 |---|-------|---------|
 | 1 | schema / mode / dof against the descriptor | **REJECTED** |
 | 2 | ttl expiry, stale observation, seq regression | **DROPPED** |
+| 2a | raw value bounds, only with `reject_raw_bounds=True` | **REJECTED** before arbitration |
 | 3 | priority arbitration between sources | **DROPPED** |
 | 4 | `max_delta_per_step` | **CLAMPED** (applied) |
 | 5 | position bounds, `max_velocity` | **REJECTED** |
@@ -1986,6 +1987,20 @@ The chain, in order:
 | 8 | continuity / committed window | *your controller's job — see below* |
 | 9 | `watchdog_ms` with no valid command | hold |
 | 10 | N consecutive watchdog periods | **stand down** (recoverable) |
+
+The default is `reject_raw_bounds=False`. With this option enabled, an
+out-of-range input at step 2a cannot acquire priority or advance the source
+sequence number. Step 5 still checks the output after step clamping and
+enforces any configured velocity limits. AS2-W opts in so a request outside
+its velocity envelope cannot be hidden by the step clamp.
+
+Use `sink.validate(message)` for a read-only check before an expensive state
+query. It checks the abort latch and steps 1 through 2a, returning an
+`Outcome` on failure or `None` on success. It neither reserves the channel
+nor applies a command. A successful check must still be followed by
+`submit(message)` to recheck freshness, arbitrate and check the output.
+If the caller discards failures immediately, `record_rejection=True` counts
+them in the sink. Do not submit a counted failure a second time.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
