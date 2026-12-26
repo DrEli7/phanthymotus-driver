@@ -4,6 +4,8 @@ ros_namespace: bunker_mini
 can_interface: ""
 max_linear_m_s: 1.0
 max_angular_deg_s: 60
+# 注册 Navi 底盘伺服。此项不授予 CAN 控制权，也不自动启动。
+bunker_servo_enabled: true
 # Wheel odometry source.
 #
 # "can311" uses the documented 0x311 left/right track counters. Some Mini 2.0

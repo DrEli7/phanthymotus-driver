@@ -89,28 +89,28 @@ fault flags, and remains within configured speed limits. Software movement
 permission defaults to enabled and can be disabled with
 `BUNKER_MOTION_ENABLED=0`.
 
-`bunker_servo` consumes ActuCore navi's `control/velocity` output. Connect navi's
-command output to this card and connect the single `odom` output to navi's
-`state/odom` input. The servo's `info` and `start` responses advertise its
-`motus.control/1` descriptor for Agent Core negotiation. Its six-axis body
-twist is `[vx, vy, vz, wx, wy, wz]`, in m/s and **rad/s**; only `vx` and `wz`
-are supported, with the other axes pinned to zero. This stream uses rad/s even
-though the human-facing `base_drive.move.vyaw` uses degrees/s.
+## Navi 底盘伺服 `bunker_servo`
 
-The subscription runs in the Agent Core DDS domain with BEST_EFFORT QoS and a
-one-message queue. `ControlSink` checks the schema, timestamps/observation age,
-sequence/source arbitration and limits, and caps each command step to 0.1 m/s
-and 0.2 rad/s. Both the sink watchdog and the CAN target lease expire after
-300 ms without accepted commands. Fresh chassis state, CAN mode and critical
-fault checks still apply. `pause` stops the servo while keeping its subscription;
-`resume` rechecks the chassis and creates a fresh sink. `stop` removes the
-subscription. A direct `base_drive.move` pauses the servo and leaves it paused
-after completion; resume explicitly to let navigation take control again.
-Servo start/resume is refused while a direct move is active.
-
-No footprint or minimum usable speed has been measured on this chassis, so
-the descriptor does not invent these values. The odometry reports measured
-forward velocity only; navigation has no measured yaw-rate feedback.
+1. 在画布搜索 `bunker_servo`。将 `odom` 的 `state/odom` 接入 Navi，再将 Navi 的
+   `control/velocity` 单独接到本卡。多路速度输入会在订阅和 CAN 操作前被拒绝。
+   随包及旧挂载缺项均注册，配置文件 `config.yaml` 设 `bunker_servo_enabled: false`
+   后重启驱动可关闭。保留 `BUNKER_MOTION_ENABLED=0` 的禁动限制。
+2. 先查 `info.control_interface`。机身坐标的 `motus.control/1` 速度顺序为
+   `[vx, vy, vz, wx, wy, wz]`，仅前进 `vx`（m/s）与偏航 `wz`（rad/s）可非零。
+   直接移动卡 `base_drive.move.vyaw` 仍用度/秒。里程计只提供实测前向速度。
+   实测偏航速度、车身包络与最小有效速度均未知，不能据此确认避障净距或实际停稳。
+3. 取得现场运动授权且底盘已在 CAN 模式后才启动。伺服不会切换控制权。
+   `running` 表示已订阅，后续有效帧会控制底盘。驱动按序号与优先级仲裁，
+   先拒绝原始越界，再限制相邻帧的非零变化量为 0.1 m/s、0.2 rad/s。
+   任一轴要求归零时该轴立即置零，另一轴仍限步。CAN 发送循环按 50 Hz 复查状态，
+   目标有效期取指令剩余时间、观测剩余时间和 300 ms 中最短者。
+   `stamp_ms` 与 `obs_stamp_ms` 都必填，缺失、未来或已过期的时间戳不能续发目标。
+4. 用模拟 CAN 先核对前进、仅转向、全零、过期、断流和故障。观察 `info` 的
+   `sink`、`last_error` 和 `stop_failed`，结合实际反馈另行确认制动。
+   `pause` 停止输入并保留订阅，`stop` 解除订阅。定时移动或相对移动抢占后，
+   待动作完成、故障排除，再显式 `resume` 并发送新帧。若停车发送失败，须现场检查
+   和确认安全，重发 `resume`、重新连线或改用定时与相对移动均不会解锁。
+   本次仅做离线模拟，真机未验证。
 
 ## Wheel odometry source (`odometry_source`)
 

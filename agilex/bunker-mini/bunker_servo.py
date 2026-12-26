@@ -2,11 +2,26 @@
 
 import json
 import math
+import time
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 WATCHDOG_MS = 300
+
+
+def _control_topic(args):
+    # Agent Core also sends the first item as input_topic for multiple wires.
+    topic = args.get("input_topic")
+    if "input_topics" in args:
+        topics = args["input_topics"]
+        if (not isinstance(topics, list) or len(topics) != 1 or
+                ("input_topic" in args and topic != topics[0])):
+            raise ValueError("connect exactly one control/velocity input")
+        topic = topics[0]
+    if not isinstance(topic, str) or not topic.strip() or topic != topic.strip():
+        raise ValueError("input_topic is required")
+    return topic
 
 
 def build_descriptor(config):
@@ -22,12 +37,14 @@ def build_descriptor(config):
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {"lower": [-linear, 0, 0, 0, 0, -angular],
                    "upper": [linear, 0, 0, 0, 0, angular],
-                   "max_delta_per_step": [0.1, 1e-6, 1e-6, 1e-6, 1e-6, 0.2]},
+                   "max_delta_per_step": [0.1, 1e-6, 1e-6, 1e-6, 1e-6, 0.2],
+                   "zero_immediate": True},
         "frame": "base_link",
         "groups": [{"name": "base", "offset": 0, "count": 6,
                     "unit": "m/s", "resource": "base"}],
         "rate": {"max_hz": 50, "expected_hz": 10,
-                 "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
+                 "watchdog_ms": WATCHDOG_MS, "max_command_ttl_ms": WATCHDOG_MS,
+                 "max_obs_age_ms": 500},
         "force_torque": None,
     }
     parse_descriptor(descriptor)
@@ -39,6 +56,9 @@ class BunkerServo:
 
     def __init__(self, device):
         self.device = device
+        self.enabled = device.config.get("bunker_servo_enabled", True)
+        if type(self.enabled) is not bool:
+            raise ValueError("bunker_servo_enabled must be a YAML boolean")
         self.descriptor = build_descriptor(device.config)
         self.running = False
         self.paused = False
@@ -46,67 +66,129 @@ class BunkerServo:
         self.subscription = None
         self.sink = None
         self.last_error = ""
+        self._generation = 0
+        self.stop_failed = False
 
     def get_tool(self):
-        return tool("bunker_servo", "actuator", "Continuous base control from ActuCore navi",
+        return tool("bunker_servo", "actuator", "Bunker Mini 底盘伺服，接收 Navi 的单路前进与偏航速度",
             {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info"]},
                 "input_topic": {"type": "string"}}, "required": ["action"],
-             "x-action-params": {"pause": {"params": [], "description": "Stop and pause navigation"},
-                                 "resume": {"params": [], "description": "Resume navigation"}},
+             "x-action-params": {"pause": {"params": [], "description": "停车并暂停导航输入"},
+                                 "resume": {"params": [], "description": "复查底盘后接收新速度帧"}},
              "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                          "on_interrupt_all": {"action": "pause"}},
              "x-is-dangerous": True, "x-resource": ["base"]},
-            topic_in=[{"format": "control/velocity", "desc": "motus.control/1 twist, m/s and rad/s"}])
+            topic_in=[{"format": "control/velocity", "desc": "motus.control/1 twist，vx 为 m/s，wz 为 rad/s"}])
 
     def _new_sink(self):
         return ControlSink(self.descriptor, self._apply,
-                           on_watchdog=self.device.can.stop_motion,
-                           on_abort=self.device.can.stop_motion)
+                           hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
+                           min_stamp_ms=int(time.time() * 1000), future_tolerance_ms=0,
+                           on_watchdog=self._hold, on_abort=self._hold)
+
+    def _hold(self):
+        self.stop_locked()
+        self.sink.rebase([0.0] * 6)
+
+    def stop_locked(self):
+        """Stop under _motion_lock, including a handoff to a reserved move."""
+        try:
+            result = self.device.can.stop_motion()
+            if (result.get("zero_command_required") and not result.get("zero_command_sent")
+                    or self.device.can.target_status()["last_tx_error"]):
+                raise RuntimeError("CAN zero velocity transmission failed")
+            return result
+        except Exception:
+            self.paused = self.running
+            self.stop_failed = True
+            self.last_error = "StopFailed"
+            raise
+
+    def _check_tx(self):
+        status = self.device.can.target_status()
+        if status["last_tx_error"] or status["cancel_reason"] not in (
+                None, "motion lease expired", "motion stopped"):
+            raise RuntimeError("CAN servo transmission or safety fault")
+
+    def _fault(self, exc):
+        if self.stop_failed:
+            return
+        self.last_error = type(exc).__name__
+        self.paused = True
+        try:
+            self.stop_locked()
+        except Exception:
+            # stop_locked latches the failure. Keep the telemetry thread alive.
+            pass
 
     def _apply(self, values, _gripper):
         # set_target revalidates fresh chassis state and critical fault flags.
-        self.device.can.set_target(values[0], values[5], lease_s=WATCHDOG_MS / 1000)
+        command = self._command
+        deadline = min(command["stamp_ms"] + min(command["ttl_ms"], WATCHDOG_MS),
+                       command["obs_stamp_ms"] + self.sink.descriptor.max_obs_age_ms)
+        self.device.can.set_target(values[0], values[5], lease_s=WATCHDOG_MS / 1000,
+                                   servo_deadline_ms=deadline)
 
-    def on_command(self, message):
+    def on_command(self, message, generation=None):
+        sink = self.sink
         with self.device._motion_lock:
-            if not self.running or self.paused or self.device._active_move_id is not None:
+            if (not self.running or self.paused or self.device._active_move_id is not None
+                    or sink is not self.sink
+                    or (generation is not None and generation != self._generation)):
                 return
             try:
-                self.sink.submit(json.loads(message.data))
+                self._check_tx()
+                sink.tick()
+                command = json.loads(message.data)
+                values = command.get("values")
+                # ControlSink's normal hard limit runs after step clamping.
+                # Reject out-of-range raw commands even when a prior frame
+                # would have clamped them into the allowed range.
+                if isinstance(values, list) and any(
+                        type(v) not in (int, float) or not lo <= v <= hi
+                        for v, lo, hi in zip(values, sink.descriptor.lower, sink.descriptor.upper)):
+                    self.last_error = "InvalidVelocity"
+                    return
+                self._command = command
+                sink.submit(command)
             except Exception as exc:
-                # No message-derived strings or per-message log writes.
-                self.last_error = type(exc).__name__
-                self.paused = True
-                self.device.can.stop_motion()
+                self._fault(exc)
 
     def tick(self):
         with self.device._motion_lock:
-            if self.running and not self.paused:
-                self.sink.tick()
+            if self.running and not self.paused and self.device._active_move_id is None:
+                try:
+                    self._check_tx()
+                    self.sink.tick()
+                except Exception as exc:
+                    self._fault(exc)
 
     def pause_locked(self):
         if self.running:
             self.paused = True
             if self.device._active_move_id is None:
-                self.device.can.stop_motion()
+                self.stop_locked()
 
     def dispatch(self, action, args):
         with self.device._motion_lock:
+            if not self.enabled and action != "stop":
+                raise RuntimeError("bunker_servo is disabled")
             if action == "info":
                 return {"state": "paused" if self.paused else "running" if self.running else "idle",
                         "input_topic": self.topic, "control_interface": self.descriptor,
-                        "last_error": self.last_error,
+                        "last_error": self.last_error, "stop_failed": self.stop_failed,
                         "sink": self.sink.stats() if self.sink else {}}
             if action == "stop":
-                if self.subscription is not None:
-                    self.device.bridge.unbind_control(self.subscription)
-                self.subscription = None
-                if self.running and self.device._active_move_id is None:
-                    self.device.can.stop_motion()
-                self.running = self.paused = False
-                self.sink = None
-                self.topic = ""
+                try:
+                    self.pause_locked()
+                finally:
+                    if self.subscription is not None:
+                        self.device.bridge.unbind_control(self.subscription)
+                    self.subscription = None
+                    self.running = self.paused = False
+                    self.sink = None
+                    self.topic = ""
                 return {"state": "idle"}
             if action == "pause":
                 self.pause_locked()
@@ -117,23 +199,28 @@ class BunkerServo:
                 raise RuntimeError("movement is disabled by BUNKER_MOTION_ENABLED=0")
             if self.device._active_move_id is not None:
                 raise RuntimeError("base_drive.move is running")
+            if self.stop_failed or self.device._relative_faulted:
+                raise RuntimeError("base stop unconfirmed; inspect the chassis first")
             if action == "resume" and not self.running:
                 raise ValueError("start bunker_servo with an input_topic first")
+            if action == "resume" and not self.paused:
+                raise RuntimeError("bunker_servo is already running")
             if action == "start":
-                topic = args.get("input_topic")
-                if not isinstance(topic, str) or not topic.strip():
-                    raise ValueError("input_topic is required")
+                topic = _control_topic(args)
                 if self.running:
                     raise RuntimeError("bunker_servo is already started")
-            sink = self._new_sink()
+                self._generation += 1
             # Validate/bind the ROS topic before any chassis side effect. A
             # callback cannot apply a target until this locked start completes.
-            subscription = (self.device.bridge.bind_control(topic, self.on_command)
-                            if action == "start" else None)
+            generation = self._generation
+            subscription = (self.device.bridge.bind_control(
+                topic, lambda message: self.on_command(message, generation))
+                if action == "start" else None)
             try:
-                self.device.can.request_control_mode()
+                self.device.can.request_control_mode(None)
                 self.device.can.validate_target(0.0, 0.0)
-                self.device.can.stop_motion()
+                self.stop_locked()
+                sink = self._new_sink()
             except Exception:
                 if subscription is not None:
                     self.device.bridge.unbind_control(subscription)

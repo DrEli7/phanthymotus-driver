@@ -8,8 +8,10 @@ from unittest.mock import patch
 import pytest
 
 from bunker_servo import BunkerServo, build_descriptor
+from can_runtime import BunkerCAN
 from common.control import parse_descriptor
 from device import BunkerMiniDevice
+import protocol
 
 
 class CAN:
@@ -21,7 +23,10 @@ class CAN:
         self.modes += 1
     def validate_target(self, vx, wz):
         return vx, wz
-    def set_target(self, vx, wz, lease_s):
+    def target_status(self):
+        return {"last_tx_error": "", "cancel_reason": None}
+    def set_target(self, vx, wz, lease_s, *, servo_deadline_ms):
+        assert servo_deadline_ms > time.time() * 1000
         self.targets.append((vx, wz, lease_s))
     def stop_motion(self):
         self.stops += 1
@@ -31,7 +36,7 @@ class CAN:
 def device():
     removed = []
     d = SimpleNamespace(config={}, _motion_lock=threading.Lock(),
-        _motion_enabled=True, _active_move_id=None, _active_move_stop=None,
+        _motion_enabled=True, _active_move_id=None, _active_move_stop=None, _relative_faulted=False,
         _direct_until=0.0, can=CAN(), bridge=SimpleNamespace(
             bind_control=lambda topic, callback: (topic, callback),
             unbind_control=removed.append))
@@ -46,6 +51,7 @@ def device():
 def command(values=None, **overrides):
     payload = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
         "source": "navi", "seq": 1, "stamp_ms": int(time.time() * 1000),
+        "obs_stamp_ms": int(time.time() * 1000),
         "ttl_ms": 300, "values": values or [0.3, 0, 0, 0, 0, 0.2]}
     payload.update(overrides)
     return SimpleNamespace(data=json.dumps(payload))
@@ -164,3 +170,196 @@ def test_binding_failure_never_requests_can_mode_and_can_failure_unbinds():
             start(d)
     assert len(d.removed) == 1
     assert not d.servo.running
+
+
+@pytest.mark.parametrize("inputs", [
+    {"input_topic": "/a", "input_topics": ["/a", "/b"]},
+    {"input_topic": "/a", "input_topics": ["/b"]},
+    {"input_topics": "/a"}, {"input_topics": [" "]}, {"input_topics": []},
+])
+def test_core_ambiguous_wires_are_rejected_before_subscription_or_can(inputs):
+    d = device()
+    with patch.object(d.bridge, "bind_control") as bind, pytest.raises(ValueError):
+        d.servo.dispatch("start", inputs)
+    bind.assert_not_called()
+    assert d.can.modes == d.can.stops == 0
+
+
+def test_one_wire_legacy_mount_explicit_disable_and_faulted_relative_move():
+    from test_device import _bare_device
+
+    d = _bare_device()
+    assert "bunker_servo" in {t["name"] for t in d.get_tools()}
+    d.config["bunker_servo_enabled"] = False
+    d.servo = BunkerServo(d)
+    assert "bunker_servo" not in {t["name"] for t in d.get_tools()}
+    with pytest.raises(RuntimeError, match="disabled"):
+        d.dispatch("start", {"_tool_name": "bunker_servo", "input_topic": "/navi"})
+    d.config["bunker_servo_enabled"] = "false"
+    with pytest.raises(ValueError):
+        BunkerServo(d)
+    d = device()
+    d._relative_faulted = True
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        start(d)
+    assert not d.can.modes
+    d._relative_faulted = False
+    assert d.servo.dispatch("start", {"input_topics": ["/navi"]})["input_topic"] == "/navi"
+
+
+def test_old_subscription_and_pre_resume_commands_cannot_drive():
+    d = device()
+    start(d)
+    old = d.servo.subscription[1]
+    d.servo.dispatch("stop", {})
+    start(d)
+    old(command())
+    d.servo.dispatch("pause", {})
+    stamp = int(time.time() * 1000) - 10
+    d.servo.dispatch("resume", {})
+    callback = d.servo.subscription[1]
+    callback(command(stamp_ms=stamp))
+    assert d.can.targets == []
+    callback(command(seq=2))
+    callback(command(seq=3, source="other", priority=-1))
+    callback(command(seq=4, stamp_ms=stamp + 5000))
+    callback(command(seq=5, obs_stamp_ms=stamp + 5000))
+    callback(command([1.1, 0, 0, 0, 0, 0], seq=6))
+    assert len(d.can.targets) == 1
+
+
+def test_missing_observation_time_never_borrows_the_command_time():
+    d = device()
+    start(d)
+    msg = command()
+    payload = json.loads(msg.data)
+    del payload["obs_stamp_ms"]
+    msg.data = json.dumps(payload)
+    d.servo.on_command(msg)
+    assert d.can.targets == []
+    d.servo.on_command(command(seq=2))
+    assert len(d.can.targets) == 1
+
+
+@pytest.mark.parametrize("relative", [False, True])
+@pytest.mark.parametrize("failure", ["pause", "handoff"])
+def test_failed_servo_zero_blocks_both_moves_before_worker_and_stays_latched(relative, failure):
+    from test_loco_relative_move import make_device, move
+    d = make_device(can=bus_device().can)
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    assert bytes(d.can._bus.sent[0][0].data) != bytes(8)
+
+    def request():
+        if relative:
+            return move(d, x=.1)
+        return d.dispatch("move", {"vx":.1, "duration_s":.1})
+
+    with patch.object(d.can._bus, "send", side_effect=OSError), \
+            patch.object(d.can, "request_control_mode", wraps=d.can.request_control_mode) as mode, \
+            patch("device.threading.Thread") as worker:
+        if failure == "pause":
+            with pytest.raises(RuntimeError, match="transmission failed"):
+                d.servo.dispatch("pause", {})
+            assert "error" in request()
+            mode.assert_not_called()
+        else:
+            with pytest.raises(RuntimeError, match="transmission failed"):
+                request()
+            mode.assert_called_once()
+        assert d.servo.dispatch("info", {})["stop_failed"]
+        assert d._active_move_id is None and d._active_move_stop is None
+        assert not d._response_events
+        # A later successful unrelated TX must not silently clear the latch.
+        d.can._last_tx_error = ""
+        mode.reset_mock()
+        assert "error" in request()
+        mode.assert_not_called()
+        worker.assert_not_called()
+        d.dispatch("stop", {"_tool_name":"base_drive"})
+        assert d.can._target is None and len(d.can._bus.sent) == 1
+
+
+def bus_device():
+    # Real BunkerCAN.start imports python-can before the first target. On a
+    # cold volume importing it inside _transmit_tick can exceed the lease.
+    import can  # noqa: F401
+    from test_can_runtime import FakeBus
+    d = device()
+    d.can = BunkerCAN({}, "mock")
+    d.can._system_state = {"vehicle_state": protocol.VEHICLE_NORMAL,
+                           "control_mode": protocol.CONTROL_CAN, "error_flags": 0}
+    d.can._system_state_at = time.monotonic()
+    d.can._bus = FakeBus()
+    return d
+
+
+@pytest.mark.parametrize("vx,wz", [(0., 0.), (0., .6), (.4, 0.)])
+def test_exact_axis_zero_reaches_encoded_can_and_other_axis_keeps_slew(vx, wz):
+    d = bus_device()
+    start(d)
+    cb = d.servo.subscription[1]
+    for i in range(1, 5):
+        cb(command([i * .1, 0, 0, 0, 0, i * .2], seq=i))
+        d.can._transmit_tick()
+    assert bytes(d.can._bus.sent[-1][0].data) == protocol.encode_motion_command(.4, .8)
+    cb(command([vx, 0, 0, 0, 0, .1 if wz else 0.], seq=5))
+    d.can._transmit_tick()
+    assert bytes(d.can._bus.sent[-1][0].data) == protocol.encode_motion_command(vx, wz)
+
+
+def test_expiry_uses_remaining_observation_time_and_watchdog_rebases():
+    d = bus_device()
+    start(d)
+    now = int(time.time() * 1000)
+    d.servo.on_command(command(obs_stamp_ms=now - 420, ttl_ms=200))
+    assert 0 < d.can._target_deadline - time.monotonic() <= .08
+    d.can._transmit_tick()
+    with patch.object(d.servo.sink, "_clock", return_value=d.servo.sink._clock() + 90):
+        d.servo.tick()
+    assert bytes(d.can._bus.sent[-1][0].data) == bytes(8)
+    d.servo.on_command(command(seq=2))
+    assert d.can._target == pytest.approx((.1, .2))
+
+
+def test_wrong_control_mode_causes_no_mode_request_or_motion():
+    d = bus_device()
+    d.can._system_state["control_mode"] = protocol.CONTROL_RC
+    with pytest.raises(RuntimeError, match="CAN"):
+        start(d)
+    assert not d.can._bus.sent
+    assert len(d.removed) == 1
+
+
+def test_can_safety_cancellation_latches_even_if_feedback_recovers():
+    d = bus_device()
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    d.can._system_state["vehicle_state"] = protocol.VEHICLE_ESTOP
+    d.can._transmit_tick()
+    d.can._system_state["vehicle_state"] = protocol.VEHICLE_NORMAL
+    d.servo.on_command(command(seq=2))
+    assert d.servo.paused and d.can._target is None
+    assert bytes(d.can._bus.sent[-1][0].data) == bytes(8)
+
+
+def test_failed_watchdog_zero_does_not_kill_telemetry_or_allow_resume():
+    d = bus_device()
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    with patch.object(d.can._bus, "send", side_effect=OSError), \
+            patch.object(d.servo.sink, "_clock", return_value=d.servo.sink._clock() + 350):
+        d.servo.tick()
+    info = d.servo.dispatch("info", {})
+    assert info["stop_failed"] and info["state"] == "paused"
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        d.servo.dispatch("resume", {})
+    with pytest.raises(RuntimeError, match="transmission failed"):
+        d.servo.dispatch("stop", {})
+    assert len(d.removed) == 1
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        start(d)
+    assert d.can._target is None

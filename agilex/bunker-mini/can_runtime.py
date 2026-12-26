@@ -252,16 +252,18 @@ class BunkerCAN:
             self._last_tx_at = time.monotonic()
             self._last_tx_error = ""
 
-    def _send_motion(self, linear: float, angular: float) -> None:
+    def _send_motion(self, linear: float, angular: float) -> bool:
         try:
             data = protocol.encode_motion_command(linear, angular)
             self._send_frame(protocol.MOTION_COMMAND_ID, data)
+            return True
         except Exception as exc:
             with self._lock:
                 self._last_tx_error = f"{type(exc).__name__}: {exc}"
                 self._target_cancel_reason = "CAN command transmission failed"
                 self._target = None
                 self._tx_active = False
+            return False
 
     def _fresh_system_state(self) -> dict:
         with self._lock:
@@ -284,16 +286,24 @@ class BunkerCAN:
         angular = self._limit(angular, angular_limit, "angular")
         return linear, angular
 
-    def request_control_mode(self, mode: int = protocol.CONTROL_CAN,
+    def request_control_mode(self, mode: int | None = protocol.CONTROL_CAN,
                              timeout_s: float = 2.0) -> dict:
+        """None checks existing CAN ownership without requesting a switch."""
         state = self._fresh_system_state()
         if state["vehicle_state"] != protocol.VEHICLE_NORMAL:
             raise RuntimeError("底盘状态异常或急停；拒绝切换控制模式")
         if state.get("error_flags", 0) & 0xB5:
             raise RuntimeError("底盘故障位指示遥控器失联、电机通讯故障或急停；拒绝切换模式")
+        if mode is None:
+            if state["control_mode"] != protocol.CONTROL_CAN:
+                raise RuntimeError("底盘不在 CAN 控制模式，导航伺服不会切换控制权")
+            return {"changed": False, "control_mode": protocol.CONTROL_CAN}
         if state["control_mode"] == mode:
             return {"changed": False, "control_mode": mode}
-        self.stop_motion()
+        result = self.stop_motion()
+        if (result["zero_command_required"] and not result["zero_command_sent"]
+                or self.target_status()["last_tx_error"]):
+            raise RuntimeError("base stop unconfirmed before CAN mode switch")
         self._send_frame(protocol.CONTROL_MODE_CONFIG_ID,
                          protocol.encode_control_mode(mode))
         self._requested_mode = mode
@@ -310,7 +320,24 @@ class BunkerCAN:
             time.sleep(0.02)
         raise RuntimeError("未收到 CAN 控制模式反馈；检查遥控器控制权后重试")
 
-    def set_target(self, linear: float, angular: float, lease_s: float = 0.35) -> None:
+    def set_target(self, linear: float, angular: float, lease_s: float = 0.35,
+                   *, servo_deadline_ms: float | None = None) -> None:
+        if servo_deadline_ms is not None:
+            # Final check after any in-flight TX. Do not overwrite an async
+            # cancellation with the following Navi frame.
+            with self._motion_tx_lock:
+                with self._lock:
+                    if self._last_tx_error or self._target_cancel_reason not in (
+                            None, "motion stopped", "motion lease expired"):
+                        raise RuntimeError("CAN servo transmission or safety fault")
+                    remaining = (servo_deadline_ms - time.time() * 1000) / 1000
+                    if remaining <= 0:
+                        raise RuntimeError("Navi frame expired before CAN target update")
+                    self._set_target(linear, angular, min(lease_s, remaining))
+            return
+        self._set_target(linear, angular, lease_s)
+
+    def _set_target(self, linear: float, angular: float, lease_s: float) -> None:
         linear, angular = self.validate_target(linear, angular)
         with self._lock:
             self._target = (linear, angular)
@@ -345,9 +372,9 @@ class BunkerCAN:
                 fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S
             sent = False
             if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
-                self._send_motion(0.0, 0.0)
-                sent = True
-        return {"state": "stopped", "zero_command_sent": sent}
+                sent = self._send_motion(0.0, 0.0)
+        return {"state": "stopped", "zero_command_sent": sent,
+                "zero_command_required": was_active}
 
     def move_for(self, linear: float, angular: float, duration_s: float) -> dict:
         if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) \

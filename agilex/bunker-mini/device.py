@@ -311,9 +311,11 @@ class BunkerMiniDevice:
             print(f"[{RELATIVE_TOOL}] shutdown stop failed ({type(exc).__name__})", flush=True)
         if self._state_thread:
             self._state_thread.join(timeout=2)
-        self.servo.dispatch("stop", {})
-        self.can.stop()
-        self.bridge.close()
+        try:
+            self.servo.dispatch("stop", {})
+        finally:
+            self.can.stop()
+            self.bridge.close()
 
     def _publish_loop(self):
         while not self._stop.wait(0.1):
@@ -613,6 +615,8 @@ class BunkerMiniDevice:
         with self._motion_lock:
             if self._active_move_id is not None:
                 return None, busy_message
+            if self.servo.stop_failed or self.can.target_status()["last_tx_error"]:
+                return None, "base stop unconfirmed; inspect the chassis before moving"
             if refuse_if_faulted and self._relative_faulted:
                 return None, f"{RELATIVE_TOOL} is faulted; call stop_move first"
             stop_event = threading.Event()
@@ -630,7 +634,11 @@ class BunkerMiniDevice:
                     self._active_move_stop = None
                 return False
             self.servo.pause_locked()
-            self.can.stop_motion()
+            # The reservation suppresses pause_locked's normal stop. Check
+            # transmission here before allowing either move worker to start.
+            self.servo.stop_locked()
+            if self.servo.stop_failed:
+                raise RuntimeError("base stop unconfirmed during handoff")
             if duration is not None:
                 self._direct_until = time.monotonic() + duration
             return True
@@ -969,7 +977,7 @@ class BunkerMiniDevice:
                  topic_out=odom_topics),
             tool("base_drive", "actuator", "Guarded Bunker Mini base movement", schema),
             self._relative_tool(),
-            self.servo.get_tool(),
+            *([self.servo.get_tool()] if self.servo.enabled else []),
         ]
 
     def dispatch(self, action, args):
