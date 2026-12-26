@@ -326,6 +326,71 @@ def test_navi_bad_wiring_never_spawns_or_revokes_an_existing_worker(process_setu
     assert info["counts"]["dry_run_commands"] == 1 and not info["backend"]["connected"]
 
 
+@pytest.mark.parametrize("section,problem", [
+    (None, "映射"),
+    ([], "映射"),
+    ("true", "映射"),
+    ({"enabled": 1}, "loco_servo.enabled"),
+    ({"speed_preset": "slow", "min_vx": .2}, "min_vx"),
+    ({"max_wz": 1.0, "wz_limit": 2.0}, "wz_limit"),
+    ({"speed_preset": "typo", "dry_run": False}, "speed_preset"),
+    ({"dry_run": "false"}, "dry_run"),
+    ({"rotate_only": 0}, "rotate_only"),
+    ({"require_standing": None}, "require_standing"),
+    ({"enabled": True, "dry_run": False, "expected_hz": 0}, "expected_hz"),
+    ({"enabled": True, "dry_run": 0}, "dry_run"),
+    ({"response": []}, "response"),
+    ({"response": {"vx": {"gain": 1, "delay_s": 0, "settling_s": 0,
+                          "source": "configured", 7: 1}}}, "TypeError"),
+    ({"enabled": False, "dry_run": "false"}, None),
+])
+def test_navi_invalid_mount_skips_only_the_servo(process_setup, monkeypatch, capsys, section, problem):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    # Another enabled tool must still be discoverable and callable over MCP.
+    light = types.SimpleNamespace(
+        get_tool=lambda: {"name": "light", "type": "actuator"},
+        dispatch=lambda action, args: {"state": "idle"}, stop=lambda: None)
+    monkeypatch.setitem(sys.modules, "light", types.SimpleNamespace(LightPlugin=lambda *_: light))
+    plugins = {"light": {"enabled": True}, "loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", process_setup.ros, None)
+    bundle.start_all()
+    try:
+        log = capsys.readouterr().out
+        assert bundle._loco_servo is None
+        assert [tool["name"] for tool in bundle.get_all_tools()] == ["light"]
+        assert bundle.dispatch("light", {"action": "info"}) == {"state": "idle"}
+        assert bundle.dispatch("loco_servo", {"action": "start", "dry_run": False}) is None
+        assert not process_setup.ros.executor_core.nodes and not process_setup.ros.executor_tianyi.nodes
+        assert "LocoServoPlugin loaded" not in log
+        if problem is None:
+            assert "loco_servo" not in log
+        else:
+            assert "plugins.loco_servo" in log and problem in log and "跳过" in log
+            assert "仅允许空跑" not in log
+            if not isinstance(section, dict):
+                assert "loco_servo.enabled" not in log
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section,restricted", [({}, True), ({"enabled": True}, False)])
+def test_navi_missing_dry_run_defaults_to_no_output(process_setup, monkeypatch, section, restricted):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": section}}, "lab", process_setup.ros, None)
+    bundle.start_all()
+    try:
+        info = bundle.dispatch("loco_servo", {"action": "info"})
+        assert info["dry_run"] and info["dry_run_only"] is restricted
+        assert info["state"] == "idle" and not info["backend"]["connected"]
+        assert bundle._loco_servo._process is None and not bundle._loco_servo._nodes
+    finally:
+        bundle.stop_all()
+
+
 def test_navi_legacy_mount_stays_dry_across_worker_start_and_config(process_setup, monkeypatch):
     from test_tianyi_loco_servo import load_bundle
 

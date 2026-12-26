@@ -194,7 +194,9 @@ can be used as a precision target. This follows the upstream
 3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。首次纯空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号，系统时钟回拨不会降低当前会话的最早可接受时间。
 4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
 
-**缺少开关的旧挂载只允许空跑。** 缺整个配置段或缺 `enabled` 时，卡片可见且 `dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片，非布尔值会告警并跳过注册。
+**缺少开关的旧挂载只允许空跑。** 有 ROS 接收端且其他参数有效时，缺整个配置段或缺 `enabled` 仍会注册卡片，`dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片。
+
+若 `plugins.loco_servo` 明确写成 `null` 或列表，开关值不是布尔值，或速度参数校验失败，启动日志会指出配置问题并只跳过这张卡。其他工具仍可注册。检查日志中的 `plugins.loco_servo`，修正挂载并重启。例如 `speed_preset: slow` 的前向上限为 0.15 米/秒，`min_vx: 0.2` 会与之冲突。系统不会擅自调整限值。
 
 Navi 的 `head_cmd`（端口 2）可能只含偏航，卡片会拒绝来源 `mcp__actucore__navi_head`，改用自定义话题也会拒绝。回显分组显式指定的 `resource` 必须为 `base`。如果同时更改头部话题和来源标识，缺少回显的纯偏航帧无法仅靠六轴数值辨别，升级生产端时需复核两端接线和标识。普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
@@ -284,6 +286,10 @@ Both `config` and `start` reject requests to disable dry-run. To change this
 deployment setting, first obtain authorization, set `enabled: true`, review
 the saved `dry_run` value and restart the container. Explicit `enabled: false`
 hides the card. A non-boolean enable flag triggers a warning and skips registration.
+An explicit null or list differs from an omitted section. If the section is
+malformed or a toggle or speed setting fails validation, the bundle logs the
+problem and skips this card only. Check the startup log for `plugins.loco_servo`,
+correct the mounted settings and restart. No fallback limits are applied.
 
 Starting in dry-run does not launch or connect the SDK worker or
 create a chassis action. Turning dry-run off while running first requires a

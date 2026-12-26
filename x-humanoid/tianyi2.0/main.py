@@ -515,20 +515,30 @@ class TianyiDeviceBundle:
         self._base_owner = ""
         self._loco_servo = None
         servo_cfg = plugins_cfg.get("loco_servo", {})
-        if not isinstance(servo_cfg, dict) or not isinstance(servo_cfg.get("enabled", True), bool):
-            print("[bundle] plugins.loco_servo.enabled 必须为布尔值，跳过底盘伺服卡")
+        if not isinstance(servo_cfg, dict):
+            print("[bundle] plugins.loco_servo 必须为配置映射，跳过底盘伺服卡", flush=True)
+        elif not isinstance(servo_cfg.get("enabled", True), bool):
+            print("[bundle] plugins.loco_servo.enabled 必须为布尔值，跳过底盘伺服卡", flush=True)
         elif ros2 is not None and servo_cfg.get("enabled", True):
             from loco_servo_process import LocoServoPlugin
             # Missing deployment opt-in permits inspection and dry runs only.
             dry_run_only = "enabled" not in servo_cfg
-            if dry_run_only and servo_cfg.get("dry_run") is False:
-                print("[bundle] loco_servo 缺少 enabled，dry_run: false 不生效。"
-                      "仅允许空跑，实动需在部署配置中明确 enabled: true 并重启")
-            self._loco_servo = LocoServoPlugin(
-                servo_cfg, namespace, ros2,
-                conflict=self._base_motion_problem, dry_run_only=dry_run_only)
-            self._plugins.append(self._loco_servo)
-            print("[bundle] LocoServoPlugin loaded")
+            try:
+                servo = LocoServoPlugin(
+                    servo_cfg, namespace, ros2,
+                    conflict=self._base_motion_problem, dry_run_only=dry_run_only)
+            except (ValueError, TypeError, OverflowError) as exc:
+                # A bad mount must neither disable the MCP bundle nor silently
+                # replace the operator's limits with a default configuration.
+                print(f"[bundle] plugins.loco_servo 配置无效，跳过底盘伺服卡。"
+                      f"{type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+            else:
+                if dry_run_only and servo_cfg.get("dry_run") is False:
+                    print("[bundle] loco_servo 缺少 enabled，dry_run: false 不生效。"
+                          "仅允许空跑，实动需在部署配置中明确 enabled: true 并重启", flush=True)
+                self._loco_servo = servo
+                self._plugins.append(servo)
+                print("[bundle] LocoServoPlugin loaded")
 
         self._head_command_lock = _threading.RLock()
         self._head_servo = None
