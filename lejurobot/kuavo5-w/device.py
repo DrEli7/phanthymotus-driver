@@ -1198,6 +1198,16 @@ class KuavoBundle:
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
+        servo_config = plugins_cfg.get('base_servo', {})
+        if not isinstance(servo_config, dict) or type(servo_config.get('enabled', True)) is not bool:
+            raise ValueError('plugins.base_servo.enabled must be a YAML boolean')
+        # Upgrade a mounted navigation profile, not a drive-only allowlist.
+        # No inherited movement consent for a card absent from the old mount.
+        add_servo = ('base_servo' not in plugins_cfg
+                     and all(name in plugins_cfg and plugins_cfg[name].get('enabled', True) is True
+                             for name in ('base_drive', 'loco_state')))
+        if add_servo:
+            servo_config = {'enabled': True, 'dry_run': True}
         capture_config = plugins_cfg.get('vision_capture', {})
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
@@ -1271,7 +1281,7 @@ class KuavoBundle:
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
-        self.base_servo = BaseServo(self, ros2_node, (config.get('plugins') or {}).get('base_servo'))
+        self.base_servo = BaseServo(self, ros2_node, servo_config)
         self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
         self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
         self.upper_bridge = UpperVelocityBridge(self)
@@ -1279,6 +1289,8 @@ class KuavoBundle:
         self.tracker.on_completed = self.upper_bridge.request_return
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
+            if add_servo:
+                plugin_config['base_servo'] = servo_config
             if 'teleop_control' in plugin_config:
                 plugin_config['teleop_control'] = teleop_config
             if 'kuavo5w_teaching' in plugin_config:
@@ -1650,9 +1662,6 @@ class KuavoBundle:
             raise
         finally:
             self._end_control(token)
-
-    def prewarm_upper_route(self, request_epoch=None):
-        return self.chassis.prewarm_upper_route(request_epoch=request_epoch)
 
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""

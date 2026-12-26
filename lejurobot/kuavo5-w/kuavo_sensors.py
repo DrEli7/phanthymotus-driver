@@ -596,6 +596,29 @@ class KuavoSensors:
             target = min(candidates, key=lambda t: sum((a-b)**2 for a,b in zip(t,q)))
             return target, {'x': x, 'z': height, 'pitch': pitch, 'yaw': q[3]}, status
 
+    def require_servo_odometry(self, *, stationary, linear_limit, angular_limit):
+        """Read measured body velocity, never the command or a receipt-time fallback."""
+        with self._lock:
+            if not self._session()[0] or 'loco_state' not in self._data:
+                detail = self._errors.get('loco_state', 'missing')
+                raise RuntimeError(f'base servo /odom vx,vy,wz unavailable: {detail}')
+            raw = self._data['loco_state']['vendor']
+            captured = ros_time_ns(raw['header'].get('stamp'), '/odom header.stamp')
+            age = (time.time_ns() - captured) / 1e9
+            if not 0 <= age <= .5 or not 0 <= time.monotonic() - self._seen['loco_state'] <= .5:
+                raise RuntimeError(f'base servo /odom vx,vy,wz stale or future: age_s={age:.3f}, limit_s=0.5')
+            # _on_odom already checks the child frame and all three finite components.
+            twist = raw['twist']['twist']
+            x, y, yaw = twist['linear']['x'], twist['linear']['y'], twist['angular']['z']
+            # Same stationary thresholds as host/navigation_rpc.confirm_stationary.
+            if stationary:
+                linear_limit = angular_limit = .01
+            if (abs(x) > linear_limit or abs(y) > linear_limit or abs(yaw) > angular_limit
+                    or (not stationary and math.hypot(x, y) > linear_limit)):
+                raise RuntimeError(f'base servo /odom velocity exceeds limit: vx={x}, vy={y}, '
+                                   f'linear_limit={linear_limit} m/s, wz={yaw}, '
+                                   f'angular_limit={angular_limit} rad/s, age_s={age:.3f}')
+
     def odom_pose(self):
         with self._lock:
             raw = self._data.get('loco_state', {}).get('vendor', {})

@@ -91,6 +91,24 @@ class UpperVelocityBridge:
         self.observed_connection = None
         self.remote_retry_at = 0.
         self.remote_stage = 'idle'
+        self._chassis_feedback = None
+
+    def _record_chassis_feedback(self, feedback, sent_at):
+        self._chassis_feedback = None
+        if not isinstance(feedback, dict) or 'error' not in feedback:
+            return
+        age = feedback.get('age_s')
+        if type(age) in (int, float) and 0 <= age <= .3:
+            # Charge the entire round trip to the lease, without assuming
+            # synchronized monotonic clocks on the two ROS masters.
+            self._chassis_feedback = (sent_at - age, feedback['error'])
+
+    def require_servo_ready(self):
+        sample = self._chassis_feedback
+        if sample is None or not 0 <= time.monotonic() - sample[0] <= .3:
+            raise RuntimeError('base servo chassis feedback missing or stale')
+        if sample[1] is not None:
+            raise RuntimeError(f'base servo chassis fault or unknown state: {sample[1]}')
 
     def request_return(self, tool, result=None):
         if tool in ('base_drive', 'base_servo', 'controlled_spatial'):
@@ -205,6 +223,7 @@ class UpperVelocityBridge:
         with self.lock:
             self.ready.clear()
             if self.thread is None or not self.thread.is_alive():
+                self._chassis_feedback = None
                 self.stop_event = threading.Event()
                 self.ready = threading.Event()
                 self.error, self.forwarded = None, 0
@@ -242,6 +261,7 @@ class UpperVelocityBridge:
             seq = 0
             while not self.stop_event.is_set():
                 owner = self.owner()
+                sent_at = time.monotonic()
                 stream.send({'nonce': reply['nonce'], 'seq': seq,
                              'allow': self.allowed() or owner == 'remote', 'owner': owner})
                 reply = stream.read(1.)
@@ -251,6 +271,7 @@ class UpperVelocityBridge:
                     raise RuntimeError('upper_bridge_remote_stopped')
                 if reply.get('state') != 'ready' or reply.get('seq') != seq:
                     raise RuntimeError('upper_bridge_lease_failed')
+                self._record_chassis_feedback(reply.get('chassis_feedback'), sent_at)
                 if reply.get('forwarded_nonzero'):
                     self.forwarded += 1
                 self.remote_state = reply.get('remote_state', 'unavailable')

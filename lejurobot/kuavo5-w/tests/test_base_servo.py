@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 import test_driver as fixtures
 from test_driver import driver, wait_until
-from base_servo import build_descriptor
+from base_servo import BaseServo, build_descriptor
 from common.control import parse_descriptor
 
 
@@ -21,15 +21,27 @@ class BaseServoTests(unittest.TestCase):
         self.node.destroy_subscription = lambda subscription: None
         self.bundle.spatial.start_chassis = lambda: {'state': 'running'}
         self.bundle.spatial.startup_status = lambda: {'state': 'running'}
-        self.servo = self.bundle.base_servo
+        # Existing live-stream tests explicitly opt in. Default profiles are
+        # exercised separately, including the actual shipped YAML.
+        self.servo = self.bundle.base_servo = BaseServo(self.bundle, self.node, {'dry_run': False})
+        self.ros.emit('/twist_mux_new/out/nav_source_used', 'nav_mpc_move_base')
+        self.bundle.upper_bridge.ready.set()
+        self.heartbeat = patch.object(self.bundle.upper_bridge, 'require_servo_ready')
+        self.heartbeat.start()
+        self.addCleanup(self.heartbeat.stop)
+        self.odometry = patch.object(self.bundle.sensors, 'require_servo_odometry')
+        self.odometry.start()
+        self.addCleanup(self.odometry.stop)
+        self.bundle.peripherals._on_battery({'data': json.dumps({'sources': {
+            '/battery': {'received_ms': int(time.time()*1000), 'values': {'percentage': 95.}}}})})
         self.seq = 0
 
     tearDown = fixtures.DriverContractTests.tearDown
     call = fixtures.DriverContractTests.call
 
-    def start(self):
+    def start(self, **args):
         with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
-            return self.call('base_servo', 'start', input_topic='/actucore/navi/cmd')
+            return self.call('base_servo', 'start', input_topic='/actucore/navi/cmd', **args)
 
     def send(self, **changes):
         self.seq += 1
@@ -44,6 +56,162 @@ class BaseServoTests(unittest.TestCase):
     def nonzero(self):
         return [p for p in self.ros.published if p[0] == '/cmd_vel'
                 and any(abs(v)>1e-9 for d in p[2].values() for v in d.values())]
+
+    def test_packaged_and_missing_dry_run_are_safe_with_explicit_live_opt_in(self):
+        import yaml
+        package = yaml.safe_load((fixtures.ROOT / 'config.yaml').read_text(encoding='utf-8'))
+        self.assertTrue(package['plugins']['base_servo']['enabled'])
+        for config, dry in ((package['plugins']['base_servo'], True),
+                            ({'enabled': True}, True), ({'dry_run': False}, False)):
+            servo = BaseServo(self.bundle, self.node, config)
+            self.assertIs(servo.tool()['configSchema']['properties']['dry_run']['default'], dry)
+            self.assertIs(servo.info()['dry_run'], dry)
+        self.bundle.state.motion_enabled = False
+        self.assertEqual(self.start(dry_run=False)['state'], 'error')
+        self.assertEqual(self.start(dry_run=True)['state'], 'ready')
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+
+    def test_rejected_start_never_commits_live_settings(self):
+        self.call('base_servo', 'config', dry_run=True)
+        for failure in (patch.object(self.bundle, '_transition', {'action': 'resume'}),
+                        patch.object(self.node, 'create_subscription', side_effect=RuntimeError('no DDS')),
+                        patch.object(self.bundle.state, 'motion_enabled', False)):
+            with failure:
+                self.assertEqual(self.start(dry_run=False, speed_preset='high')['state'], 'error')
+            self.assertIsNone(self.servo._subscription)
+            self.assertTrue(self.servo.info()['dry_run'])
+            self.assertEqual(self.servo.info()['speed_preset'], 'low')
+        self.assertTrue(self.start()['dry_run'])
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        self.assertFalse(self.ros.sent_services or self.ros.published)
+
+    def test_worker_creation_failure_allows_a_real_retry(self):
+        self.call('base_servo', 'config', dry_run=True)
+        with patch.object(threading.Thread, 'start', side_effect=RuntimeError('no worker')):
+            self.assertEqual(self.start(dry_run=False)['state'], 'error')
+        self.assertIsNone(self.servo._thread)
+        self.assertIsNone(self.servo._subscription)
+        self.assertTrue(self.start()['dry_run'])
+        self.assertTrue(self.servo._thread.is_alive())
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        self.assertFalse(self.ros.sent_services or self.ros.published)
+
+    def test_first_and_resumed_commands_rebase_and_stop_survives_newer_rejected_frame(self):
+        self.start()
+        for rejected in ({'values': [1.,0.,0.,0.,0.,0.]}, {'frame': 'map'}, {'seq': 0},
+                         {'stamp_ms': 1}, {'source': 'other', 'priority': 1}):
+            with self.subTest(rejected=rejected):
+                count = self.servo._applied
+                self.send(values=[.24,0.,0.,0.,0.,.3])
+                self.assertTrue(wait_until(lambda: self.servo._applied == count+1))
+                self.assertEqual(self.ros.published[-1][2]['linear']['x'], .05)
+                self.assertEqual(self.ros.published[-1][2]['angular']['z'], .1)
+                with self.servo._lock:
+                    self.send(values=[0.]*6)
+                    self.send(**rejected)
+                self.assertTrue(wait_until(lambda: self.servo._applied == count+2))
+                self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+                self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+                self.assertEqual(self.call('base_servo', 'pause')['state'], 'paused')
+                self.assertEqual(self.call('base_servo', 'resume')['state'], 'running')
+
+    def test_rejected_latest_never_revives_old_motion_and_bad_frame_cannot_renew_lease(self):
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        with self.servo._lock:
+            self.send(values=[.2,0.,0.,0.,0.,.2])
+            self.send(values=[.9,0.,0.,0.,0.,.2])
+        self.assertTrue(wait_until(lambda: self.servo._last['verdict'] == 'rejected'))
+        self.assertIn('outside', self.servo._last['reason'])
+        self.assertIsNone(self.servo._lease)
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+        self.send(values=[.24,0.,0.,0.,0.,.2])
+        self.assertTrue(wait_until(lambda: self.servo._applied == 2))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], .05)
+        for invalid in ({'frame': 'map'}, {'frame_id': 'odom'},
+                        {'control_interface': {'frame':'world'}}):
+            self.send(**invalid)
+            time.sleep(.06)
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+        self.assertEqual(self.servo._applied, 2)
+        self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+
+    def test_missing_or_unready_control_never_requests_enable_mode_or_native_handoff(self):
+        with patch.object(self.bundle.spatial, 'start_chassis') as chassis, \
+                patch.object(self.bundle.spatial.client, 'native') as native, \
+                patch.object(self.bundle.upper_bridge, 'ensure') as ensure:
+            for missing in (patch.object(self.bundle, '_upper_route_key', None),
+                            patch.object(self.bundle.spatial, 'base_preparation_required', True),
+                            patch.object(self.bundle.state, 'motion_blocked', True),
+                            patch.object(self.bundle.peripherals, 'snapshot', return_value={'valid':False})):
+                with missing:
+                    self.assertEqual(self.start()['state'], 'error')
+                    self.assertIsNone(self.servo._subscription)
+            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 1)
+            self.assertEqual(self.start()['state'], 'error')
+            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 3)
+            self.ros.emit('/enable_vel_control_state', False)
+            self.assertEqual(self.start()['state'], 'error')
+            self.ros.emit('/enable_vel_control_state', True)
+            self.assertEqual(self.start()['state'], 'ready')
+            self.bundle._upper_route_key = None
+            time.sleep(.12)
+            self.send()
+            self.assertTrue(wait_until(lambda: self.servo._paused))
+            self.assertEqual(self.call('base_servo', 'resume')['state'], 'error')
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+            chassis.assert_not_called()
+            native.assert_not_called()
+            ensure.assert_not_called()
+
+    def test_chassis_feedback_required_at_start_resume_and_before_every_nonzero(self):
+        self.heartbeat.stop()
+        bridge = self.bundle.upper_bridge
+        with patch.object(self.bundle.spatial, 'start_chassis') as chassis, \
+                patch.object(self.bundle.spatial.client, 'native') as native:
+            for feedback in (None, {}, {'error': None, 'age_s': .31},
+                             {'error': 'soft_estop', 'age_s': 0.}, {'error': 'estop', 'age_s': 0.}):
+                bridge._record_chassis_feedback(feedback, time.monotonic())
+                self.assertEqual(self.start()['state'], 'error')
+                self.assertIsNone(self.servo._subscription)
+            bridge._record_chassis_feedback({'age_s': .2, 'error': None}, time.monotonic() - .15)
+            self.assertEqual(self.start()['state'], 'error')
+            bridge._record_chassis_feedback({'age_s': 0., 'error': None}, time.monotonic())
+            self.assertEqual(self.start()['state'], 'ready')
+            bridge._record_chassis_feedback({'age_s': 0., 'error': 'soft_estop'}, time.monotonic())
+            self.send()
+            self.assertTrue(wait_until(lambda: self.servo._paused))
+            self.assertIn('soft_estop', self.servo.info()['error'])
+            self.assertEqual(self.call('base_servo', 'resume')['state'], 'error')
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+            chassis.assert_not_called()
+            native.assert_not_called()
+
+    def test_servo_rejects_missing_stale_wrong_frame_and_moving_odometry(self):
+        self.odometry.stop()
+        self.assertEqual(self.start()['state'], 'error')
+        for age, frame, vx, vy, wz in ((1.,'base_link',0.,0.,0.), (0.,'map',0.,0.,0.),
+                                        (0.,'base_link',.1,0.,0.), (0.,'base_link',0.,-.1,0.),
+                                        (0.,'base_link',0.,0.,.1), (0.,'base_link',None,0.,0.),
+                                        (0.,'base_link',0.,0.,0.)):
+            stamp = time.time_ns() - int(age*1e9)
+            self.bundle.sensors._on_odom({'child_frame_id':frame,
+                'header': {'stamp':{'secs':stamp//10**9, 'nsecs':stamp%10**9}},
+                'twist':{'twist':{'linear':{'x':vx, 'y':vy}, 'angular':{'z':wz}}}})
+            expected = 'ready' if (age,frame,vx,vy,wz) == (0.,'base_link',0.,0.,0.) else 'error'
+            self.assertEqual(self.start()['state'], expected)
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
 
     def test_descriptor_and_lifecycle_do_not_move_without_input(self):
         descriptor = parse_descriptor(build_descriptor())
@@ -60,6 +228,166 @@ class BaseServoTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         self.assertEqual(self.call('base_servo','stop')['state'], 'idle')
         self.assertEqual(self.start()['state'], 'ready')
+
+    def test_navi_reports_half_the_runtime_chassis_length_from_either_source(self):
+        from base_servo import footprint_from_model, footprint_from_polygon
+
+        polygon = footprint_from_polygon([[.5,.2], [.5,-.2], [-.4,-.2], [-.4,.2]], .01)
+        model = footprint_from_model(
+            '<robot><link name="base_link"><collision><origin xyz="0.02 0 0"/>'
+            '<geometry><cylinder radius="0.37" length="0.32"/></geometry></collision></link></robot>')
+        for shape, half_length in ((polygon, .46), (model, .37)):
+            with patch.object(self.bundle.peripherals, 'footprint', return_value=shape):
+                f = self.servo.info()['control_interface']['footprint']
+            self.assertAlmostEqual(f['half_length'], half_length)
+            self.assertAlmostEqual(2*f['half_length'], f['front'] + f['rear'])
+        self.assertNotIn('footprint', build_descriptor())
+
+    def test_legacy_navigation_mount_is_visible_in_dry_run_and_disabled_stays_disabled(self):
+        plugins = {'base_drive': {'enabled': True}, 'loco_state': {'enabled': True}}
+        for extra, visible in (({}, True), ({'base_servo': {'enabled': False}}, False),
+                               ({'base_drive': {'enabled': False}}, False)):
+            bundle = driver.KuavoBundle({'plugins': {**plugins, **extra}},
+                                        'legacy', fixtures.FakeRos1(), fixtures.FakeNode())
+            try:
+                tools = {t['name']: t for t in bundle.get_all_tools()}
+                self.assertEqual('base_servo' in tools, visible)
+                info = bundle.dispatch('base_servo', {'action': 'info'})
+                if visible:
+                    self.assertTrue(info['dry_run'])
+                    self.assertEqual(info['state'], 'idle')
+                    self.assertNotIn('dry_run', tools['base_servo']['inputSchema']
+                                     ['x-action-params']['config']['params'])
+                else:
+                    self.assertIsNone(info)
+            finally:
+                bundle.close()
+        with self.assertRaises(ValueError):
+            driver.KuavoBundle({'plugins': {'base_servo': {'enabled': 'false'}}},
+                               'legacy', fixtures.FakeRos1(), fixtures.FakeNode())
+
+    def test_single_control_input_only_before_chassis_work(self):
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}), \
+                patch.object(self.bundle.spatial, 'start_chassis') as start:
+            for args in ({'input_topic':'/a', 'input_topics':['/a','/b']},
+                         {'input_topic':'/a', 'input_topics':['/b']},
+                         {'input_topics':'/a'}, {'input_topics':[]}, {'input_topics':[' ']}):
+                self.assertEqual(self.call('base_servo','start', **args)['state'], 'error')
+                self.assertIsNone(self.servo._subscription)
+            start.assert_not_called()
+            result = self.call('base_servo','start',input_topics=['/a'],dry_run=True)
+            self.assertEqual(result['input'], '/a')
+            self.assertEqual(self.call('base_servo','pause')['state'], 'paused')
+            self.assertEqual(self.call('base_servo','resume')['state'], 'running')
+            self.bundle._upper_route_key = None
+            with patch.object(self.bundle.upper_bridge, 'ensure') as ensure:
+                time.sleep(.11)
+                ensure.assert_not_called()
+            self.send()
+            self.assertTrue(wait_until(lambda:self.servo._dry_run_applied == 1))
+            start.assert_not_called()
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+
+    def test_queued_dry_frame_never_becomes_motion_after_reconfigure(self):
+        self.call('base_servo', 'config', dry_run=True)
+        self.start()
+        with self.servo._lock:
+            self.send()
+            self.assertIsNotNone(self.servo._latest)
+            result = self.call('base_servo', 'config', dry_run=False)
+            self.assertEqual(result['state'], 'paused')
+            self.assertIsNone(self.servo._latest)
+        old = int(time.time() * 1000) - 10
+        self.assertEqual(self.call('base_servo','resume')['state'], 'running')
+        self.send(stamp_ms=old)
+        self.assertTrue(wait_until(lambda:self.servo._last is not None))
+        self.assertFalse(self.nonzero())
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        self.assertEqual(self.call('base_servo', 'config', speed_preset='medium')['state'], 'paused')
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.assertNotIn('base', self.bundle.tracker._active)
+
+    def test_inflight_dry_submission_is_fenced_by_same_topic_start(self):
+        self.call('base_servo', 'config', dry_run=True)
+        self.start()
+        entered, release = threading.Event(), threading.Event()
+        original = self.servo._sink.submit
+        def delayed(command):
+            entered.set()
+            release.wait(2)
+            return original(command)
+        with patch.object(self.servo._sink, 'submit', side_effect=delayed), \
+                patch.object(self.bundle,'start_motion') as start:
+            self.send()
+            self.assertTrue(entered.wait(1))
+            try:
+                result = self.call('base_servo', 'start', input_topic='/actucore/navi/cmd', dry_run=False)
+                self.assertEqual(result['stream_state'], 'paused')
+                self.assertEqual(self.call('base_servo', 'resume')['state'], 'running')
+            finally:
+                release.set()
+            time.sleep(.12)
+            start.assert_not_called()
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+
+    def test_idle_zero_never_acquires_base_and_active_zeros_are_immediate(self):
+        self.start()
+        self.send(values=[0.]*6)
+        self.assertTrue(wait_until(lambda:self.servo._last is not None))
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        for i in range(1,5):
+            self.send(values=[i*.05,0,0,0,0,.25])
+            self.assertTrue(wait_until(lambda:self.servo._applied == i))
+        self.send(values=[0.,0.,0.,0.,0.,.25])
+        self.assertTrue(wait_until(lambda:self.servo._applied == 5))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.assertAlmostEqual(self.ros.published[-1][2]['angular']['z'], .25)
+        self.send(values=[0.]*6)
+        self.assertTrue(wait_until(lambda:self.servo._applied == 6))
+        self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+
+    def test_rejected_raw_limits_future_and_priority_do_not_refresh_motion(self):
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        future = int(time.time()*1000) + 10_000
+        for invalid in ({'values':[9.,0.,0.,0.,0.,.1]}, {'stamp_ms':future},
+                        {'obs_stamp_ms':future}, {'source':'other','priority':1}):
+            self.send(**invalid)
+            time.sleep(.06)
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertTrue(wait_until(lambda:self.servo._lease is None))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+
+    def test_missing_observation_time_is_not_replaced_with_command_time(self):
+        self.start()
+        command = {'schema': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+                   'source': 'test_navi', 'seq': 1, 'stamp_ms': int(time.time()*1000),
+                   'ttl_ms': 200, 'priority': 50, 'values': [.1, 0., 0., 0., 0., .1]}
+        self.servo._subscription(types.SimpleNamespace(data=json.dumps(command)))
+        self.assertTrue(wait_until(lambda:self.servo._last is not None))
+        self.assertIn('obs_stamp_ms', self.servo._last['reason'])
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send(seq=2)
+        self.assertTrue(wait_until(self.nonzero))
+
+    def test_failed_config_zero_latches_delivery_error_without_changing_mode(self):
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        with patch.object(self.ros, 'publish', side_effect=ConnectionError('stop delivery failed')):
+            result = self.call('base_servo', 'config', dry_run=True)
+        self.assertEqual(result['state'], 'error')
+        self.assertTrue(self.bundle.state.motion_send_uncertain)
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertFalse(self.servo.info()['dry_run'])
+        self.assertEqual(self.servo.info()['state'], 'paused')
+        self.assertEqual(self.call('base_servo','resume')['state'], 'error')
+        self.assertEqual(self.call('base_servo','stop')['state'], 'idle')
+        self.assertEqual(self.start()['state'], 'error')
+        self.assertEqual(self.call('base_drive','move',vx=.1,duration=.1)['state'], 'error')
+        self.assertEqual(len(self.nonzero()), 1)
 
     def test_stream_relay_watchdog_and_recovery(self):
         self.start();self.send()
@@ -282,11 +610,11 @@ class BaseServoTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
 
     def test_slow_preparation_never_executes_expired_target(self):
-        original=self.bundle.start_motion
+        original=self.servo._reserve
         def delayed(*args,**kwargs):
             time.sleep(.35)
             return original(*args,**kwargs)
-        with patch.object(self.bundle,'start_motion',side_effect=delayed):
+        with patch.object(self.servo,'_reserve',side_effect=delayed):
             self.start();self.send()
             self.assertTrue(wait_until(lambda:self.servo._last is not None))
         self.assertFalse(self.nonzero())
@@ -360,6 +688,23 @@ class BaseServoTests(unittest.TestCase):
     def test_pause_does_not_confirm_stop_ahead_of_a_late_enable(self):
         self.ros.emit('/enable_control_state',False)
         self.bundle.state.verify_enable()
+        self.assertEqual(self.start()['state'], 'error')
+        self.assertFalse(self.ros.sent_services)
+        self.assertFalse(self.ros.published)
+        self.assertEqual(self.start(dry_run=True)['state'], 'ready')
+        # New servo sessions cannot initiate enable. Inject an already pending
+        # legacy transition to exercise the original late-response race.
+        with self.bundle.tracker.lock:
+            token = self.bundle._new_transition('prepare_motion')
+            token['tool'] = 'base_servo'
+        def pending_enable():
+            try:
+                self.bundle.confirm_control(token, '/enable_control', 'std_srvs/SetBool',
+                                            {'data': True}, 'success', 'control_enabled', True)
+            except InterruptedError:
+                pass
+            finally:
+                self.bundle._end_control(token)
         entered, release=threading.Event(),threading.Event()
         original=self.ros.wait_service
         def delayed(pending,timeout,cancelled=None):
@@ -371,7 +716,8 @@ class BaseServoTests(unittest.TestCase):
                 return response
             return original(pending,timeout,cancelled)
         with patch.object(self.ros,'wait_service',side_effect=delayed):
-            self.start();self.send()
+            worker = threading.Thread(target=pending_enable)
+            worker.start()
             self.assertTrue(entered.wait(1))
             try:
                 result=self.call('base_servo','pause')
@@ -379,6 +725,8 @@ class BaseServoTests(unittest.TestCase):
                 self.assertTrue(self.bundle.state.remote_resume_unresolved)
             finally:
                 release.set()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
             self.assertTrue(wait_until(lambda:self.ros.latched.get('/enable_control_state') is True))
             self.assertTrue(wait_until(lambda:self.bundle._transition is None))
         self.assertEqual(self.bundle.pause('confirm_stop_after_late_enable')['state'], 'paused')
@@ -423,11 +771,20 @@ class BaseServoTests(unittest.TestCase):
                     patch.object(spatial, 'startup_status', side_effect=lambda: ControlledSpatialPlugin.startup_status(spatial)):
                 started = self.start()
                 self.assertEqual(started['state'], 'ready')
-                self.assertFalse(self.servo._paused)
+                self.assertTrue(self.servo._paused)
+                self.assertEqual(self.call('base_servo', 'resume')['state'], 'error')
+                self.assertIsNone(spatial._startup_thread)
+                self.assertEqual(spatial.client.calls, [])
+                self.assertTrue(spatial.unresolved())
+                # Only the separate explicit chassis operation may recover it.
+                spatial.start_chassis()
                 spatial._startup_thread.join(2)
                 self.assertEqual(spatial.startup_status()['state'], 'running')
                 self.assertIsNone(spatial._preparation)
                 self.assertFalse(spatial.unresolved())
+                self.assertTrue(self.servo._paused)
+                self.assertEqual(self.call('base_servo', 'resume')['state'], 'running')
+                self.assertFalse(self.servo._paused)
             spatial.store.close()
 
     def test_speed_presets_config_schema_and_dry_run(self):
