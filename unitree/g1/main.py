@@ -143,6 +143,8 @@ class G1DeviceBundle:
             if not plugins_cfg.get("loco", {}).get("enabled", False):
                 raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
             if "enabled" not in servo_cfg:
+                if servo_cfg.get("dry_run") is False:
+                    print("[loco_servo] 未配置 enabled，已忽略 dry_run=false，按空跑启动", flush=True)
                 servo_cfg = {**servo_cfg, "dry_run": True}
             from loco_servo import G1LocoServoPlugin, create_servo_client
             from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient

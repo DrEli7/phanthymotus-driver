@@ -1611,14 +1611,8 @@ class LocoPlugin:
         servo = getattr(self, "_loco_servo", None)
         if servo is None:
             return None
-        try:
-            reply = servo.dispatch("pause", {})
-        except Exception as exc:
-            return {"error": f"loco_servo 暂停失败：{exc}"}
-        if (not isinstance(reply, dict) or reply.get("state") not in ("paused", "idle")
-                or reply.get("error") or reply.get("ok") is False or reply.get("stop_fault")):
-            return {"error": "loco_servo 未确认暂停，拒绝交接底盘", "servo": reply}
-        return None
+        from loco_servo import pause_loco_servo
+        return pause_loco_servo(servo)
 
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""

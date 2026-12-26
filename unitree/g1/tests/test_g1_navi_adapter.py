@@ -414,6 +414,11 @@ class TestG1LocoServo(unittest.TestCase):
     def test_watchdog_invalidates_queued_apply_before_sdk_lock(self):
         """Deterministic regression test: a pre-watchdog _apply() blocked on
         _sdk_lock must never issue SetVelocity() after watchdog StopMove()."""
+        for active in (False, True):
+            with self.subTest(active=active):
+                self._check_queued_apply(active)
+
+    def _check_queued_apply(self, active):
         events = []
 
         class _OrderClient:
@@ -436,6 +441,11 @@ class TestG1LocoServo(unittest.TestCase):
             "ready",
         )
 
+        if active:
+            servo._on_message(self._make_cmd(1, vx=.15))
+            self.assertEqual(events[0][0], "SetVelocity")
+            events.clear()
+
         # Wrap _sdk_lock acquire via a hook so we know deterministically when
         # _apply() has captured epoch and reached the _sdk_lock boundary.
         apply_reached_lock = threading.Event()
@@ -455,6 +465,7 @@ class TestG1LocoServo(unittest.TestCase):
 
         with real_lock:
             epoch_before = servo._epoch
+            servo._command = json.loads(self._make_cmd(2, vx=.20, wz=.25).data)
             t_apply = threading.Thread(
                 target=servo._apply,
                 args=([0.20, 0.0, 0.0, 0.0, 0.0, 0.25],),
@@ -463,8 +474,7 @@ class TestG1LocoServo(unittest.TestCase):
             t_apply.start()
             self.assertTrue(apply_reached_lock.wait(timeout=2.0))
 
-            # Fire watchdog while _sdk_lock is still held; _hold() must bump
-            # _epoch under _lock before blocking on _sdk_lock.
+            # Invalidate a queued apply even if no prior command is active.
             t_wd = threading.Thread(target=servo._on_watchdog, name="watchdog_worker")
             t_wd.start()
             deadline = time.monotonic() + 2.0
@@ -476,7 +486,8 @@ class TestG1LocoServo(unittest.TestCase):
         t_wd.join(timeout=2.0)
         self.assertFalse(t_apply.is_alive())
         self.assertFalse(t_wd.is_alive())
-        self.assertEqual(events, [("StopMove",)])
+        self.assertIn("状态改变", servo._apply_error)
+        self.assertEqual(events, [("StopMove",)] if active else [])
 
     def test_tool_schema_x_action_params_and_stop_lifecycle(self):
         client = _FakeLocoClient()

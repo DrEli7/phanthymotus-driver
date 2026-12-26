@@ -166,6 +166,19 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
         def __init__(self, *args, **kwargs): self.node = object()
         def start(self): events.append('consumer_start')
         def stop(self): events.append('consumer_stop')
+    # With no loco_servo key, enabling loco also registers the dry velocity
+    # actuator. Exercise the real plugin without opening an SDK/DDS client.
+    servo_calls, attached = [], []
+    class LocoClient:
+        def Init(self): servo_calls.append('init')
+        def SetTimeout(self, seconds): servo_calls.append(seconds)
+        def SetVelocity(self, *args): servo_calls.append('motion')
+        def StopMove(self): servo_calls.append('stop')
+    class LocoState(Plugin):
+        def __init__(self, *args): self.node = SimpleNamespace(get_fsm=lambda: {})
+    class Loco(Plugin):
+        def is_base_available(self): return {'available': True}
+        def set_loco_servo(self, servo): attached.append(servo)
     class Arm(Plugin): PREFIX = 'arm'
     class State(Plugin):
         def __init__(self, *args, low_state):
@@ -174,8 +187,9 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
         def __init__(self, *args, low_state): self.low_state = low_state; arms.append(self)
     for name, attrs in {
         'low_state': {'LowStateSource':Source},
-        'device': {'ArmActionPlugin':Arm, 'StatePlugin':State, 'LocoStatePlugin':Plugin,
-                   'LocoPlugin':Plugin, '_loco_acp_notify':lambda *a,**k:None},
+        'device': {'ArmActionPlugin':Arm, 'StatePlugin':State, 'LocoStatePlugin':LocoState,
+                   'LocoPlugin':Loco, '_loco_acp_notify':lambda *a,**k:None},
+        'unitree_sdk2py.g1.loco.g1_loco_client': {'LocoClient':LocoClient},
         'arm_stream': {'ArmStreamExecutor':Stream},
         'motion_control': {'MotionControl':Plugin},
         'teleop_control': {'TeleopControl':Plugin},
@@ -189,7 +203,12 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
     assert len(sources) == int(state or teleop)
     assert len(displays) == int(state) and len(arms) == int(teleop)
     assert all(c.low_state is bundle._low_state for c in displays+arms)
+    assert len(attached) == int(loco)
+    if loco:
+        assert attached[0] in bundle._plugins
+        assert attached[0].dispatch('info', {})['dry_run'] is True
     bundle.start_all(); bundle.stop_all()
+    assert servo_calls == (['init', 0.05] if loco else [])
     if sources: assert events[0] == 'source_start' and events[-1] == 'source_stop'
     else: assert not any(e.startswith('source') for e in events)
     if sources and bundle._plugins:

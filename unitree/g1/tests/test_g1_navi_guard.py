@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -125,8 +126,8 @@ def test_timer_checks_expiry_and_ignores_previous_subscription():
     old_sink = card._sink
     now = 1000
     old_sink._clock = lambda: now
-    card._on_message(frame(ttl_ms=100))
-    now += 101
+    card._on_message(frame(ttl_ms=200))
+    now += 201
     card._tick()
     client.StopMove.assert_called_once()
     card.dispatch("stop", {})
@@ -137,7 +138,7 @@ def test_timer_checks_expiry_and_ignores_previous_subscription():
     assert client.SetVelocity.call_count == 2
 
 
-def test_bundle_registration_and_dispatch(monkeypatch):
+def test_bundle_registration_and_dispatch(monkeypatch, capsys):
     # Load the real bundle without importing ROS and hardware modules.
     src = (BASE / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -164,7 +165,10 @@ def test_bundle_registration_and_dispatch(monkeypatch):
         plugins = {"loco": actual["loco"], "smart_motion": {"enabled": False}}
         if cfg is not None:
             plugins["loco_servo"] = cfg
+        capsys.readouterr()
         driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock(), Mock(), Mock())
+        overridden = "dry_run=false" in capsys.readouterr().out
+        assert overridden == (cfg == {"dry_run": False})
         tools = [t for t in driver.get_all_tools() if t["name"] == "loco_servo"]
         if dry_run is None:
             assert tools == []
@@ -245,7 +249,7 @@ def test_same_topic_twice_is_still_two_connections():
     assert result["state"] == "error"
 
 
-def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency():
+def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency(monkeypatch):
     card, client = open_card()
     card._on_message(frame())
     client.StopMove.return_value = 9
@@ -254,6 +258,7 @@ def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency():
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
                  and node.name == "LocoPlugin"]
     env = {"_SMS": Mock()}
+    monkeypatch.setitem(sys.modules, "loco_servo", servo)
     exec(compile(tree, "device.py", "exec"), env)
     loco = env["LocoPlugin"].__new__(env["LocoPlugin"])
     loco._smart_motion = Mock()
@@ -276,3 +281,175 @@ def test_failed_handoff_blocks_both_owners_but_not_stop_or_emergency():
     loco._smart_motion.stop.assert_called_once()
     loco.dispatch("emergency_stop", {})
     client.Damp.assert_called_once()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("fields", [
+    {"ttl_ms": 5}, {"ttl_ms": 100}, {"ttl_ms": 149.9}, {"obs_stamp_ms": 999649},
+])
+def test_short_lease_refuses_without_claiming_seq_or_extending_motion(monkeypatch, dry, fields):
+    monkeypatch.setattr(time, "time", lambda: 1000.)
+    card, client = open_card(dry)
+    card._on_message(frame())
+    card._on_message(frame(999, **fields))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert client.SetVelocity.call_count == (0 if dry else 1)
+    assert client.StopMove.call_count == (0 if dry else 1)
+    card._on_message(frame(2, ttl_ms=150))
+    assert card._info()["last_twist"] == [0.15, 0., 0.]
+    assert card._info()["last"]["seq"] == 2
+    if not dry:
+        assert client.SetVelocity.call_args.args[3] == 0.15
+    card._on_message(frame(3, vx=0., ttl_ms=5))
+    assert card._info()["last"]["seq"] == 3
+    assert client.StopMove.call_count == (0 if dry else 2)
+
+
+def test_lease_rechecked_after_sdk_lock_and_brake_failure_latches(monkeypatch):
+    now = [1000.]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    card, client = open_card()
+    card._on_message(frame())
+    client.StopMove.return_value = 9
+
+    class DelayedLock:
+        def __enter__(self):
+            now[0] += 0.051
+
+        def __exit__(self, *_):
+            pass
+
+    card._sdk_lock = DelayedLock()
+    card._on_message(frame(2))
+    client.StopMove.assert_called_once()
+    assert card._info()["stop_fault"]
+    card._on_message(frame(3))
+    client.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("fields", [
+    {"source": "mcp__actucore__renamed_head"}, {"source": "other_head"},
+    {"format": "control/head_velocity"},
+    {"control_interface": {"format": "control/head_velocity"}},
+    {"control_interface": {"joint_names": ["yaw", "pitch"]}},
+    {"control_interface": {"units": {"angular": "deg/s"}}},
+])
+def test_wrong_port_or_descriptor_cannot_bind_first_sender(fields):
+    card, client = open_card()
+    card._on_message(frame(999, **fields))
+    assert card._info()["source"] == ""
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_not_called()
+    card._on_message(frame(format="control/velocity", control_interface=servo.build_descriptor()))
+    client.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topic": "/actucore/renamed/head_cmd"},
+    {"input_topic": TOPIC, "input_format": "control/head_velocity"},
+])
+def test_miswired_start_preserves_dry_subscription(args):
+    card, client = open_card(True)
+    assert card.dispatch("start", dict(args, dry_run=False))["state"] == "error"
+    card._on_message(frame())
+    assert card._info()["dry_run"]
+    client.SetVelocity.assert_not_called()
+
+
+def test_frame_never_queries_slow_arbitration_and_live_config_is_guarded():
+    card, client = open_card(True)
+    card._on_message(frame(0))
+    assert card._info()["last_twist"] == [.15, 0., 0.]
+    card._can_start = Mock(return_value={"available": False})
+    assert card.dispatch("config", {"dry_run": False})["state"] == "error"
+    assert card._info()["dry_run"]
+    card._can_start.return_value = {"available": True}
+    assert card.dispatch("config", {"dry_run": False})["ok"]
+    assert card._info()["last_twist"] is None
+    card._can_start.reset_mock()
+    card._on_message(frame())
+    card._on_message(frame(2, vx=0.))
+    card._can_start.assert_not_called()
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+
+
+@pytest.mark.parametrize("interrupt", ["pause", "watchdog"])
+def test_pending_arbitration_never_delays_braking_or_overrides_it(interrupt):
+    card, client = open_card()
+    now = 1000
+    card._sink._clock = lambda: now
+    card._on_message(frame())
+    now += 201
+    from unitree.g1.loco_relative_move import LocoRelativeMovePlugin
+    point = LocoRelativeMovePlugin({}, Mock(), Mock())
+    point.set_loco_servo(card)
+    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    client.StopMove.side_effect = lambda: stopped.set() or 0
+
+    def slow_ipc():
+        entered.set()
+        assert release.wait(3.)
+        return {"available": True}
+
+    card._can_start = slow_ipc
+    answers = []
+    starting = threading.Thread(target=lambda: answers.append(
+        point.dispatch_base(card, "start", {"input_topic": TOPIC, "rotate_only": True})))
+    brake = threading.Thread(target=card._tick if interrupt == "watchdog" else
+                             lambda: point.dispatch_base(card, "pause", {}))
+    starting.start()
+    try:
+        assert entered.wait(1.)
+        brake.start()
+        assert stopped.wait(1.), "StopMove blocked behind get_state IPC"
+    finally:
+        release.set()
+        starting.join(2.)
+        if brake.ident:
+            brake.join(2.)
+    assert not starting.is_alive() and not brake.is_alive()
+    assert answers[0]["state"] == "error"
+    assert not card._info()["rotate_only"]
+    client.StopMove.assert_called_once()
+
+
+def test_rejection_and_pause_preserve_sequence_until_explicit_restart():
+    card, client = open_card()
+    owner = card._sink
+    card._on_message(frame(10))
+    card._on_message(frame(999, vx=4.))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert owner.stats()["counters"]["rejected"] == 1
+    card._on_message(frame(11))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+    card.dispatch("pause", {})
+    card.dispatch("resume", {})
+    card._on_message(frame(1))
+    card._on_message(frame(12, source="another"))
+    assert client.SetVelocity.call_count == 2
+    card.dispatch("stop", {})
+    card.dispatch("start", {"input_topic": TOPIC})
+    assert card._info()["last"] is None
+    card._on_message(frame(99), owner)
+    assert client.SetVelocity.call_count == 2
+    card._on_message(frame(1))
+    assert client.SetVelocity.call_count == 3
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+def test_repeated_pause_invalidates_a_pending_resume():
+    card, client = open_card()
+    card._on_message(frame())
+    assert card.dispatch("pause", {})["state"] == "paused"
+
+    def interrupted_query():
+        assert card.dispatch("pause", {})["state"] == "paused"
+        return {"available": True}
+
+    card._can_start = interrupted_query
+    assert card.dispatch("resume", {})["state"] == "error"
+    card._on_message(frame(2))
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
