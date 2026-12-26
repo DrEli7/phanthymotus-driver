@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import threading
 import time
 
@@ -29,6 +30,24 @@ DEFAULT_MIN_WZ = 0.15
 TOGGLES = {"dry_run": True, "rotate_only": False, "require_standing": False}
 CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx", "min_wz",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
+
+
+def _validated_input_topic(args):
+    """Core sends both the first topic and the full list for multiple wires."""
+    topic = args.get("input_topic")
+    if "input_topics" in args:
+        topics = args["input_topics"]
+        if not isinstance(topics, list) or len(topics) != 1:
+            raise ValueError("input_topics 必须只包含一路 control/velocity")
+        if "input_topic" in args and topic != topics[0]:
+            raise ValueError("input_topic 与 input_topics 不一致")
+        topic = topics[0]
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError("input_topic is required; connect a control/velocity source")
+    topic = topic.strip()
+    if not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
+        raise ValueError("input_topic must be an absolute ROS topic")
+    return topic
 
 
 class _PostureRefused(ValueError):
@@ -338,7 +357,7 @@ class LocoServoPlugin:
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
                     "start": {"params": ["input_topic", *CONFIG_KEYS],
-                              "description": "应用本次填写的配置后订阅速度话题；省略的配置保持当前值，准备接收新的导航指令"},
+                              "description": "只连接一路 Navi 底盘速度。校验接线和配置后订阅话题，省略的配置保持当前值。"},
                     "stop": {"params": [], "description": "停止底盘并释放速度订阅"},
                     "pause": {"params": [], "description": "停止底盘，保持订阅"},
                     "resume": {"params": [], "description": "恢复接收新的速度指令"},
@@ -462,16 +481,10 @@ class LocoServoPlugin:
     def _start(self, args):
         if self._closing:
             return {"state": "error", "error": "previous control worker is stopping; retry stop before restart"}
-        raw_topic = args.get("input_topic")
-        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-        if not topic:
-            topics = args.get("input_topics")
-            if isinstance(topics, list) and topics and isinstance(topics[0], str):
-                topic = topics[0].strip()
-        if not topic:
-            return {"state": "error", "error": "input_topic is required; connect a control/velocity source"}
-        if not topic.startswith("/"):
-            return {"state": "error", "error": "input_topic must be an absolute ROS topic"}
+        try:
+            topic = _validated_input_topic(args)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
         if self._running:
             if self._input_topic != topic:
                 return {"state": "error", "error": "stop before changing input_topic"}
@@ -495,7 +508,11 @@ class LocoServoPlugin:
         self._yielded = False
         self._input_topic = topic
         self._barrier_ms = int(time.time() * 1000)
+        # A producer's TTL is admission-only. Preserve 1 s frames supported by
+        # this adapter, but never promise to accept beyond action cancellation.
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
+                                 require_observation=True, max_ttl_ms=CANCEL_AFTER_MS,
+                                 require_live_lease=True,
                                  on_watchdog=self._soft_hold, on_abort=self._soft_hold)
         self._sink.rebase([0.0] * 6)
         try:

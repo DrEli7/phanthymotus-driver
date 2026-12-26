@@ -263,6 +263,57 @@ def test_start_requires_explicit_input_topic(setup):
     assert plugin._backend is None
 
 
+@pytest.mark.parametrize("args", [
+    {"input_topic": "/a", "input_topics": ["/a", "/b"]},
+    {"input_topic": "/a", "input_topics": ["/b"]},
+    {"input_topics": ["/a", "/a"]},
+    {"input_topic": "/a", "input_topics": []},
+    {"input_topic": 1, "input_topics": ["/b"]},
+    {"input_topic": "/a//b"}, {"input_topic": "/a/2bad"},
+    {"input_topic": "/a/"}, {"input_topic": "/"},
+])
+def test_navi_single_source_validated_before_applying_start_settings(setup, args):
+    plugin = setup.create(dry_run=True)
+    result = plugin.dispatch("start", {**args, "dry_run": False})
+    assert result["state"] == "error" and "input_topic" in result["error"]
+    assert not plugin._running and not plugin._nodes and plugin._backend is None
+    assert plugin._settings["dry_run"] and plugin._generation == 0
+
+
+def test_navi_matching_aliases_subscribe_once(setup):
+    plugin = setup.create(dry_run=True)
+    result = plugin.dispatch("start", {"input_topic": "/navi/cmd", "input_topics": ["/navi/cmd"]})
+    assert result["state"] == "running" and result["input"] == "/navi/cmd"
+    assert len(setup.ros.executor_core.nodes) == 1
+    assert len(setup.ros.executor_core.nodes[0].subscriptions) == 1
+
+
+def test_navi_legacy_mount_requires_ros_receiver():
+    bundle = load_bundle()({"plugins": {}}, "lab", None, None)
+    assert bundle._loco_servo is None
+    assert all(t["name"] != "loco_servo" for t in bundle.get_all_tools())
+
+
+@pytest.mark.parametrize("section,visible", [
+    (None, True), ({}, True), ({"dry_run": False}, True),
+    ({"enabled": False}, False), ({"enabled": "false"}, False),
+])
+def test_navi_legacy_mount_defaults_to_inert_dry_run(setup, monkeypatch, section, visible):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    plugins = {} if section is None else {"loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", setup.ros, None)
+    bundle.start_all()
+    try:
+        tools = [tool for tool in bundle.get_all_tools() if tool["name"] == "loco_servo"]
+        assert len(tools) == int(visible)
+        if visible:
+            info = bundle.dispatch("loco_servo", {"action": "info"})
+            assert info["dry_run"] and info["state"] == "idle" and not info["chassis_reserved"]
+            assert not info["backend"]["connected"] and not setup.ros.executor_core.nodes
+    finally:
+        bundle.stop_all()
+
+
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
     assert descriptor["footprint"] == {"half_width": 0.275,

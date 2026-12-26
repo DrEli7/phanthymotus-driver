@@ -514,10 +514,14 @@ class TianyiDeviceBundle:
         self._base_command_lock = _threading.RLock()
         self._base_owner = ""
         self._loco_servo = None
-        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if ros2 is not None and servo_cfg.get("enabled", True) is True:
             from loco_servo_process import LocoServoPlugin
+            if "enabled" not in servo_cfg:
+                # Legacy mounts gain the card, never an implicit SDK connection.
+                servo_cfg = {**servo_cfg, "dry_run": True}
             self._loco_servo = LocoServoPlugin(
-                plugins_cfg["loco_servo"], namespace, ros2,
+                servo_cfg, namespace, ros2,
                 conflict=self._base_motion_problem)
             self._plugins.append(self._loco_servo)
             print("[bundle] LocoServoPlugin loaded")

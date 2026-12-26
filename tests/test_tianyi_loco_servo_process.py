@@ -289,6 +289,43 @@ def test_process_preserves_schema_ttl_and_observation_checks(process_setup, extr
     assert stats(info).get("set_attempts", 0) == 0
 
 
+@pytest.mark.parametrize("issue", ["no_obs", "long_ttl"])
+def test_navi_missing_observation_and_excessive_ttl_never_move(process_setup, issue):
+    card = process_setup.create()
+    payload = command()
+    if issue == "no_obs":
+        del payload["obs_stamp_ms"]
+    else:
+        payload["ttl_ms"] = 5000
+    send(card, payload)
+    info = wait_info(card, lambda item: item["counts"]["received"] == 1)
+    assert info["last"]["verdict"] == "REJECTED"
+    assert info["counts"]["accepted"] == 0 and not any(info["output"])
+    assert stats(info).get("set_attempts", 0) == 0
+    send(card, command(2))
+    wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+
+
+def test_navi_bad_wiring_never_spawns_or_revokes_an_existing_worker(process_setup):
+    card = process_setup.create(start=False, dry_run=True)
+    topic = "/navi/a"
+    bad = {"input_topic": topic, "input_topics": [topic, "/navi/b"], "dry_run": False}
+    result = card.dispatch("start", bad)
+    assert result["state"] == "error" and card._process is None and not card._nodes
+    assert card._epoch == 0 and card._config["dry_run"]
+    result = card.dispatch("start", {"input_topics": [topic]})
+    assert result["state"] == "running" and result["dry_run"]
+    original = (card._epoch, card._subscription_generation, card._process)
+    for args in (bad, {"input_topic": "/navi/b"}, {"input_topic": topic, "min_wz": -1}):
+        assert card.dispatch("start", args)["state"] == "error"
+        assert original == (card._epoch, card._subscription_generation, card._process)
+        assert card._outbox.info()["active"] and card._config["dry_run"]
+    time.sleep(.01)
+    send(card, command())
+    info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+    assert info["counts"]["dry_run_commands"] == 1 and not info["backend"]["connected"]
+
+
 def test_process_preserves_sequence_arbitration(process_setup):
     card = process_setup.create()
     original = command()

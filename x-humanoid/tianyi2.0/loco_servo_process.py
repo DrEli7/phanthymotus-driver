@@ -465,6 +465,12 @@ class LocoServoPlugin:
             # its admission epoch. They are not transport/SDK failures.
             try:
                 json.dumps(args, allow_nan=False)
+                if action == "start":
+                    from loco_servo import _validated_input_topic
+                    topic = _validated_input_topic(args)
+                    if (self._process is not None and self._last_info.get("input")
+                            and topic != self._last_info["input"]):
+                        raise ValueError("stop before changing input_topic")
                 if action in ("start", "config"):
                     if any(key in args and type(args[key]) is not bool for key in TOGGLES):
                         raise ValueError("configuration toggles must be boolean")
@@ -476,7 +482,8 @@ class LocoServoPlugin:
                     for key, current in zip(("linear_acceleration", "angular_acceleration"),
                                             self._model._accel):
                         self._model._positive(args, key, current)
-                    from loco_servo import _validated_wz_limit
+                    from loco_servo import _validated_min_wz, _validated_wz_limit
+                    _validated_min_wz(args.get("min_wz", self._model._min_wz), self._model._max_wz)
                     _validated_wz_limit(args.get("wz_limit", self._model._wz_limit), self._model._max_wz)
             except (ValueError, TypeError) as exc:
                 return {"state": "error", "error": str(exc)}

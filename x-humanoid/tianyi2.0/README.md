@@ -187,6 +187,13 @@ can be used as a precision target. This follows the upstream
 
 ## Locomotion servo card
 
+### 在画布连接天轶 2.0 与 Navi
+
+1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。不要接头部输出。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。接线有误时不会新建控制进程，也不会更改原会话。更换话题前先停止。
+2. 部署参数在 `plugins.loco_servo`，重启生效。随包默认启用并空跑，旧挂载缺整个配置段或缺 `enabled` 时有 ROS 接收端才注册，且强制以空跑启动。显式 `enabled: false` 隐藏卡片。容器启动不订阅速度、不连接底盘 SDK。画布齿轮保存的配置在 `config` 时生效，`start` 中显式传入的参数也会生效。先核实 `dry_run: true`，已有实动设置不会被空跑表单默认值覆盖。更改速度档后重启 Navi 以重新读取上限。
+3. 查看 `info` 的 `input`、`control_interface` 和 `dry_run`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。空跑时 `published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。旧会话帧、缺观测时间以及超过时限的帧不得触发新动作或续期。
+4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
+
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
 from a `control/velocity` producer on agent-core's domain 42 (for example
@@ -246,8 +253,9 @@ the size tradeoff is required because Tianyi exposes no usable ROS velocity
 subscriber, while discrete REST actions cannot provide continuous combined
 linear/angular servo control.
 
-Bundle startup is inert. MCP/canvas `start` subscribes to the default input,
-or an explicitly provided `input_topic` / first `input_topics` entry. `start`
+Bundle startup is inert. MCP/canvas `start` requires exactly one explicit
+velocity topic. If supplied together, `input_topic` and the sole entry in
+`input_topics` must agree. There is no fallback topic. `start`
 also accepts the settings advertised by `config`, including `dry_run: false`;
 they are checked and applied before the SDK connection opens. Omitted settings
 retain deployment or previously configured values. Form defaults reflect those
@@ -287,7 +295,9 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-Input TTL and observation age (600ms) are admission checks: an already-stale
+The input TTL must be positive and at most 1000ms, the cancellation window.
+Every command requires `obs_stamp_ms`. TTL and observation age (600ms) are
+admission checks. An already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
