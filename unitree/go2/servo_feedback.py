@@ -25,6 +25,24 @@ class Feedback:
         self._lock = threading.Lock()
         self._samples = {}
         self._locked = False
+        self._override_generation = 0
+        self._damp_after = None
+
+    @property
+    def override_generation(self):
+        with self._lock:
+            return self._override_generation
+
+    def begin_damp(self):
+        with self._lock:
+            self._override_generation += 1
+            # Block StopMove even if the reply is lost. A successful Damp
+            # still needs an independent sport sample *after* its reply.
+            self._damp_after = float("inf")
+
+    def confirm_damp(self):
+        with self._lock:
+            self._damp_after = time.monotonic()
 
     def _record(self, source, stamp, now, sample):
         # SportModeState.stamp and LowState.tick are device clocks. Require
@@ -35,10 +53,20 @@ class Feedback:
             if source == "sport":
                 if sample["fsm"] in (1001, 1002) or sample["mode"] in (6, 7):
                     self._locked = True
-                elif (valid and previous and stamp > previous[0] and type(sample["fsm"]) is int
+                elif (valid and previous and 0 < previous[0] < stamp and type(sample["fsm"]) is int
                       and sample["fsm"] in WALKABLE and type(sample["mode"]) is int
-                      and sample["mode"] in (0, 1, 3)):
+                      and sample["mode"] in (0, 1, 3) and type(sample["gait"]) is int
+                      and sample["gait"] in (0, 1) and _finite(sample["progress"])
+                      and sample["progress"] == 0):
                     self._locked = False
+                    if self._damp_after is not None and now > self._damp_after:
+                        self._damp_after = None
+            # A brief lock or handover must also cancel a pending retry if a
+            # normal sample arrives before the watchdog next examines it.
+            if (self._locked or not valid or previous and stamp <= previous[0]
+                    or source == "low" and (sample["remote"].get("available") is not True
+                                           or sample["remote"].get("active") is not False)):
+                self._override_generation += 1
             if not valid or previous and stamp <= previous[0]:
                 self._samples[source] = (previous[0] if previous else 0, now, None)
                 return
@@ -69,14 +97,20 @@ class Feedback:
     @property
     def locked(self):
         with self._lock:
-            return self._locked
+            return self._locked or self._damp_after is not None
 
-    def inspect(self, moving):
+    def inspect(self, moving, *, after=None, generation=None):
         with self._lock:
             samples = self._samples.copy()
             locked = self._locked
+            damp = self._damp_after is not None
+            override = self._override_generation
         now = time.monotonic()
         issues = []
+        if generation is not None and override != generation:
+            issues.append("控制期间出现手柄接管、锁定或无效时序，请停止后重新检查")
+        if damp:
+            issues.append("阻尼请求后尚未确认新的可走状态，禁止 Move 和 StopMove")
         ages = {}
         for key in ("sport", "low"):
             stamp, arrival, data = samples.get(key, (None, None, None))
@@ -85,6 +119,8 @@ class Feedback:
                 issues.append(f"{key} 缺失")
             elif data is None:
                 issues.append(f"{key} 时间戳无效或尚未递增")
+            elif after is not None and arrival <= after:
+                issues.append(f"{key} 停车后没有新反馈")
             elif not 0 <= now - arrival < MAX_AGE:
                 issues.append(f"{key} 过期 {ages[key]} ms")
         sport = samples.get("sport", (None, None, None))[2] or {}
@@ -129,3 +165,16 @@ class Feedback:
         return {"issues": issues, "age_ms": ages, "axes": axes,
                 "soc": soc if type(soc) is int else None,
                 **{k: sport[k] if type(sport.get(k)) is int else None for k in ("fsm", "mode", "gait")}}
+
+    def still_moving(self, after, issued, generation):
+        report = self.inspect(True, after=after, generation=generation)
+        if report["issues"]:
+            return False
+        moving = False
+        for name, limit, command in zip(("vx", "vy", "wz"), AT_REST, (issued[0], issued[1], issued[5])):
+            speed = report["axes"][name]["value"]
+            if abs(speed) > limit:
+                if speed * command <= 0:
+                    return False  # Unexpected direction or another controller.
+                moving = True
+        return moving

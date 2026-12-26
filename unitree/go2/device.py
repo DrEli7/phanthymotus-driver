@@ -334,6 +334,7 @@ class _SpeakerNode(Node):
 
 class SpeakerPlugin:
     PREFIX = "speaker"
+    USES_BASE = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy, network_iface: str = "eth0"):
         self._node = _SpeakerNode(network_iface)
@@ -389,6 +390,7 @@ class SpeakerPlugin:
 class VuiPlugin:
     """Go2 volume/brightness control via VuiClient RPC."""
     PREFIX = "vui"
+    USES_BASE = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
@@ -550,6 +552,13 @@ _GO2_STATE_CODES = {
 class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "auto_recovery_get")
+
+    @staticmethod
+    def base_interrupt(action, args):
+        duration = args.get("duration")
+        return action in ("stop_move", "damp") or (
+            action == "move" and type(duration) in (int, float) and duration == 0)
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
@@ -560,8 +569,12 @@ class LocoPlugin:
         self.servo_feedback = None
 
     def motion_busy(self):
-        with self._move_lock:
+        if not self._move_lock.acquire(blocking=False):
+            return True
+        try:
             return self._move_token is not None or self._unconfirmed_move
+        finally:
+            self._move_lock.release()
 
     def _stop_locked(self, *, damp=False):
         if self._move_token is not None:
@@ -570,8 +583,12 @@ class LocoPlugin:
         self.stop_failed = self._unconfirmed_move = True
         if not damp and self.servo_feedback is not None and self.servo_feedback.locked:
             return -1  # StopMove can itself release a stand lock.
+        if damp and self.servo_feedback is not None:
+            self.servo_feedback.begin_damp()
         ret = self._proxy.Damp() if damp else self._proxy.StopMove()
         self.stop_failed = self._unconfirmed_move = type(ret) is not int or ret != 0
+        if damp and not self.stop_failed and self.servo_feedback is not None:
+            self.servo_feedback.confirm_damp()
         return ret if type(ret) is int else -1
 
     def get_tools(self) -> list:
@@ -776,6 +793,8 @@ class LocoPlugin:
                 if duration == 0:
                     ret = self._stop_locked()
                     return {"ret": ret, "status": "stopped" if ret == 0 else "error", "duration": 0}
+                if self.servo_feedback is not None and self.servo_feedback.locked:
+                    return {"ret": -1, "state": "error", "message": "阻尼或站立锁定，禁止移动"}
                 if self.stop_failed:
                     return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
                 if self._move_token is not None:
@@ -940,9 +959,15 @@ class LocoPlugin:
 class ObstaclesAvoidPlugin:
     """Go2 dedicated obstacle avoidance — velocity/incremental/absolute position control with auto-avoidance."""
     PREFIX = "obstacles_avoid"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "get_status")
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
+        self._claimed = False
+
+    def motion_busy(self):
+        # No release acknowledgment is provided by this plugin.
+        return self._claimed
 
     def get_tool(self) -> dict:
         return {
@@ -997,21 +1022,25 @@ class ObstaclesAvoidPlugin:
             code, enabled = self._proxy.OA_SwitchGet()
             return {"ret": code, "enabled": enabled}
         elif action == "take_control":
+            self._claimed = True
             ret = self._proxy.OA_UseRemoteCommandFromApi(True)
             return {"ret": ret, "api_control": True}
         elif action == "move":
+            self._claimed = True
             vx   = max(-1.5,  min(1.5,  float(args.get("vx",   0))))
             vy   = max(-1.0,  min(1.0,  float(args.get("vy",   0))))
             vyaw = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_Move(vx, vy, vyaw)
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw, "mode": "velocity"}
         elif action == "move_to_increment":
+            self._claimed = True
             x    = max(-2.0,  min(2.0,  float(args.get("vx",   0))))
             y    = max(-2.0,  min(2.0,  float(args.get("vy",   0))))
             yaw  = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_MoveToIncrementPosition(x, y, yaw)
             return {"ret": ret, "x": x, "y": y, "yaw": yaw, "mode": "increment"}
         elif action == "move_to_absolute":
+            self._claimed = True
             x   = float(args.get("vx",   0))
             y   = float(args.get("vy",   0))
             yaw = float(args.get("vyaw", 0))
@@ -1458,6 +1487,7 @@ class StatePlugin:
 class MotionSwitcherPlugin:
     """Go2 motion mode switching — check/select/release motion mode, silent mode."""
     PREFIX = "motion_switcher"
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "check_mode")
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy

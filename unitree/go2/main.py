@@ -125,7 +125,7 @@ class Go2DeviceBundle:
                         for k in ("loco", "state", "motion_switcher"))
                 and not plugins_cfg.get("controlled_spatial", {}).get("enabled", False)):
             from loco_servo import LocoServo
-            self._servo = LocoServo(servo_cfg, executor, loco)
+            self._servo = LocoServo(servo_cfg, executor, loco, self._base_busy)
             for consumer in (loco_state._node, state._node, loco):
                 consumer.servo_feedback = self._servo.feedback
             self._plugins.insert(0, self._servo)
@@ -149,8 +149,6 @@ class Go2DeviceBundle:
             spatial_cfg["network_iface"] = network_iface
             spatial = SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy)
             self._plugins.append(spatial)
-            if self._servo is not None:
-                self._servo.spatial = spatial
             print("[bundle] SpatialPlugin loaded")
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
@@ -208,6 +206,9 @@ class Go2DeviceBundle:
             "inputSchema": {"type": "object", "properties": {}},
         }
 
+    def _base_busy(self):
+        return any(p.motion_busy() for p in self._plugins if hasattr(p, "motion_busy"))
+
     def dispatch(self, tool_name: str, args: dict) -> dict | None:
         if tool_name == "model":
             urdf_path = Path(__file__).parent / "resource" / "go2_model.urdf"
@@ -220,8 +221,14 @@ class Go2DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    if self._servo is not None and p is not self._servo:
-                        result = self._servo.call_other(tool_name, action, lambda: p.dispatch(action, args), args)
+                    # An actuator plugin owns the base by default. Check all
+                    # aliases because they share the same dispatch function.
+                    if (self._servo is not None and p is not self._servo
+                            and getattr(p, "USES_BASE", any(t["type"] == "actuator" for t in plugin_tools))
+                            and action not in getattr(p, "BASE_SAFE_ACTIONS", ())):
+                        emergency = hasattr(p, "base_interrupt") and p.base_interrupt(action, args)
+                        result = self._servo.call_other(action, lambda: p.dispatch(action, args),
+                                                        emergency=emergency)
                     else:
                         result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
@@ -375,6 +382,23 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _spin(executor, bundle):
+    failures = 0
+    while rclpy.ok():
+        try:
+            executor.spin_once(timeout_sec=0.1)
+            failures = 0
+        except Exception as exc:
+            if not rclpy.ok():
+                break
+            if bundle._servo is not None:
+                bundle._servo.receive_fault(exc)
+            failures += 1
+            if failures == 1 or failures % 100 == 0:
+                print(f"[bundle] ROS spin failed ({failures}): {exc}", flush=True)
+            time.sleep(.1)
+
+
 def main():
     global _bundle
 
@@ -431,19 +455,7 @@ def main():
     _bundle = Go2DeviceBundle(cfg, namespace, executor, rpc_proxy, network_iface=rpc_iface)
     _bundle.start_all()
 
-    def _spin():
-        while rclpy.ok():
-            try:
-                executor.spin_once(timeout_sec=0.1)
-            except Exception as exc:
-                if not rclpy.ok():
-                    break
-                if _bundle._servo is not None:
-                    _bundle._servo.receive_fault(exc)
-                print(f"[bundle] ROS spin failed: {exc}", flush=True)
-                time.sleep(.1)
-
-    spin_thread = threading.Thread(target=_spin, daemon=True, name="bundle_spin")
+    spin_thread = threading.Thread(target=_spin, args=(executor, _bundle), daemon=True, name="bundle_spin")
     spin_thread.start()
 
     _start_registration(mcp_port, cfg.get("name", "Unitree Go2"), "driver")

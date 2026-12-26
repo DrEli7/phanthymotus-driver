@@ -81,13 +81,14 @@ def rig(monkeypatch):
     mode = Mock()
     mode.CheckMode.return_value = (0, {"form": "0", "name": "mcf"})
     monkeypatch.setattr(servo, "_clients", Mock(return_value=(sdk, mode)))
+    watch = servo.LocoServo._watch
     monkeypatch.setattr(servo.LocoServo, "_watch", lambda *args: None)
     app = bundle(main)
     app._rpc_proxy.StopMove.return_value = app._rpc_proxy.Move.return_value = 0
     card = app._servo
     nodes = {p._node.name: p._node for p in app._plugins if isinstance(getattr(p, "_node", None), Node)}
     r = NS(clock=clock, main=main, device=device, proxy=proxy, module=servo, app=app, card=card,
-           sdk=sdk, mode=mode, nodes=nodes, seq=0, stamp=0)
+           sdk=sdk, mode=mode, nodes=nodes, seq=0, stamp=0, watch=watch)
     r.dispatch = lambda action, **args: app.dispatch("loco_servo", {"action": action, **args})
     r.info = lambda: r.dispatch("info")
     try:
@@ -195,6 +196,15 @@ def test_bad_frame_cannot_be_step_limited_into_a_move(rig, change):
     {"control_interface": {"units": "rad/s"}},
     {"control_interface": {"joint_names": ["vy", "vx", "vz", "wx", "wy", "wz"]}},
     {"control_interface": {"mode": "joint_velocity"}},
+    {"frame": "base_link", "frame_id": "map"},
+    {"frame_id": "odom", "control_interface": {"frame": "base_link"}},
+    {"control_interface": {"frame": "base_link", "frame_id": "map"}},
+    {"control_mode": "pose"},
+    {"control_interface": {"schema": "motus.control/2"}},
+    {"control_interface": {"mode": "twist", "control_mode": "pose"}},
+    {"linear_unit": "mm/s", "units": {"linear": "m/s"}},
+    {"control_interface": {"angular_unit": "deg/s", "units": {"angular": "rad/s"}}},
+    {"control_interface": {"unit": "mm"}},
     {"control_interface": None},
 ])
 def test_contradictory_twist_metadata(rig, change):
@@ -288,7 +298,9 @@ def test_watchdog_and_zero_brake_once(rig):
     r = rig
     live(r)
     send(r, obs_stamp_ms=r.clock.t - 480)
-    r.clock.t += 20
+    assert not r.sdk.mock_calls and r.info()["refused"] == 1
+    send(r, obs_stamp_ms=r.clock.t - 400)
+    r.clock.t += 100
     r.card._tick()
     assert r.sdk.mock_calls[-1] == call.StopMove()
     send(r)
@@ -330,10 +342,25 @@ def test_pause_sequence_replay_control_plane_and_old_callback(rig):
 def test_rotate_only_rejects_translation(rig):
     r = rig
     live(r, rotate_only=True)
-    assert r.info()["control_interface"]["limits"]["upper"][0] == 0
     send(r, .3, .3)
     send(r, 0., .3)
-    assert r.sdk.mock_calls == [call.Move(0., 0., .2)]
+    # Never execute translation, but retain both legal yaw samples.
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2), call.Move(0., 0., .3)]
+    assert r.info()["last_output"] == [0., 0., 0., 0., 0., .3]
+
+
+def test_rotate_only_preserves_yaw_and_rejects_out_of_range(rig):
+    r = rig
+    live(r, rotate_only=True)
+    assert r.info()["control_interface"]["limits"]["upper"][0] == .6
+    send(r, .601, .3)
+    send(r, .5, 1.01)
+    send(r, values=[.1, .1, 0, 0, 0, .2])
+    assert not r.sdk.mock_calls and r.info()["refused"] == 3
+    send(r, .3, .3)
+    send(r, .3, 0.)
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2), call.StopMove()]
+    assert r.info()["last_output"] == [0.] * 6
 
 
 @pytest.mark.parametrize("change", [
@@ -418,12 +445,12 @@ def test_other_owners_and_manual_stop(rig):
     for name, action in (("motion_switcher", "select_mode"), ("obstacles_avoid", "move"),
                          ("gesture", "sit"), ("loco", "move"), ("switch_gait", "free_walk")):
         assert r.app.dispatch(name, {"action": action})["state"] == "error"
-    assert r.card.call_other("spatial", "navigate_to_tag", lambda: None)["state"] == "error"
+    assert r.card.call_other("navigate_to_tag", lambda: None)["state"] == "error"
     assert r.app.dispatch("loco", {"action": "stop_move"}) == {"ret": 0}
     send(r)
     assert r.sdk.Move.call_count == 1
     assert r.dispatch("stop")["state"] == "idle"
-    r.card.spatial = NS(navigation_busy=lambda: True)
+    r.app._plugins.append(NS(motion_busy=lambda: True))
     assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
 
 
@@ -579,13 +606,14 @@ def test_loco_interrupt_is_not_blocked_by_live_servo(rig, action):
     r = rig
     live(r)
     send(r)
-    r.app._rpc_proxy.Damp.return_value = 0
+    r.sdk.Damp.return_value = 0
+    r.app._rpc_proxy.Damp.side_effect = r.app._rpc_proxy.StopMove.side_effect = AssertionError("busy IPC")
     result = r.app.dispatch("loco", {"action": action, "duration": 0})
     assert result["ret"] == 0
     assert r.info()["state"] == "error"
     send(r)
-    assert r.sdk.Move.call_count == 1 and r.sdk.StopMove.call_count == 0
-    assert r.app._rpc_proxy.mock_calls == ([call.Damp()] if action == "damp" else [call.StopMove()])
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.Damp() if action == "damp" else call.StopMove()]
+    assert not r.app._rpc_proxy.mock_calls
 
 
 def test_motor_sdk_timeout_removes_only_matching_future(monkeypatch):
@@ -621,7 +649,7 @@ def test_manual_control_cannot_run_concurrently_with_live_start(rig):
     sample(r)
     def pending_call():
         return r.dispatch("start", input_topic=TOPIC, dry_run=False)
-    result = r.card.call_other("loco", "move", pending_call)
+    result = r.card.call_other("move", pending_call)
     assert result["state"] == "error" and not r.sdk.mock_calls
     r.app.dispatch("obstacles_avoid", {"action": "take_control"})
     assert pending_call()["state"] == "error"
@@ -637,3 +665,542 @@ def test_bad_cancellation_before_check_and_existing_locks(rig):
     assert r.info()["stop_pending"] and not r.app._rpc_proxy.mock_calls
     r.app.stop_all()
     assert not r.sdk.StopMove.called and not r.app._rpc_proxy.mock_calls
+
+
+def test_core_instance_config_precedes_start_and_never_leaks(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    cfg = r.dispatch("config", instance_id="live", dry_run=False, rotate_only=True)
+    assert cfg == {"ok": True, "dry_run": False, "rotate_only": True}
+    assert not r.module._clients.called
+    assert r.dispatch("start", input_topics=[TOPIC], instance_id="live")["state"] == "ready"
+    send(r, .3, .2)
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2)]
+    assert r.dispatch("stop")["state"] == "idle"
+    result = r.dispatch("start", input_topic=TOPIC, instance_id="other")
+    assert result["control_interface"]["dry_run"] is True
+    send(r)
+    assert r.info()["dry_run_commands"] == 1 and r.sdk.Move.call_count == 1
+
+
+@pytest.mark.parametrize("boundary", ["start", "resume", "restart"])
+def test_same_millisecond_queue_and_stream_sequence(rig, boundary):
+    r = rig
+    live(r)
+    if boundary != "start":
+        send(r, seq=21)
+        if boundary == "resume":
+            r.dispatch("pause")
+            assert r.dispatch("resume")["state"] == "running"
+        else:
+            r.dispatch("stop")
+            live(r)
+    barrier = r.clock.t
+    count = r.sdk.Move.call_count
+    send(r, seq=22, stamp_ms=barrier, obs_stamp_ms=barrier)
+    assert r.sdk.Move.call_count == count
+    send(r, seq=1)  # Core resets seq on a full start only.
+    assert r.sdk.Move.call_count == count + (boundary != "resume")
+    send(r, seq=23)
+    send(r, seq=23)
+    assert r.sdk.Move.call_count == count + 1 + (boundary != "resume")
+
+
+@pytest.mark.parametrize("delay,fields", [
+    (0, {"ttl_ms": 1}), (0, {"ttl_ms": 49}), (0, {"obs_stamp_ms": 99553}),
+    (30, {"ttl_ms": 70}), (30, {"obs_stamp_ms": 99575}),
+])
+def test_too_short_to_send_including_mode_query(rig, delay, fields):
+    r = rig
+    live(r)
+    def slow_mode():
+        r.clock.t += delay
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = slow_mode
+    send(r, **fields)
+    assert r.info()["refused"] == 1 and not r.sdk.mock_calls
+    send(r, ttl_ms=delay + 50)
+    send(r, vx=0., ttl_ms=1)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+
+
+def start_watchdog(r):
+    done = threading.Event()
+    def watch(*args):
+        try:
+            r.watch(r.card, *args)
+        finally:
+            done.set()
+    r.card._watch = watch
+    live(r)
+    return done
+
+
+@pytest.mark.parametrize("interrupt", ["pause", "timeout"])
+def test_watchdog_and_pause_do_not_wait_for_mode_ipc(rig, interrupt):
+    r = rig
+    done = start_watchdog(r)
+    send(r, ttl_ms=200)
+    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    def check():
+        entered.set()
+        assert release.wait(3)
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = check
+    r.sdk.StopMove.side_effect = lambda: stopped.set() or 0
+    sender = threading.Thread(target=send, args=(r,))
+    sender.start()
+    assert entered.wait(2)
+    if interrupt == "pause":
+        stopper = threading.Thread(target=r.dispatch, args=("pause",))
+        stopper.start()
+    else:
+        r.clock.t += 200
+    try:
+        assert stopped.wait(.5), "watchdog and pause must not wait on CheckMode"
+    finally:
+        release.set()
+        sender.join(2)
+        if interrupt == "pause":
+            stopper.join(2)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    assert r.dispatch("stop")["state"] == "idle" and done.wait(.5)
+
+
+@pytest.mark.parametrize("retry", [0, 3104])
+def test_one_bounded_stop_retry_with_new_moving_feedback(rig, retry):
+    r = rig
+    done = start_watchdog(r)
+    send(r)
+    r.sdk.StopMove.side_effect = [3104, retry, 0]
+    send(r, vx=0.)
+    assert r.info()["stop_pending"]
+    r.clock.t += 60
+    sample(r, velocity=[.2, 0., 0.])
+    deadline = time.monotonic() + .5
+    while not r.sdk.StopMove.call_count == 2 and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert r.sdk.StopMove.call_count == 2
+    r.clock.t += 60
+    sample(r, velocity=[.2, 0., 0.])
+    time.sleep(.08)
+    assert r.info()["state"] == "error" and r.info()["stop_pending"] is bool(retry)
+    send(r)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove(), call.StopMove()]
+    assert r.dispatch("stop")["state"] == "idle" and done.wait(.5)
+
+
+@pytest.mark.parametrize("case", ["no_sample", "locked", "remote", "rest", "late", "pause", "unknown_error"])
+def test_no_automatic_stop_after_inconclusive_feedback_or_operator_interrupt(rig, case):
+    r = rig
+    start_watchdog(r)
+    send(r)
+    r.sdk.StopMove.return_value = 3105 if case == "unknown_error" else 3104
+    send(r, vx=0.)
+    assert r.info()["stop_pending"]
+    if case == "pause":
+        r.dispatch("pause")
+    r.clock.t += 600 if case == "late" else 60
+    if case != "no_sample":
+        sample(r, velocity=[0. if case == "rest" else .2, 0., 0.],
+               error_code=1001 if case == "locked" else 100,
+               remote=bytearray([0, 0, 1, 0] + [0] * 36) if case == "remote" else None)
+    time.sleep(.1)
+    assert r.info()["stop_pending"] and r.sdk.StopMove.call_count == 1
+    sample(r)
+    r.sdk.StopMove.return_value = 0
+    assert r.dispatch("stop")["state"] == "idle"
+
+
+def test_new_actuator_is_reserved_even_through_sensor_alias(rig):
+    r = rig
+    plugin = NS(get_tools=lambda: [{"name": "new_motion", "type": "actuator"},
+                                   {"name": "position", "type": "sensor"}],
+                dispatch=Mock(return_value={"ret": 0}))
+    r.app._plugins.append(plugin)
+    live(r)
+    for name in ("new_motion", "position"):
+        result = r.app.dispatch(name, {"action": "unknown_motion"})
+        assert result["state"] == "error"
+    plugin.dispatch.assert_not_called()
+    r.app._rpc_proxy.MSC_CheckMode.return_value = (0, {"name": "mcf"})
+    assert r.app.dispatch("motion_switcher", {"action": "check_mode"})["ret"] == 0
+    assert r.dispatch("stop")["state"] == "idle"
+    assert r.app.dispatch("new_motion", {"action": "unknown_motion"}) == {"ret": 0}
+
+
+def test_spin_failure_logs_transition_and_every_hundred(rig, monkeypatch, capsys):
+    r = rig
+    executor = Mock()
+    error = RuntimeError("ROS broken")
+    executor.spin_once.side_effect = [error] * 101 + [None, error, KeyboardInterrupt()]
+    monkeypatch.setattr(sys.modules["rclpy"], "ok", lambda: True, raising=False)
+    monkeypatch.setattr(r.main, "time", NS(sleep=Mock()))
+    live(r)
+    send(r)
+    with pytest.raises(KeyboardInterrupt):
+        r.main._spin(executor, r.app)
+    logs = capsys.readouterr().out
+    assert logs.count("ROS spin failed (1)") == 2 and logs.count("ROS spin failed (100)") == 1
+    assert logs.count("ROS broken") == 3
+    assert r.info()["state"] == "error" and r.sdk.StopMove.call_count == 1
+
+
+def test_damp_timeout_blocks_stop_move_until_explicit_damp_succeeds(rig):
+    r = rig
+    live(r)
+    send(r)
+    r.sdk.Damp.side_effect = [3104, 0]
+    result = r.app.dispatch("loco", {"action": "damp"})
+    assert result["state"] == "error" and result["ret"] == 3104
+    assert r.dispatch("stop")["state"] == "error"
+    assert r.info()["stop_pending"] and not r.sdk.StopMove.called
+    assert r.app.dispatch("loco", {"action": "damp"})["ret"] == 0
+    assert r.dispatch("stop")["state"] == "idle" and not r.sdk.StopMove.called
+
+
+def test_frame_that_triggered_expiry_cannot_be_replayed(rig):
+    r = rig
+    live(r)
+    send(r, ttl_ms=100)
+    r.clock.t += 100
+    send(r)
+    stamp = r.clock.t
+    send(r, seq=2, stamp_ms=stamp, obs_stamp_ms=stamp)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    send(r)
+    assert r.sdk.Move.call_count == 2
+
+
+def test_manual_override_cancels_retry_even_if_released_quickly(rig):
+    r = rig
+    start_watchdog(r)
+    send(r)
+    r.sdk.StopMove.return_value = 3104
+    send(r, vx=0.)
+    r.clock.t += 10
+    sample(r, remote=bytearray([0, 0, 1, 0] + [0] * 36))
+    r.clock.t += 50
+    sample(r, velocity=[.2, 0., 0.])
+    time.sleep(.1)
+    assert r.sdk.StopMove.call_count == 1 and r.info()["stop_pending"]
+    r.sdk.StopMove.return_value = 0
+    assert r.dispatch("stop")["state"] == "idle"
+
+
+def test_no_replay_on_wall_clock_rollback_across_restart(rig):
+    r = rig
+    live(r)
+    r.clock.t += 100
+    send(r)
+    stamp = r.clock.t
+    r.clock.t -= 20
+    r.dispatch("stop")
+    live(r)
+    r.clock.t += 20
+    send(r, seq=1, stamp_ms=stamp, obs_stamp_ms=stamp)
+    assert r.sdk.Move.call_count == 1
+    send(r, seq=1)
+    assert r.sdk.Move.call_count == 2
+
+
+def test_transport_return_after_lease_stops_immediately(rig):
+    r = rig
+    live(r)
+    def slow(*args):
+        r.clock.t += 201
+        return 0
+    r.sdk.Move.side_effect = slow
+    send(r, ttl_ms=200)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    assert r.info()["last_command"]["verdict"] == "DROPPED"
+
+
+def test_reject_counter_and_raw_reasons_come_from_sink(rig):
+    r = rig
+    live(r)
+    send(r, vx=999)
+    assert r.card._sink.stats()["counters"] == {"rejected": 1}
+    assert r.mode.CheckMode.call_count == 1 and not r.sdk.mock_calls
+
+
+@pytest.mark.parametrize("velocity", [[-.2, 0., 0.], [0., .2, 0.]])
+def test_retry_requires_feedback_consistent_with_issued_move(rig, velocity):
+    r = rig
+    start_watchdog(r)
+    send(r)
+    r.sdk.StopMove.return_value = 3104
+    send(r, vx=0.)
+    r.clock.t += 60
+    sample(r, velocity=velocity)
+    time.sleep(.1)
+    assert r.sdk.StopMove.call_count == 1 and r.info()["stop_pending"]
+    r.sdk.StopMove.return_value = 0
+    assert r.dispatch("stop")["state"] == "idle"
+
+
+def test_locked_raw_motion_path_refuses_live_start_without_waiting(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    answer = []
+    def start():
+        answer.append(r.dispatch("start", input_topic=TOPIC, dry_run=False))
+    with r.card._loco._move_lock:
+        runner = threading.Thread(target=start)
+        runner.start()
+        runner.join(.5)
+        assert not runner.is_alive() and answer[0]["state"] == "error"
+    assert not r.module._clients.called
+
+
+def test_racing_queued_velocity_during_stop_cannot_be_replayed(rig):
+    r = rig
+    live(r)
+    send(r, ttl_ms=100)
+    r.clock.t += 110
+    def stop():
+        r.clock.t += 50
+        return 0
+    r.sdk.StopMove.side_effect = stop
+    r.card._tick()
+    send(r, stamp_ms=r.clock.t, obs_stamp_ms=r.clock.t)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    send(r)
+    assert r.sdk.Move.call_count == 2
+
+
+def test_watchdog_expiry_retries_timeout_once_and_stays_disarmed(rig):
+    r = rig
+    done = start_watchdog(r)
+    send(r, ttl_ms=200)
+    r.sdk.StopMove.side_effect = [3104, 0]
+    r.clock.t += 200
+    deadline = time.monotonic() + 1
+    while not r.info()["stop_pending"] and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert r.info()["stop_ret"] == 3104
+    with r.card._lock:
+        r.clock.t += 60
+        sample(r, velocity=[.2, 0., 0.])
+    deadline = time.monotonic() + 1
+    while r.info()["stop_pending"] and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert r.info()["stop_ret"] == 0 and r.info()["stop_retries"] == 1
+    assert r.info()["state"] == "error"
+    assert r.dispatch("resume")["state"] == "error"
+    send(r)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove(), call.StopMove()]
+    assert r.dispatch("stop")["state"] == "idle" and done.wait(.5)
+
+
+@pytest.mark.parametrize("changes", [
+    {"instance_id": "B", "dry_run": True}, {"instance_id": "B"}, {},
+    {"instance_id": "A", "dry_run": True}, {"instance_id": "A", "config": {"dry_run": True}},
+    {"instance_id": "A", "rotate_only": True}, {"instance_id": "A", "input_topic": "/other"},
+])
+def test_resume_requires_original_instance_and_unchanged_intent(rig, changes):
+    r = rig
+    live(r, instance_id="A")
+    send(r)
+    assert r.dispatch("pause", instance_id="A")["state"] == "paused"
+    result = r.dispatch("resume", **changes)
+    send(r)
+    assert result["state"] == "error" and r.info()["state"] == "paused"
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    assert r.dispatch("resume", instance_id="A", dry_run=False, input_topic=TOPIC)["state"] == "running"
+    send(r)
+    assert r.sdk.Move.call_count == 2
+    assert r.dispatch("pause")["state"] == "paused"  # Global safety hook.
+    assert r.dispatch("stop")["state"] == "idle"
+
+
+def override_pulse(r, *, elapsed=1):
+    r.clock.t += elapsed
+    sample(r, remote=bytearray([0, 0, 1, 0] + [0] * 36))
+    r.clock.t += elapsed * 8
+    sample(r)
+
+
+@pytest.mark.parametrize("elapsed", [0, 1])
+def test_takeover_inside_stop_rpc_cancels_retry(rig, elapsed):
+    r = rig
+    done = start_watchdog(r)
+    send(r)
+    def timeout():
+        override_pulse(r, elapsed=elapsed)
+        return 3104
+    r.sdk.StopMove.side_effect = timeout
+    send(r, vx=0.)
+    assert r.info()["stop_pending"]
+    with r.card._lock:
+        r.clock.t += 60
+        sample(r, velocity=[.2, 0., 0.])
+    time.sleep(.1)
+    assert r.sdk.StopMove.call_count == 1 and r.info()["stop_retries"] == 0
+    r.sdk.StopMove.side_effect = None
+    assert r.dispatch("stop")["state"] == "idle" and done.wait(.5)
+
+
+@pytest.mark.parametrize("phase", ["start", "first", "motion", "between", "paused", "resume"])
+def test_brief_takeover_invalidates_control_session(rig, phase):
+    r = rig
+    def query():
+        override_pulse(r)
+        return 0, {"form": "0", "name": "mcf"}
+    if phase == "start":
+        sample(r)
+        sample(r)
+        r.mode.CheckMode.side_effect = query
+        assert r.dispatch("start", dry_run=False, input_topic=TOPIC)["state"] == "error"
+        assert not r.sdk.mock_calls
+        return
+    live(r)
+    if phase != "first":
+        send(r)
+    if phase in ("resume", "paused"):
+        assert r.dispatch("pause")["state"] == "paused"
+    if phase in ("between", "paused"):
+        override_pulse(r, elapsed=0)
+    else:
+        r.mode.CheckMode.side_effect = query
+    if phase in ("resume", "paused"):
+        assert r.dispatch("resume")["state"] == "error"
+    send(r)
+    send(r)
+    assert r.info()["state"] in ("error", "paused")
+    assert r.sdk.Move.call_count == (0 if phase == "first" else 1)
+    assert r.dispatch("stop")["state"] == "idle"
+    r.mode.CheckMode.side_effect = None
+    live(r)
+    send(r)
+    assert r.sdk.Move.call_count == (1 if phase == "first" else 2)
+
+
+@pytest.mark.parametrize("activation", ["start", "resume"])
+def test_damp_can_interrupt_pending_activation(rig, activation):
+    r = rig
+    sample(r)
+    sample(r)
+    if activation == "resume":
+        live(r)
+        assert r.dispatch("pause")["state"] == "paused"
+    entered, release, damp = threading.Event(), threading.Event(), threading.Event()
+    def blocked():
+        entered.set()
+        assert release.wait(3)
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = blocked
+    r.app._rpc_proxy.Damp.side_effect = r.sdk.Damp.side_effect = lambda: damp.set() or 0
+    result = []
+    def activate():
+        result.append(r.dispatch(activation, dry_run=False, input_topic=TOPIC))
+    worker = threading.Thread(target=activate)
+    worker.start()
+    assert entered.wait(1)
+    operator = threading.Thread(target=r.app.dispatch, args=("loco", {"action": "damp"}))
+    operator.start()
+    try:
+        assert damp.wait(.5), "Damp must not wait for CheckMode"
+        assert r.app.dispatch("loco", {"action": "move", "vx": .2})["state"] == "error"
+    finally:
+        release.set()
+        worker.join(1)
+        operator.join(1)
+    assert result[0]["state"] == "error"
+    assert not r.sdk.Move.called and not r.app._rpc_proxy.Move.called
+
+
+@pytest.mark.parametrize("servo", [True, False])
+def test_damp_ack_requires_new_independent_state_before_stop_move(rig, servo):
+    r = rig
+    sample(r)
+    sample(r)
+    if servo:
+        live(r)
+        send(r)
+    writer = r.sdk if servo else r.app._rpc_proxy
+    def damp():
+        # This still-walkable sample is older than the successful reply.
+        r.clock.t += 1
+        sample(r)
+        return 0
+    writer.Damp.side_effect = damp
+    assert r.app.dispatch("loco", {"action": "damp"})["ret"] == 0
+    if not servo:
+        assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] != 0
+        assert not writer.Move.called
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] != 0
+    assert not writer.StopMove.called
+    r.clock.t += 10
+    sample(r, gait_type=3)
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] != 0
+    assert not writer.StopMove.called
+    r.clock.t += 10
+    sample(r, error_code=1001)
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] != 0
+    assert not writer.StopMove.called
+    r.clock.t += 10
+    sample(r)
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    assert writer.StopMove.call_count == 1
+
+
+@pytest.mark.parametrize("activation", ["start", "resume"])
+def test_recheck_ownership_after_mode_query(rig, activation):
+    r = rig
+    sample(r)
+    sample(r)
+    if activation == "resume":
+        live(r)
+        assert r.dispatch("pause")["state"] == "paused"
+    def claim_during_query():
+        r.app._plugins.append(NS(motion_busy=lambda: True))
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = claim_during_query
+    result = r.dispatch(activation, dry_run=False, input_topic=TOPIC)
+    assert result["state"] == "error" and not r.sdk.mock_calls
+    assert r.info()["state"] == ("idle" if activation == "start" else "paused")
+
+
+def test_stop_and_config_during_client_setup(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    entered, release = threading.Event(), threading.Event()
+    def blocked_setup():
+        entered.set()
+        assert release.wait(2)
+        return r.sdk, r.mode
+    r.module._clients.side_effect = blocked_setup
+    answer = []
+    def activate():
+        answer.append(r.dispatch("start", input_topic=TOPIC, dry_run=False))
+    worker = threading.Thread(target=activate)
+    worker.start()
+    assert entered.wait(1)
+    try:
+        assert r.dispatch("start", input_topic=TOPIC)["state"] == "error"
+        with pytest.raises(ValueError):
+            r.dispatch("config", dry_run=False)
+        assert r.dispatch("stop")["state"] == "idle"
+    finally:
+        release.set()
+        worker.join(1)
+    assert answer[0]["state"] == "error" and not r.sdk.mock_calls
+    assert r.card._node is None and r.info()["dry_run"] is True
+
+
+def test_only_a_new_session_can_recover_from_takeover(rig):
+    r = rig
+    live(r, instance_id="one")
+    send(r)
+    assert r.dispatch("pause")["state"] == "paused"
+    override_pulse(r, elapsed=0)
+    for _ in range(2):
+        assert r.dispatch("resume", instance_id="one")["state"] == "error"
+    assert r.dispatch("stop")["state"] == "idle"
+    live(r, instance_id="two")
+    send(r)
+    assert r.info()["instance_id"] == "two" and r.sdk.Move.call_count == 2

@@ -2094,7 +2094,12 @@ class SpatialPlugin:
         proj_y = ay + t * aby
         return math.sqrt((px - proj_x) ** 2 + (py - proj_y) ** 2)
 
-    def navigation_busy(self):
+    # The same dispatch method serves motion and sensor aliases.
+    BASE_SAFE_ACTIONS = ("start", "stop", "info", "get_status", "test_icp", "tag_place",
+                         "untag_place", "list_tags", "list_maps", "delete_map",
+                         "wait_navigation_done", "pause_nav", "stop_nav")
+
+    def motion_busy(self):
         # _nav_executing alone is cleared before an interrupted worker has
         # stopped sending Move and released OA control.
         with self._nav_lock:
