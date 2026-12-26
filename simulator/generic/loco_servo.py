@@ -6,13 +6,18 @@ import json
 import math
 import time
 
-from common.control import ControlSink, SCHEMA
+from common.control import ControlSink, SCHEMA, Verdict
 from simulator.generic.card_base import Card
 
 AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
 ZERO = (0.0,) * 6
+# Match the reference G1 watchdog. Core Navi's default command lifetime
+# is two periods (200 ms at 10 Hz), and may be shorter than this ceiling.
 WATCHDOG_MS = 300
+# actucore/plugins/navi/policy.py Config.max_obs_age_ms and plugin.py
+# _capabilities(). The perception stream has its own, slower cadence.
 MAX_OBS_AGE_MS = 500
+NAVI_HZ = 10.0
 
 
 def _wall_ms():
@@ -23,7 +28,7 @@ def descriptor(motion: dict) -> dict:
     """Use loaded LocalBackend settings, including scenario overrides."""
     if not all(math.isfinite(v) and v > 0 for v in motion.values()):
         raise ValueError("仿真底盘限速、加速度、半径与步进频率须为正有限数")
-    hz = min(10.0, motion["tick_hz"])  # Navi's nominal rate
+    expected_hz = min(NAVI_HZ, motion["tick_hz"])
     lin, ang, radius = motion["max_lin"], motion["max_ang"], motion["radius"]
     return {
         "control_interface": SCHEMA, "mode": "twist", "dof": 6, "joint_names": list(AXES),
@@ -34,14 +39,14 @@ def descriptor(motion: dict) -> dict:
         ],
         "limits": {
             "lower": [-lin, 0, 0, 0, 0, -ang], "upper": [lin, 0, 0, 0, 0, ang],
-            "max_delta_per_step": [motion["accel"] / hz, 1e-6, 1e-6, 1e-6, 1e-6,
-                                   motion["ang_accel"] / hz],
+            "max_delta_per_step": [motion["accel"] / expected_hz, 1e-6, 1e-6, 1e-6, 1e-6,
+                                   motion["ang_accel"] / expected_hz],
             "zero_immediate": True,
         },
         "footprint": {"shape": "circle", "radius": radius, "half_width": radius,
                       "half_length": radius, "front": radius, "rear": radius,
                       "turn_radius_m": radius, "source": "simulation"},
-        "rate": {"expected_hz": hz, "max_hz": motion["tick_hz"], "watchdog_ms": WATCHDOG_MS,
+        "rate": {"expected_hz": expected_hz, "max_hz": motion["tick_hz"], "watchdog_ms": WATCHDOG_MS,
                  "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
     }
@@ -87,6 +92,7 @@ class LocoServoCard(Card):
     def get_tool(self) -> dict:
         tool = super().get_tool()
         schema = tool["inputSchema"]
+        schema["x-is-dangerous"] = True
         # Only these two actions expand to model-callable functions in Core.
         schema["x-action-params"] = {k: schema["x-action-params"][k] for k in ("pause", "info")}
         return tool
@@ -140,10 +146,10 @@ class LocoServoCard(Card):
                 elif action == "resume":
                     if not self._running:
                         raise ValueError("请先在画布启动伺服")
-                    self._since = _wall_ms()
+                    self._sink.rearm(min_stamp_ms=_wall_ms() + 1)
                     self._paused = False
                 elif action != "info":
-                    return {"error": f"unknown action: {action}"}
+                    return super().dispatch(action, args)
                 return self.info()
             except Exception as exc:
                 if action in ("config", "start"):
@@ -171,7 +177,7 @@ class LocoServoCard(Card):
             interface, lambda values, gripper: None,
             clock=self.world.servo_time_ms, wall_clock=_wall_ms,
             require_observation=True, future_tolerance_ms=0, max_ttl_ms=WATCHDOG_MS,
-            require_live_lease=True, hold_on_command_expiry=True,
+            require_live_lease=True, hold_on_command_expiry=True, reject_raw_bounds=True,
         )
         self._sink.rebase(ZERO)
         if not self._dry_run:
@@ -179,7 +185,8 @@ class LocoServoCard(Card):
         self._subscribe(topic)
         self._topic = topic
         self._last = {}
-        self._since = _wall_ms()
+        # Same-millisecond commands could have been queued before start.
+        self._sink.rearm(min_stamp_ms=_wall_ms() + 1)
         self._motion = motion
         self._running = True
 
@@ -217,10 +224,10 @@ class LocoServoCard(Card):
                 if (type(frame.get("seq")) is not int or frame["seq"] < 1
                         or type(frame.get("dof")) is not int):
                     raise ValueError("seq 须为正整数，dof 须为整数")
-                if (type(frame.get("stamp_ms")) is not int or frame["stamp_ms"] <= self._since
+                if (type(frame.get("stamp_ms")) is not int
                         or type(frame.get("obs_stamp_ms")) is not int
                         or frame["obs_stamp_ms"] > frame["stamp_ms"]):
-                    raise ValueError("时间戳无效或指令早于启动/恢复")
+                    raise ValueError("时间戳无效或观测晚于指令")
                 if frame.get("frame", "base_link") != "base_link":
                     raise ValueError("仅接受 base_link 机身速度")
                 if frame.get("gripper") is not None:
@@ -233,19 +240,15 @@ class LocoServoCard(Card):
                             or any(key in echoed and echoed[key] != self._sink.descriptor.raw[key]
                                    for key in ("frame", "units"))):
                         raise ValueError("Navi 回传的动作空间、单位或坐标系不一致")
-                # ControlSink checks hard limits *after* the slew clamp. Reject
-                # raw out-of-envelope requests before they could be hidden by it.
-                values = frame.get("values")
-                if isinstance(values, list):
-                    for axis, value, limit in zip(AXES, values, self._sink.descriptor.upper):
-                        if isinstance(value, (int, float)) and abs(value) > limit:
-                            raise ValueError(f"{axis}={value} 超出 ±{limit}")
                 outcome = self._sink.submit(frame)
                 self._last = {"seq": frame["seq"], "verdict": outcome.verdict.value,
                               "reason": outcome.reason, "values": outcome.values,
                               "submitted_to_world": False}
                 if not outcome.applied:
-                    self._brake(outcome.reason)
+                    # A late or duplicate packet neither interrupts nor renews
+                    # the last valid lease. Its own expiry still brakes via tick.
+                    if outcome.verdict in (Verdict.REJECTED, Verdict.ABORTED):
+                        self._brake(outcome.reason)
                     return
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 self._last = {"verdict": "rejected", "reason": str(exc)}
@@ -270,13 +273,20 @@ class LocoServoCard(Card):
             if self._running and self._motion != motion:
                 self._error = "场景限值已改变，请重新启动项目"
                 self._brake(self._error, release=True)
-            interface = descriptor(motion)
+            try:
+                interface = descriptor(motion)
+                problem = ""
+            except ValueError as exc:
+                # Preserve inspection and stop even for an invalid scene.
+                # Start performs the same validation and refuses to subscribe.
+                interface = None
+                problem = str(exc)
             # Core negotiates *before* replaying this instance's saved config.
             # Idle dry_run is a safe default, not a promise about a future start.
-            if self._running and self._dry_run:
+            if interface and self._running and self._dry_run:
                 interface["dry_run"] = True
             state = "paused" if self._paused else "running" if self._running else "idle"
-            return {"state": "error" if self._fault() else state, "message": self._fault(),
+            return {"state": "error" if self._fault() else state, "message": self._fault() or problem,
                     "dry_run": self._dry_run, "control_interface": interface,
                     "topic_in": [dict(self.TOPIC_IN[0], topic=self._topic)] if self._topic else [],
                     "last": self._last, "sink": self._sink.stats() if self._sink else None}

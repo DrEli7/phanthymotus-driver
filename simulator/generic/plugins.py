@@ -92,6 +92,7 @@ def build_plugins(config: dict, namespace: str, ros2=None) -> list:
     """`vendor_runtime.run_driver` calls this once at boot."""
     world = build_world(config)
     enabled = config.get("plugins") or {}
+    bare_arm = (config.get("embodiment") or {}).get("kind") == "arm"
     cards: list = []
 
     scenario_card = None
@@ -102,8 +103,8 @@ def build_plugins(config: dict, namespace: str, ros2=None) -> list:
     for name, card_cls in CARD_TYPES.items():
         if not (enabled.get(name) or {}).get("enabled", True):
             continue
-        if card_cls is LocoServoCard and (config.get("embodiment") or {}).get("kind") == "arm":
-            continue  # No mobile base on a bare-arm simulation.
+        if bare_arm and "base" in card_cls.RESOURCES:
+            continue  # No mobile base or base posture on a bare arm.
         if card_cls is SimScenarioCard:
             scenario_card = SimScenarioCard(world, config, namespace, ros2,
                                             scenario_dirs=scenario_dirs(config),

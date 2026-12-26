@@ -70,8 +70,9 @@ z —— 那些不是测量值，是把断言打扮成传感器数据，正是�
 
 1. 先用 `sim_scenario.load` 加载目标场景。默认是北京展厅，也可选 `exhibition_tour`。
    在画布搜索 Generic Simulator 的 `loco_servo`。随包配置与缺少此项的旧挂载默认注册，
-   `config.yaml` 中的 `plugins.loco_servo.enabled: false` 或纯机械臂 `embodiment.kind: arm`
-   会隐藏该卡。修改文件后重启仿真驱动。
+   `config.yaml` 中的 `plugins.loco_servo.enabled: false` 会隐藏该卡。
+   纯机械臂 `embodiment.kind: arm` 不注册依赖底盘的 `loco`、`loco_servo`、
+   `controlled_spatial` 和 `switch_mode`。修改文件后重启仿真驱动。
 2. 把目标检测结果和深度图或深度摘要接入 Navi。把 Navi 第一个输出
    `control/velocity` 单独接到本卡，默认话题为 `/actucore/navi/cmd`。
    不接头部控制口。仿真包本身不生成视觉检测或深度。使用模拟观测时，让距离随仿真位姿更新。
@@ -79,6 +80,7 @@ z —— 那些不是测量值，是把断言打扮成传感器数据，正是�
 3. 先保留本卡配置中的「空跑模式」并启动项目。Core 先查询底盘限值，再启动 Navi 和本卡。
    调用 Navi 的 `rotate_to`，观察 `loco_servo.info` 的 `topic_in`、`dry_run` 和 `last`。
    收到有效帧会出现 `applied` 或 `clamped`，空跑时 `submitted_to_world` 为假，虚拟底盘静止。
+   若场景缺少有效的底盘半径、限速或加速度，`info` 仍返回当前状态和原因，启动时拒绝订阅。
 4. 停止项目，确认手动速度已归零、航点或姿态任务已结束、底盘停稳。关闭本卡的「空跑模式」，
    保存并启动项目。Core 会在启动前回放同一实例的 `config`。仅修改配置不会自动开始运动。
    用 Navi 的 `navigate_to` 指定模拟检测到的目标。按顺序核对 `action_id`、
@@ -86,7 +88,8 @@ z —— 那些不是测量值，是把断言打扮成传感器数据，正是�
    卡片只接收 `mcp__actucore__navi` 来源的 `motus.control/1`，只执行前后速度
    `vx`（m/s）和偏航角速度 `wz`（rad/s）。其余四轴必须为零。
 5. 暂停 Navi 以检查断流。每次仿真积分前检查命令有效期、观测年龄上限 500 ms 和
-   300 ms 看门狗，先到期者生效。显式零速按轴立即撤掉对应目标，底盘实际速度按场景加速度
+   300 ms 看门狗，先到期者生效。迟到或重复帧只丢弃，既不打断也不延长已有的有效指令。
+   超限、格式错误或来源不符会撤销当前目标。显式零速按轴立即撤掉对应目标，底盘实际速度按场景加速度
    减到零。用 `odom.read.twist` 确认停稳。直接暂停本卡也会停车，恢复后只接收新指令。
    重新开启空跑会立即撤销伺服。手动移动、`stop_move`、航点或姿态任务、场景重置、
    碰撞和仿真步进故障都会使原伺服失去控制权，旧帧不能抢回。排除原因并停稳后重新启动项目。

@@ -314,7 +314,6 @@ class VirtualWorld:
         approach = math.sqrt(max(0.0, 2.0 * accel * max(0.0, remaining - POS_TOL * 0.5)))
         return {"lin": min(max_lin, approach),
                 "ang": _sign(err) * min(max_ang, abs(err) * 2.0)}
-        return {"lin": min(max_lin, approach), "ang": _sign(err) * min(max_ang, abs(err) * 2.0)}
 
     def _update_job_locked(self) -> dict | None:
         job = self._job

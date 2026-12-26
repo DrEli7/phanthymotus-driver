@@ -109,6 +109,108 @@ def test_loaded_world_controls_negotiation(rig):
     assert interface["footprint"]["half_width"] == interface["footprint"]["half_length"] == .36
 
 
+@pytest.mark.parametrize("kind", ["arm", "wheeled", "humanoid", "quadruped"])
+def test_base_registration_by_embodiment(monkeypatch, kind):
+    monkeypatch.setattr(VirtualWorld, "start", lambda self: None)
+    bundle = DriverBundle(build_plugins({"embodiment": {"kind": kind}}, "sim"))
+    names = {tool["name"] for tool in bundle.get_all_tools()}
+    base = {"loco", "loco_servo", "controlled_spatial", "switch_mode"}
+    assert {"arm", "model", "sim_report"} <= names
+    if kind == "arm":
+        assert base.isdisjoint(names)
+    else:
+        assert base <= names
+
+
+def test_motion_schema_danger_and_no_model_arming(rig):
+    schema = rig.card.get_tool()["inputSchema"]
+    assert schema["x-is-dangerous"] is True
+    assert set(schema["x-action-params"]) == {"pause", "info"}
+    assert rig.call("unknown") == {"error": "unknown action: unknown"}
+
+
+@pytest.mark.parametrize("key", ["radius", "max_lin", "max_ang", "accel", "ang_accel"])
+def test_invalid_motion_keeps_status_available_but_refuses_start(rig, key):
+    rig.world.reset({"motion": {key: 0.0}})
+    info = rig.call("info")
+    assert info["state"] == "idle" and info["dry_run"]
+    assert not info.get("control_interface") and info["message"]
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("start", **START)["state"] == "error"
+    assert rig.call("stop")["state"] == "idle"
+    assert not rig.commands()
+
+
+@pytest.mark.parametrize("reason", ["duplicate", "late_command", "stale_observation"])
+def test_lease_preserved_by_dropped_frames(rig, reason):
+    rig.start()
+    rig.send()
+    rig.advance()
+    if reason == "duplicate":
+        rig.send(seq=1)
+    elif reason == "late_command":
+        stamp = rig.wall() - 50
+        rig.send(seq=2, stamp_ms=stamp, obs_stamp_ms=stamp, ttl_ms=50)
+    else:
+        rig.send(seq=2, obs_stamp_ms=rig.wall() - 500)
+    assert rig.call("info")["last"]["verdict"] == "dropped"
+    assert len(rig.commands()) == 1
+    assert rig.advance()["lin"] == pytest.approx(.04)
+    rig.send(seq=3)
+    assert rig.commands()[-1]["lin"] == pytest.approx(.08)
+
+
+def test_lease_duplicate_does_not_renew_or_stop_the_previous_target(rig):
+    rig.start()
+    rig.send(ttl_ms=150)
+    rig.advance(2)
+    rig.send(seq=1, ttl_ms=300)
+    assert rig.world.events()[-1]["event"] == "servo_velocity"
+    rig.advance()
+    assert rig.world.events()[-1]["event"] == "servo_stop"
+    assert rig.advance(2)["lin"] == 0
+    rig.send(seq=2)
+    assert rig.commands()[-1]["lin"] == pytest.approx(.04)
+
+
+def test_shared_raw_rejection_brakes_without_consuming_seq(rig):
+    rig.start()
+    rig.send()
+    rig.advance()
+    rig.send(seq=2, vx=5.)
+    info = rig.call("info")
+    assert info["last"]["verdict"] == "rejected"
+    assert info["sink"]["counters"]["rejected"] == 1
+    assert rig.world.events()[-1]["event"] == "servo_stop"
+    assert rig.advance()["lin"] == 0
+    rig.send(seq=2)
+    assert rig.commands()[-1]["lin"] == pytest.approx(.04)
+    assert len(rig.commands()) == 2
+
+
+def test_slow_world_uses_declared_rate_for_both_slew_limits(rig):
+    limits = dict(rig.world.servo_limits(), tick_hz=5.)
+    interface = parse_descriptor(loco_servo.descriptor(limits))
+    assert interface.max_hz == interface.expected_hz == 5.
+    assert interface.max_delta_per_step[0] == pytest.approx(limits["accel"] / 5)
+    assert interface.max_delta_per_step[5] == pytest.approx(limits["ang_accel"] / 5)
+
+
+def test_resume_excludes_same_millisecond_and_retains_sequence(rig):
+    rig.start()
+    rig.send()
+    rig.call("pause")
+    rig.advance()
+    rig.call("resume")
+    rig.send(seq=2)
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    rig.advance()
+    rig.send(seq=1)
+    assert rig.call("info")["last"]["verdict"] == "dropped"
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2
+
+
 @pytest.mark.parametrize("wire", [
     {}, {"input_topics": "bad"}, {"input_topic": " "}, {"input_topic": 1},
     {"input_topic": TOPIC, "input_topics": [TOPIC, "/another"]},
