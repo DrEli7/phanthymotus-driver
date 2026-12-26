@@ -30,6 +30,8 @@ DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "speed_preset": "norm
 
 
 def _validated_settings(values):
+    if not all(isinstance(key, str) for key in values):
+        raise ValueError("loco_servo setting names must be strings")
     unknown = set(values) - set(DEFAULT_SETTINGS)
     if unknown:
         raise ValueError("unsupported loco_servo setting: " + ", ".join(sorted(unknown)))
@@ -37,7 +39,7 @@ def _validated_settings(values):
     for key in ("dry_run", "rotate_only"):
         if type(result[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
-    if result["speed_preset"] not in SPEED_PRESETS:
+    if not isinstance(result["speed_preset"], str) or result["speed_preset"] not in SPEED_PRESETS:
         raise ValueError("speed_preset must be slow, normal or fast")
     for key in ("min_vx", "min_vy", "min_wz", "linear_acceleration", "angular_acceleration", "wz_limit"):
         value = result[key]
@@ -398,7 +400,7 @@ class S10LocoServoPlugin:
                             or not isinstance(bindings[0], dict)
                             or bindings[0].get("format") != "control/velocity"):
                         return {"state": "error", "message": f"{key} 必须为一路 control/velocity 绑定"}
-                    problem = self._contract_problem(bindings[0])
+                    problem = self._contract_problem(bindings[0], binding=True)
                     if problem:
                         return {"state": "error", "message": f"{key}: {problem}"}
                     topics = [*topics, bindings[0].get("topic")]
@@ -600,7 +602,7 @@ class S10LocoServoPlugin:
             if type(command.get("seq")) is int:
                 self._last["seq"] = command["seq"]
 
-    def _contract_problem(self, command):
+    def _contract_problem(self, command, *, binding=False):
         interface = command.get("control_interface", {})
         if not isinstance(interface, dict):
             return "control_interface must be a descriptor"
@@ -608,10 +610,13 @@ class S10LocoServoPlugin:
         # packets, but only packets go through ControlSink.
         if interface.get("control_interface", "motus.control/1") != "motus.control/1":
             return "expected descriptor control_interface=motus.control/1"
-        for fields in (command, interface):
+        for fields in (command, interface) if binding else (interface,):
             for key, expected in (("mode", self._descriptor.mode), ("dof", self._descriptor.dof),
-                                  ("schema", "motus.control/1"), ("joint_names", AXES),
-                                  ("frame", self._descriptor.frame),
+                                  ("schema", "motus.control/1")):
+                if key in fields and fields[key] != expected:
+                    return f"expected {key}={expected}"
+        for fields in (command, interface):
+            for key, expected in (("joint_names", AXES), ("frame", self._descriptor.frame),
                                   ("frame_id", self._descriptor.frame), ("format", "control/velocity")):
                 if key in fields and fields[key] != expected:
                     return f"expected {key}={expected}"
@@ -635,6 +640,7 @@ class S10LocoServoPlugin:
         # an expired command before braking. A failed brake keeps the gate closed.
         self._sink.tick()
         if self._stop_pending or self._paused:
+            self._refused += 1
             self._last = {"verdict": "REFUSED", "reason": self._stop_error or "paused"}
             return
         if isinstance(command, dict):
@@ -669,14 +675,15 @@ class S10LocoServoPlugin:
             self._pending_frame = None
         if self._sink is sink:
             sink.rebase(self._last_output)
-        # Preserve the S10 diagnostic for pre-activation frames. ControlSink
-        # has already enforced the barrier; this translation never admits input.
-        if outcome.verdict.name == "REJECTED" and outcome.reason == "command predates the current start/resume":
-            self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
-            return
         verdict = outcome.verdict.name if self._refused == refused else "REFUSED"
         if verdict == "REJECTED":
             self._refused += 1
+            # Count every rejection. Only translate the diagnostic after the
+            # sink has made its decision, independent of its error wording.
+            stamp = command.get("stamp_ms") if isinstance(command, dict) else None
+            if type(stamp) in (int, float) and 0 <= stamp < self._barrier_ms + 1:
+                self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+                return
         self._last = {"verdict": verdict,
                       "reason": outcome.reason, "output": list(self._last_output),
                       "dry_run": self._dry_run}

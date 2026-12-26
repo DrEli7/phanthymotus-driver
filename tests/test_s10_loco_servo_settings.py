@@ -223,6 +223,9 @@ def test_servo_watchdog_fires_at_1000_ms_without_admitting_stale_commands(servo,
 def test_s10_admits_delayed_observations_only_with_time_left(servo, monkeypatch, obs_age_ms, verdict):
     p = servo.plugin
     monkeypatch.setattr(p, '_read_loop', lambda: None)
+    # This test measures age at admission with no time spent applying the
+    # command. The socket tests separately advance both clocks before send.
+    monkeypatch.setattr(p, '_monotonic_ms', lambda: 1000)
     assert p.dispatch('start', {'input_topic': '/policy/cmd', 'dry_run': False})['state'] == 'ready'
     stamp = p._barrier_ms + 1
     monkeypatch.setattr(p, '_wall_ms', lambda: stamp)
@@ -239,6 +242,7 @@ def test_s10_admits_delayed_observations_only_with_time_left(servo, monkeypatch,
 def test_servo_caps_command_ttl_at_1000_ms(servo, monkeypatch, age_ms, verdict):
     p = servo.plugin
     monkeypatch.setattr(p, '_read_loop', lambda: None)
+    monkeypatch.setattr(p, '_monotonic_ms', lambda: 1000)
     assert p.dispatch('start', {'input_topic': '/policy/cmd', 'dry_run': False})['state'] == 'ready'
     stamp = p._barrier_ms + 1
     monkeypatch.setattr(p, '_wall_ms', lambda: stamp + age_ms)
@@ -1292,7 +1296,9 @@ def test_s10_malformed_enabled_is_reported_without_registering_servo(
     assert "loco_servo.enabled" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("mount", ["packaged", "missing", "legacy", "legacy-live", "off"])
+@pytest.mark.parametrize("mount", [
+    "packaged", "missing", "null", "empty", "legacy", "legacy-live", "off", "null-switch",
+])
 def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeypatch, mount):
     import yaml
     from common import logsafe
@@ -1306,9 +1312,14 @@ def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeyp
     spec.loader.exec_module(main)
     config = yaml.safe_load((DRIVER / "config.yaml").read_text())
     native = FakeNative(config)
+    native.close = lambda: None
     monkeypatch.setattr(s10_device, "BasicServerClient", lambda cfg: native)
     if mount == "missing":
         config.pop("loco_servo")
+    elif mount in {"null", "empty"}:
+        config["loco_servo"] = yaml.safe_load("loco_servo:" if mount == "null" else "loco_servo: {}")["loco_servo"]
+    elif mount == "null-switch":
+        config["loco_servo"] = {"enabled": None, "dry_run": False}
     elif mount in {"legacy", "legacy-live"}:
         config["loco_servo"].pop("enabled")
         if mount == "legacy-live":
@@ -1318,14 +1329,47 @@ def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeyp
     plugins = main.build_plugins(config)
     bundle = DriverBundle(main.wrap_config_error_plugins(plugins))
     try:
-        definitions = [t for t in bundle.get_all_tools() if t["name"] == "loco_servo"]
-        assert len(definitions) == (0 if mount == "off" else 1)
+        tools = bundle.get_all_tools()
+        assert {"loco", "controlled_spatial"} <= {t["name"] for t in tools}
+        definitions = [t for t in tools if t["name"] == "loco_servo"]
+        assert len(definitions) == (0 if mount in {"off", "null-switch"} else 1)
         info = bundle.dispatch("loco_servo", {"action": "info"})
-        if mount == "off":
+        if mount in {"off", "null-switch"}:
             assert info is None
         else:
             assert info["dry_run"] and info["state"] == "idle" and not info["topic_in"]
             assert set(definitions[0]["inputSchema"]["x-action-params"]) == {"pause", "info"}
+        assert not native.calls
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("bad", [
+    [], "", False, 1, [["enabled", True]], {"enabled": True, "speed_preset": []},
+    {"dry_run": None}, {"linear_acceleration": -1}, {"wz_limit": 2}, {"unknown": 1},
+    {None: True, "enabled": True},
+])
+def test_s10_bad_mount_isolated_to_servo_without_losing_chassis_lock(
+        servo, s10_device, monkeypatch, capsys, bad):
+    import yaml
+    from common.vendor_runtime import DriverBundle
+    from test_s10_pro_control import FakeNative, DRIVER
+
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    config["loco_servo"] = bad
+    native = FakeNative(config)
+    native.close = lambda: None
+    monkeypatch.setattr(s10_device, "BasicServerClient", lambda cfg: native)
+    plugins = s10_device.build_plugins(config)
+    bundle = DriverBundle(plugins)
+    try:
+        names = {t["name"] for t in bundle.get_all_tools()}
+        assert "loco_servo" not in names and {"loco", "controlled_spatial"} <= names
+        assert bundle.dispatch("loco_servo", {"action": "start"}) is None
+        motion = next(p for p in plugins if isinstance(p, s10_device.S10MotionPlugin))
+        spatial = next(p for p in plugins if isinstance(p, s10_device.S10ControlledSpatialPlugin))
+        assert motion._servo is spatial.navigation._servo and motion._servo._dry_run
+        assert "loco_servo" in capsys.readouterr().out
         assert not native.calls
     finally:
         bundle.stop_all()
@@ -1337,6 +1381,9 @@ def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeyp
     (200, 0, 0, True),         # Wall clock stalls
     (0, 200, 0, True),         # Wall clock jumps forward
     (31, 31, 970, True),       # Observation expires before command
+    (0, 0, 999, False),        # Last millisecond still usable at the socket
+    (1, 0, 999, True),         # Monotonic time consumes it even if wall time stalls
+    (0, 1, 999, True),         # Wall time alone also expires the observation
     (199, 199, 0, False),
 ])
 def test_navi_rechecks_lease_after_posture_and_at_the_socket(
@@ -1399,16 +1446,24 @@ def test_navi_wrong_frame_or_head_source_never_drives_the_chassis(servo, fields)
 
 @pytest.mark.parametrize("field", ["topic_in", "input_bindings"])
 def test_navi_binding_must_describe_only_the_same_chassis_input(servo, field):
+    from common.vendor_runtime import DriverBundle
     p = servo.plugin
+    bundle = DriverBundle([p])
+    def start(args):
+        return bundle.dispatch("loco_servo", {"action": "start", **args})
     binding = {"topic": "/nav/cmd", "format": "control/velocity"}
-    assert p.dispatch("start", {field: [binding], "dry_run": False})["state"] == "error"
+    assert start({field: [binding], "dry_run": False})["state"] == "error"
     assert not servo.native.calls
     for invalid in ([binding, binding], [dict(binding, topic="/other")],
                     [dict(binding, format="control/head_velocity")]):
-        result = p.dispatch("start", {"input_topic": "/nav/cmd", field: invalid, "dry_run": False})
+        result = start({"input_topic": "/nav/cmd", field: invalid, "dry_run": False})
         assert result["state"] == "error" and not servo.native.calls
-    assert p.dispatch("start", {"input_topic": "/nav/cmd", field: [binding]})["state"] == "ready"
-    assert p.dispatch("info", {})["topic_in"] == [binding]
+    assert start({"input_topic": "/nav/cmd", field: [binding]})["state"] == "ready"
+    declared = bundle.dispatch("loco_servo", {"action": "info"})["topic_in"]
+    assert declared == [binding]
+    assert bundle.dispatch("loco_servo", {"action": "stop"})["state"] == "idle"
+    assert start({"input_topic": "/other", field: declared, "dry_run": False})["state"] == "error"
+    assert not servo.native.calls
 
 
 @pytest.mark.parametrize("saved_live", [True, False])
@@ -1629,9 +1684,28 @@ def test_s10_new_subscription_keeps_wall_floor_without_inheriting_sequence(servo
     submit(p, command(p, twist, seq=1, stamp=9901))
     assert p._last["verdict"] == "DROPPED" and len(servo.native.calls) == count
     assert p._last["reason"] == "command predates start/resume/config"
+    assert p.dispatch("info", {})["refused"] == p._sink.stats()["counters"]["rejected"] == 1
     wall[0] = 10001
     submit(p, command(p, twist, seq=1, stamp=10001))
     assert p._last["verdict"] == "CLAMPED" and len(servo.native.calls) == count + 1
+
+
+def test_s10_pre_arm_diagnostic_is_independent_of_shared_error_wording(servo, monkeypatch):
+    from dataclasses import replace
+    p = servo.plugin
+    assert p.dispatch("start", {"input_topic": "/nav/cmd", "dry_run": False})["state"] == "ready"
+    count = len(servo.native.calls)
+    check = p._sink.submit
+    def rephrased(command):
+        return replace(check(command), reason="stale stamp")
+    monkeypatch.setattr(p._sink, "submit", rephrased)
+    submit(p, command(p, [.2, 0, 0, 0, 0, 0], stamp=p._barrier_ms))
+    assert p._last["verdict"] == "DROPPED"
+    assert p._last["reason"] == "command predates start/resume/config"
+    assert p._refused == 1 and len(servo.native.calls) == count
+    submit(p, command(p, [.2, 0, 0, 0, 0, 0], stamp="invalid"))
+    assert p._last["verdict"] == "REJECTED"
+    assert p._refused == 2 and len(servo.native.calls) == count
 
 
 def test_s10_expiry_during_apply_with_failed_brake_blocks_following_input(servo, monkeypatch):
