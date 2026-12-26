@@ -2717,7 +2717,6 @@ def _sync_relay_streams(stream_names):
 
 
 _SOURCE_SIZES_CACHE = {"path": None, "mtime": None, "sizes": {}}
-_RELAY_STATUS_CACHE = {"path": None, "mtime": None, "status": None}
 RELAY_HEARTBEAT_TIMEOUT_SECONDS = 5.0
 
 
@@ -2766,8 +2765,17 @@ def _relay_status():
     """Latest heartbeat and per-stream counters written by jazzy_relay, or None."""
     control = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
     path = os.environ.get("A3_RELAY_STATUS_FILE", os.path.join(os.path.dirname(control), "status.json"))
-    return _read_cached_json(_RELAY_STATUS_CACHE, path, "status", None,
-                             lambda data: data if isinstance(data, dict) else None)
+    # A replacement heartbeat can have the same mtime and size. Read the
+    # small status file on each health check, never reuse a previous result.
+    try:
+        with open(path, encoding="utf-8") as handle:
+            status = json.load(handle)
+        if not isinstance(status, dict) or not isinstance(status.get("streams", {}), dict):
+            return None
+        stamp = status.get("timestamp")
+        return status if type(stamp) in (int, float) and math.isfinite(stamp) else None
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _relay_source_sizes():

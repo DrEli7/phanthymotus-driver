@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 import json
-import math
 import re
 import threading
 import time
@@ -51,12 +50,7 @@ def _interface(lateral, footprint):
         "limits": {"lower": [-v for v in upper], "upper": upper,
                    "max_delta_per_step": [0.1, 0.1, 1, 1, 1, 0.15],
                    "zero_immediate": True},
-        "groups": [
-            {"name": "base_linear", "offset": 0, "count": 3,
-             "unit": "m/s", "resource": "base"},
-            {"name": "base_angular", "offset": 3, "count": 3,
-             "unit": "rad/s", "resource": "base"},
-        ],
+        "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
         "frame": "base_link", "force_torque": None,
         "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 300, "max_obs_age_ms": 500},
         "dry_run": True, "physical_output": False, "limits_source": "preview_policy",
@@ -165,7 +159,8 @@ class NaviPreview:
                         self._clear("paused")
                     elif self._paused:
                         self._paused = False
-                        self._reset()
+                        self._sink.rearm(min_stamp_ms=time.time_ns() // 1_000_000)
+                        self._clear("waiting")
                     return self._summary()
             return _error("不支持该操作")
 
@@ -211,7 +206,6 @@ class NaviPreview:
                 self._session = session
                 self._topic = topic
                 self._accepted = self._rejected = 0
-                self._last_seq = -1
                 self._reset()
                 return self._summary()
         with self._lock:
@@ -248,6 +242,7 @@ class NaviPreview:
             self._interface, apply=self._show, on_watchdog=lambda: self._clear("expired"),
             on_abort=lambda: self._clear("watchdog"), hold_on_command_expiry=True, max_ttl_ms=300,
             future_tolerance_ms=0, require_observation=True, require_live_lease=True,
+            reject_raw_bounds=True,
             min_stamp_ms=time.time_ns() // 1_000_000,
         )
         self._clear("waiting")
@@ -278,28 +273,24 @@ class NaviPreview:
                 message = json.loads(raw)
                 if not isinstance(message, dict) or message.get("source") != "mcp__actucore__navi":
                     raise ValueError
-                if message.get("frame", "base_link") != "base_link" or "gripper" in message:
+                if "gripper" in message:
                     raise ValueError
-                if "control_interface" in message:
-                    echoed = message["control_interface"]
-                    if (not isinstance(echoed, dict) or any(
-                            echoed[key] != self._interface[key]
-                            for key in ("control_interface", "mode", "dof", "joint_names", "frame", "units")
-                            if key in echoed)):
+                # Normal twists carry mode and dof. The optional descriptor
+                # echo and any extra metadata must not contradict the wire.
+                echo = message.get("control_interface", {})
+                if not isinstance(echo, dict) or echo.get("control_interface", SCHEMA) != SCHEMA:
+                    raise ValueError
+                for metadata in (message, echo):
+                    if (metadata.get("frame_id", "base_link") != "base_link" or any(
+                            metadata[key] != self._interface[key]
+                            for key in ("mode", "dof", "joint_names", "frame", "units")
+                            if key in metadata)):
                         raise ValueError
-                if (type(message.get("seq")) is not int or message["seq"] <= self._last_seq
+                if (type(message.get("seq")) is not int or message["seq"] < 0
                         or message.get("obs_stamp_ms") > message.get("stamp_ms")):
                     raise ValueError
-                values = message.get("values")
-                bounds = self._interface["limits"]["upper"]
-                if not isinstance(values, list) or len(values) != len(bounds):
-                    raise ValueError
-                for v, bound in zip(values, bounds):
-                    if type(v) not in (int, float) or not math.isfinite(v) or abs(v) > bound:
-                        raise ValueError
                 result = self._sink.submit(message)
                 if result.applied:
-                    self._last_seq = message["seq"]
                     self._accepted += 1
                     return
                 reason = result.reason[:160]

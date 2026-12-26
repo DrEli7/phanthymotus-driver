@@ -75,6 +75,22 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(13, self.info()["rejected"])
         self.assertFalse(any(self.info()["preview"]))
 
+    def test_conflicting_metadata_and_explicit_single_base_group(self):
+        self.start()
+        desc = self.info()["control_interface"]
+        for extra in ({"frame_id": "odom"}, {"frame": "base_link", "frame_id": "map"},
+                      {"control_interface": {**desc, "frame_id": "map"}},
+                      {"units": {"linear": "cm/s", "angular": "deg/s"}},
+                      {"joint_names": list(reversed(desc["joint_names"]))}):
+            with self.subTest(extra=extra):
+                self.receive(self.frame(1, **extra))
+                self.assertFalse(any(self.info()["preview"]))
+        self.assertEqual(5, self.info()["rejected"])
+        self.assertEqual([{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
+                         desc["groups"])
+        self.receive(self.frame(1, control_interface=desc))
+        self.assertEqual(1, self.info()["accepted"])
+
     def test_expiry_before_successor_and_watchdog_escalation(self):
         self.start()
         self.receive(self.frame())

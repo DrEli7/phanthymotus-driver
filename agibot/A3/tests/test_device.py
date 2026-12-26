@@ -7212,6 +7212,39 @@ class ExtCameraTests(unittest.TestCase):
             nodes._jazzy_relay = previous_relay
             self.card._relay_error = None
 
+    def test_relay_heartbeat_rewrites_with_identical_mtime_and_size(self):
+        status = Path(self._temp.name) / "status.json"
+        mtime_ns = 1_700_000_000_000_000_000
+
+        def rewrite(payload):
+            status.write_bytes(payload.encode("utf-8").ljust(64))
+            os.utime(status, ns=(mtime_ns, mtime_ns))
+            stat = status.stat()
+            self.assertEqual((stat.st_mtime_ns, stat.st_size), (mtime_ns, 64))
+            return self.card.dispatch("info", {"instance_id": "card-a"})
+
+        with patch.object(self.card.nodes, "_jazzy_relay", True), patch.dict(os.environ, {
+            "A3_RELAY_CONTROL_FILE": str(status.with_name("active_streams")),
+            "A3_RELAY_STATUS_FILE": str(status),
+        }):
+            self._configure("card-a", "chest_front_d457_rgb")
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            fresh = json.dumps({"timestamp": time.time()})
+            stale = json.dumps({"timestamp": time.time() - device.RELAY_HEARTBEAT_TIMEOUT_SECONDS - 2})
+            for payload in (stale, '{"timestamp":', '{"timestamp":NaN}', '[]'):
+                with self.subTest(payload=payload):
+                    self.assertTrue(rewrite(fresh)["relay_alive"])
+                    invalid = rewrite(payload)
+                    self.assertEqual(invalid["state"], "error")
+                    self.assertFalse(invalid["relay_alive"])
+                    if payload == stale:
+                        self.assertIn("心跳超时", invalid["error"])
+                    else:
+                        self.assertIsNone(device._relay_status())
+                    restored = rewrite(fresh)
+                    self.assertEqual(restored["state"], "running")
+                    self.assertTrue(restored["relay_alive"])
+
     def test_preview_config_from_yaml_and_env_overrides(self):
         plugins, _ = self._build(extra_cfg={
             "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
