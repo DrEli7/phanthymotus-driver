@@ -371,11 +371,14 @@ def build_plugins(config, namespace, device):
     # A string such as "false" must not opt a motion card into registration.
     if servo_cfg.get("enabled", enabled.get("base_drive", {}).get("enabled")) is True:
         from base_servo import BaseServoPlugin
-        # A legacy mount with no enable flag must never opt into motion.
+        # Runtime config cannot opt a legacy mount into robot output.
         servo_cfg = dict(servo_cfg)
-        if "enabled" not in servo_cfg or "dry_run" not in servo_cfg:
-            servo_cfg["dry_run"] = True
-        servo = BaseServoPlugin(device, servo_cfg)
+        dry_run_only = "enabled" not in servo_cfg
+        if dry_run_only and servo_cfg.get("dry_run") is False:
+            print("[bundle] base_servo ignores dry_run: false without enabled: true. "
+                  "Dry run only until explicitly enabled in the deployment and restarted.")
+        servo_cfg.setdefault("dry_run", True)
+        servo = BaseServoPlugin(device, servo_cfg, dry_run_only=dry_run_only)
         device._base_servo = servo
         plugins.append(servo)
 

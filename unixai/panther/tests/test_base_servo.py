@@ -71,6 +71,7 @@ class StreamTest(unittest.TestCase):
         self.servo._running = True
         self.servo._arm()
         self.servo._inbox = queue.Queue()
+        self.clock.advance(.01)  # Ordinary commands follow the start millisecond.
 
     def send(self, message):
         self.servo._inbox.put((message, self.clock.mono()))
@@ -124,7 +125,7 @@ class StreamTest(unittest.TestCase):
         for extra in (
             {"control_interface": {**interface, "frame": "map"}},
             {"control_interface": {"frame": None}}, {"control_interface": "map"},
-            {"frame_id": "map"}, {"frame": "body", "frame_id": "odom"},
+            {"frame_id": "map"}, {"frame": "body"}, {"frame": "body", "frame_id": "odom"},
             {"frame": "map", "frame_id": "base_link", "control_interface": interface},
             {"frame": "base_link", "frame_id": "map", "control_interface": interface},
             {"frame": "body", "control_interface": {"frame": "map", "frame_id": "base_link"}},
@@ -146,13 +147,114 @@ class StreamTest(unittest.TestCase):
         self.assertAlmostEqual(self.device.output[-1][-1], .12)
 
     def test_optional_frame_extensions_do_not_require_an_echo(self):
-        for seq, extra in enumerate(({}, {"frame": "body"}, {"frame_id": "base_link"},
-                                     {"frame": "body", "frame_id": "base_link",
+        for seq, extra in enumerate(({}, {"frame": "base_link"}, {"frame_id": "base_link"},
+                                     {"frame": "base_link", "frame_id": "base_link",
                                       "control_interface": {"frame": "base_link"}}), 1):
             self.clock.advance(.1)
             self.send(command(self.clock, seq=seq, **extra))
             self.assertEqual(self.servo.info()["applied"], seq)
             self.assertTrue(any(self.device.output[-1]))
+
+    def test_adapter_rejections_count_once_with_shared_rejections_and_survive_resume(self):
+        self.send(command(self.clock, frame_id="map"))
+        self.send(command(self.clock, control_interface={"units": {"time": "ms"}}))
+        self.send(command(self.clock, values=[.51, 0, 0, 0, 0, 0]))
+        for _ in range(2):
+            info = self.servo.info()
+            self.assertEqual(info["rejected"], 3)
+            self.assertEqual(info["sink"]["counters"]["rejected"], 3)
+            self.assertEqual(info["sink"]["adapter_rejected"], 2)
+            self.assertIsNone(info["sink"]["holder"])
+        self.assertFalse(any(any(out) for out in self.device.output))
+        with patch("base_servo.time.sleep", self.clock.advance):
+            self.servo.pause_for_explicit_command()
+        self.servo._process = NS(is_alive=lambda: True)
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "ready")
+        self.clock.advance(.01)
+        self.send(command(self.clock))
+        self.clock.advance(.06)
+        self.send(command(self.clock))
+        counters = self.servo.info()["sink"]["counters"]
+        self.assertEqual(counters["rejected"], 3)
+        self.assertEqual(counters["dropped"], 1)
+        self.assertEqual(self.servo.info()["applied"], 1)
+
+    def test_head_yaw_on_custom_topic_and_conflicting_echo_do_not_claim_the_base(self):
+        interface = self.servo.get_tool()["control_interface"]
+        yaw = [0, 0, 0, 0, 0, .3]
+        for extra in (
+            {"source": "mcp__actucore__navi_head"},
+            {"source": "mcp__actucore__navi_head", "control_interface": interface},
+            {"control_interface": {"control_interface": "motus.control/2"}},
+            {"control_interface": {"mode": "joint_position"}},
+            {"control_interface": {"dof": 2}},
+            {"control_interface": {"joint_names": ["wz", "vy", "vz", "wx", "wy", "vx"]}},
+            {"control_interface": {"units": {"linear": "cm/s"}}},
+            {"control_interface": {"units": {"angular": "deg/s"}}, "units": {"angular": "rad/s"}},
+            {"control_interface": {"units": {"time": "ms"}}},
+            {"control_interface": interface, "units": {"time": "ms"}},
+            {"units": "deg/s"}, {"control_interface": {"units": None}},
+        ):
+            with self.subTest(extra=extra):
+                payload = command(self.clock, values=yaw, priority=99)
+                payload.update(extra)
+                self.send(payload)
+                self.assertEqual(self.servo.info()["last_command"]["verdict"], "rejected")
+                self.assertEqual(self.servo.info()["applied"], 0)
+                self.assertIsNone(self.servo.info()["sink"]["holder"])
+                self.assertFalse(any(any(out) for out in self.device.output))
+        self.send(command(self.clock, values=yaw, control_interface=interface))
+        self.assertEqual(self.device.output[-1], (0., 0., 0., 0., 0., .06))
+
+    def test_start_rejects_a_command_from_the_same_millisecond(self):
+        self.clock.now = 11.
+        before_start = command(self.clock)
+        self.servo._running = False  # _start arms before setting running.
+        self.servo._arm()
+        self.servo._running = True
+        self.clock.advance(.01)
+        self.send(before_start)
+        self.assertEqual(self.servo.info()["last_command"]["verdict"], "rejected")
+        self.assertFalse(any(any(out) for out in self.device.output))
+        self.send(command(self.clock))
+        self.assertEqual(self.servo.info()["applied"], 1)
+
+    def _pause_dry_run_and_resume_with_output(self):
+        self.servo._dry_run = True
+        self.send(command(self.clock, seq=8))
+        self.assertEqual(self.servo.info()["applied"], 1)
+        with patch("base_servo.time.sleep", self.clock.advance):
+            self.servo.pause_for_explicit_command()
+        self.assertTrue(self.servo.info()["stop_confirmed"])
+        self.clock.now = 11.
+        paused = command(self.clock, seq=9)
+        self.assertFalse(self.servo.dispatch("config", {"dry_run": False})["dry_run"])
+        self.servo._process = NS(is_alive=lambda: True)
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "ready")
+        self.clock.advance(.01)
+        return paused
+
+    def test_resume_rejects_the_same_millisecond_as_the_dry_run_switch(self):
+        paused = self._pause_dry_run_and_resume_with_output()
+        self.send(paused)
+        self.assertIn("predates", self.servo.info()["last_command"]["reason"])
+        self.assertFalse(any(any(out) for out in self.device.output))
+        self.send(command(self.clock, seq=9))
+        self.assertEqual(self.servo.info()["applied"], 2)
+        self.assertAlmostEqual(self.device.output[-1][0], .03)
+
+    def test_resume_retains_sequence_and_rejects_queued_input_before_the_barrier(self):
+        self._pause_dry_run_and_resume_with_output()
+        self.servo._accept(command(self.clock, seq=9), self.servo._arm_time - .01)
+        self.assertIn("arrived before", self.servo.info()["last_command"]["reason"])
+        for seq in (7, 8):
+            self.send(command(self.clock, seq=seq))
+            self.assertIn("seq", self.servo.info()["last_command"]["reason"])
+            self.assertEqual(self.servo.info()["applied"], 1)
+            self.assertFalse(any(any(out) for out in self.device.output))
+        self.send(command(self.clock, seq=9))
+        self.assertEqual(self.servo.info()["applied"], 2)
+        self.assertAlmostEqual(self.device.output[-1][0], .03)
 
     def test_rotate_only_uses_sink_bounds_before_claiming_source_or_projecting(self):
         self.servo._rotate_only = True
@@ -214,7 +316,10 @@ class StreamTest(unittest.TestCase):
         self.servo._step()
         self.assertTrue(any(self.device.servo_publish.call_args.args[0]))
         self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
-        self.clock.advance(.01)
+        self.clock.advance(.049)
+        self.servo._step()
+        self.assertEqual(self.device.servo_publish.call_count, 1)
+        self.clock.advance(.002)
         self.servo._step()
         self.assertEqual(self.device.servo_publish.call_args.args[0], ZERO)
         self.clock.advance(.01)
@@ -222,6 +327,68 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(self.device.servo_publish.call_count, 2)
         self.assertTrue(self.servo._reserved)
         self.assertIn("nonzero", self.servo.info()["error"])
+
+    def test_failed_first_nonzero_write_also_consumes_its_output_slot(self):
+        self.device.servo_publish = Mock(side_effect=RuntimeError("writer down"))
+        self.send(command(self.clock))
+        self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertEqual(self.device.servo_publish.call_count, 1)
+        self.clock.advance(.049)
+        self.servo._step()
+        self.assertEqual(self.device.servo_publish.call_count, 1)
+        self.clock.advance(.002)
+        self.servo._step()
+        self.assertEqual(self.device.servo_publish.call_args.args[0], ZERO)
+        self.assertEqual(self.device.servo_publish.call_count, 2)
+        self.assertTrue(self.servo.info()["reserved"])
+        self.assertFalse(self.servo.info()["stop_confirmed"])
+
+    def test_confirmed_retry_after_stop_cannot_start_a_second_output_thread(self):
+        self.device.matched = False
+        self.send(command(self.clock))
+        with patch.object(self.servo._stopped, "wait", return_value=False):
+            self.assertEqual(self.servo.dispatch("stop", {})["state"], "stop_unconfirmed")
+        self.device.matched = True
+        for _ in range(2):
+            self.clock.advance(.06)
+            self.servo._step()
+            self.assertTrue(self.servo.info()["reserved"])
+        reached, release = threading.Event(), threading.Event()
+        step = self.servo._step
+        def final_retry():
+            step()
+            # Freeze the old loop after its third zero and before its exit check.
+            reached.set()
+            release.wait(2)
+        self.clock.advance(.06)
+        with patch.object(self.servo, "_step", final_retry):
+            worker = self.servo._thread = threading.Thread(target=self.servo._loop, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(reached.wait(1))
+                self.assertTrue(self.servo._stopped.is_set())
+                self.assertEqual(self.device.output[-3:], [ZERO] * 3)
+                self.assertFalse(self.servo.info()["reserved"])
+                with patch.object(self.servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+                    result = self.servo.dispatch("start", {})
+                self.assertEqual(result["state"], "error")
+                self.assertIn("thread", result["error"])
+                self.assertIs(self.servo._thread, worker)
+                self.device.servo_prepare.assert_not_called()
+                ctx.Process.assert_not_called()
+            finally:
+                release.set()
+                worker.join(timeout=1)
+                if worker.is_alive():
+                    self.servo._thread_end.set()
+                    worker.join(timeout=1)
+        self.assertFalse(worker.is_alive())
+        with patch.object(self.servo, "_ctx") as ctx, patch("base_servo.threading.Thread") as thread:
+            result = self.servo.dispatch("start", {})
+            self.assertEqual(result["state"], "ready")
+            thread.return_value.start.assert_called_once()
+            ctx.Process.return_value.start.assert_called_once()
+        self.assertEqual(self.servo.info()["sink"]["counters"], {})
 
     def test_unmatched_zero_requires_confirmation_then_explicit_resume(self):
         self.send(command(self.clock))
@@ -330,6 +497,7 @@ class StreamTest(unittest.TestCase):
             self.servo._paused = True
             self.servo._stop_confirmed = True
             self.assertEqual(self.servo.dispatch("resume", {})["state"], "ready")
+            self.clock.advance(.01)
             self.send(command(self.clock, seq=5))
             self.assertIn("explicit resume", log.call_args.args[0])
             self.assertEqual(log.call_count, 2)
@@ -414,7 +582,10 @@ class LifecycleTest(unittest.TestCase):
                 self.assertTrue(card.info()["dry_run"])
                 self.assertFalse(card.info()["reserved"])
                 self.assertIsNone(card._process)
-                self.assertEqual(tools[0]["control_interface"]["footprint"]["turn_radius_m"], .37)
+                if section and "footprint" in section:
+                    self.assertEqual(tools[0]["control_interface"]["footprint"]["turn_radius_m"], .37)
+                else:
+                    self.assertNotIn("footprint", tools[0]["control_interface"])
         d = Device()
         d._cfg["plugins"]["base_drive"]["enabled"] = False
         self.assertFalse(build_plugins(d._cfg, "lab", d))
@@ -429,6 +600,51 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual(result["state"], "ready")
                 self.assertEqual(ctx.Process.call_args.kwargs["args"][0], "/navi/a")
                 d.servo_prepare.assert_called_once_with(True)
+
+    def test_legacy_registration_cannot_enable_motion_through_runtime_config(self):
+        cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]
+        for section in (None, {}, {"dry_run": False, "rotate_only": True}):
+            with self.subTest(section=section):
+                device = Device()
+                device._cfg["plugins"]["base_drive"] = cfg["base_drive"]
+                if section is not None:
+                    device._cfg["plugins"]["base_servo"] = section
+                with patch("builtins.print") as log:
+                    build_plugins(device._cfg, "lab", device)
+                card = device._base_servo
+                for action in ("config", "start"):
+                    bad = card.dispatch(action, {"enabled": True, "dry_run": False})
+                    self.assertEqual(bad["state"], "error")
+                    self.assertIn("enabled", bad["error"])
+                self.assertTrue(card.info()["dry_run_only"])
+                self.assertTrue(card.info()["dry_run"])
+                self.assertTrue(card.get_tool()["configSchema"]["properties"]["dry_run"]["const"])
+                if section:
+                    self.assertFalse(section["dry_run"])
+                    self.assertTrue(card.info()["rotate_only"])
+                    self.assertIn("dry_run: false", str(log.call_args_list))
+                device.servo_prepare.assert_not_called()
+                self.assertIsNone(card._process)
+        device = Device()
+        device._cfg["plugins"].update(base_drive=cfg["base_drive"], base_servo=cfg["base_servo"])
+        build_plugins(device._cfg, "lab", device)
+        card = device._base_servo
+        self.assertFalse(card.info()["dry_run_only"])
+        self.assertFalse(card.dispatch("config", {"dry_run": False})["dry_run"])
+        self.assertIsNone(card._process)
+        device.servo_prepare.assert_not_called()
+
+    def test_head_cmd_input_rejected_before_prepare(self):
+        for args in ({"input_topic": "/actucore/navi/head_cmd"},
+                     {"input_topics": ["/custom/navi/head_cmd"]}):
+            d = Device()
+            servo = BaseServoPlugin(d, {"dry_run": False})
+            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+                result = servo.dispatch("start", args)
+            self.assertEqual(result["state"], "error")
+            self.assertIn("head_cmd", result["error"])
+            d.servo_prepare.assert_not_called()
+            ctx.Process.assert_not_called()
 
     def test_bad_input_or_conflicting_config_rejected_before_prepare(self):
         for args in ({"input_topic": "/navi/a", "input_topics": ["/navi/a", "/navi/b"]},
@@ -465,11 +681,15 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             descriptor({"footprint": {**legacy["footprint"], "turn_radius_m": .36}}, drive)
         current = descriptor(cfg["base_servo"], drive)["footprint"]
-        fallback = descriptor({}, drive)["footprint"]
-        for key in ("shape", "half_width", "radius", "turn_radius_m"):
-            self.assertEqual(fallback[key], current[key])
-        self.assertEqual(fallback["source"], "estimate")
-        self.assertIn("config.yaml", fallback["provenance"])
+        self.assertEqual(current["shape"], "circle")
+        self.assertEqual(current["half_width"], .33)
+        self.assertEqual(current["radius"], .37)
+        self.assertEqual(current["turn_radius_m"], .37)
+        self.assertEqual(current["source"], "configured")
+        self.assertNotIn("footprint", descriptor({}, drive))
+        for invalid in (None, {}, [], {"radius": .37}):
+            with self.assertRaises(ValueError):
+                descriptor({"footprint": invalid}, drive)
 
     def test_explicit_mounted_motion_flag_is_preserved_only_with_enabled(self):
         cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]

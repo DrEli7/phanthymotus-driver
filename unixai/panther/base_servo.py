@@ -37,12 +37,14 @@ def _input_topic(args):
     if "input_topics" in args:
         topics = args["input_topics"]
         if not isinstance(topics, list) or len(topics) != 1:
-            raise ValueError("base_servo 只接一路 control/velocity，请检查 input_topics")
+            raise ValueError("input_topics must contain exactly one control/velocity topic")
         if "input_topic" in args and topic != topics[0]:
-            raise ValueError("input_topic 与 input_topics 不一致")
+            raise ValueError("input_topic and input_topics must agree")
         topic = topics[0]
     if not isinstance(topic, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
         raise ValueError("input_topic must be an absolute ROS topic")
+    if topic.endswith("/head_cmd"):
+        raise ValueError("input_topic cannot use head_cmd. Connect the Navi chassis cmd port.")
     return topic
 
 
@@ -72,12 +74,11 @@ def descriptor(config, drive_config):
               "groups": [{"name": "base", "offset": 0, "count": 6, "unit": "m/s", "resource": "base"}],
               "rate": {"max_hz": MAX_HZ, "expected_hz": hz, "watchdog_ms": WATCHDOG_MS,
                        "max_obs_age_ms": MAX_OBS_AGE_MS}}
-    # A mount can replace config.yaml entirely. Keep this fallback aligned
-    # with the shipped stowed-arm envelope (checked by the YAML test).
-    footprint = copy.deepcopy(config.get("footprint", {
-        "shape": "circle", "half_width": .33, "radius": .37, "source": "estimate",
-        "provenance": "Panther config.yaml defaults for stowed arms, no mounted footprint",
-    }))
+    if "footprint" not in config:
+        # Let Navi retain its wider fallback and degraded-mode notice.
+        parse_descriptor(result)
+        return result
+    footprint = copy.deepcopy(config["footprint"])
     if not isinstance(footprint, dict) or "half_width" not in footprint:
         raise ValueError("base_servo footprint requires half_width")
     for key in ("half_width", "half_length", "radius", "turn_radius_m"):
@@ -138,7 +139,7 @@ def _receive(topic, domain, profile, inbox, ready, closing):
 class BaseServoPlugin:
     name = "base_servo"
 
-    def __init__(self, device, config):
+    def __init__(self, device, config, *, dry_run_only=False):
         self.device = device
         self._lock = device._base_gate
         self._lifecycle_lock = threading.RLock()
@@ -148,6 +149,9 @@ class BaseServoPlugin:
         self._rotate_only = config.get("rotate_only", False)
         if type(self._dry_run) is not bool or type(self._rotate_only) is not bool:
             raise ValueError("base_servo toggles must be booleans")
+        self._dry_run_only = dry_run_only
+        if self._dry_run_only:
+            self._dry_run = True
         self._ctx = mp.get_context("spawn")
         self._process = self._inbox = self._closing = None
         self._thread = None
@@ -170,10 +174,14 @@ class BaseServoPlugin:
         self._resume_reason = None
         self._last_resume_log = float("-inf")
         self._applied = self._holds = self._rejected = 0
+        self._adapter_rejected = 0
 
     def get_tool(self):
         toggles = {key: {"type": "boolean", "default": getattr(self, "_" + key)}
                    for key in ("dry_run", "rotate_only")}
+        if self._dry_run_only:
+            toggles["dry_run"].update(
+                const=True, description="Dry run only. Robot output requires explicit deployment enablement and restart.")
         return {"name": self.name, "type": "actuator", "multiInstance": False,
                 "description": "Panther base servo for one Navi control/velocity input. Explicit start, expiry and zero-output watchdog.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
@@ -203,6 +211,8 @@ class BaseServoPlugin:
 
     def _dispatch(self, action, args):
         try:
+            if action in ("start", "config") and self._dry_run_only and args.get("dry_run") is False:
+                raise ValueError("Dry run only. Set plugins.base_servo.enabled: true in the deployment and restart.")
             if action == "start":
                 return self._start(args)
             if action in ("stop", "pause"):
@@ -236,19 +246,28 @@ class BaseServoPlugin:
 
     def _arm(self, resume_reason=None):
         self._arm_time = time.monotonic()
-        self._sink = ControlSink(
-            self._descriptor, self._apply,
-            on_watchdog=lambda: self._hold("watchdog hold"),
-            on_abort=lambda: self._hold("watchdog stand-down"),
-            clock=lambda: time.monotonic() * 1000,
-            wall_clock=lambda: time.time() * 1000,
-            max_ttl_ms=MAX_TTL_MS,
-            future_tolerance_ms=FUTURE_TOLERANCE_MS,
-            require_observation=True,
-            reject_raw_bounds=True,
-            min_stamp_ms=time.time() * 1000,
-            require_live_lease=True,
-        )
+        # Core stamps commands in whole milliseconds. The sink's minimum is
+        # inclusive, so the first unambiguous command is in the next millisecond.
+        min_stamp = int(time.time() * 1000) + 1
+        if self._running and self._sink is not None:
+            # Pause keeps the same subscription and sequence history, including
+            # when switching from dry run to actual output before resuming.
+            self._sink.rearm(min_stamp_ms=min_stamp)
+        else:
+            self._adapter_rejected = 0
+            self._sink = ControlSink(
+                self._descriptor, self._apply,
+                on_watchdog=lambda: self._hold("watchdog hold"),
+                on_abort=lambda: self._hold("watchdog stand-down"),
+                clock=lambda: time.monotonic() * 1000,
+                wall_clock=lambda: time.time() * 1000,
+                max_ttl_ms=MAX_TTL_MS,
+                future_tolerance_ms=FUTURE_TOLERANCE_MS,
+                require_observation=True,
+                reject_raw_bounds=True,
+                min_stamp_ms=min_stamp,
+                require_live_lease=True,
+            )
         self._resume_reason = resume_reason
         self._sink.rebase(ZERO)
         self._paused = False
@@ -267,7 +286,7 @@ class BaseServoPlugin:
         with self._lock:
             for key in ("dry_run", "rotate_only"):
                 if key in args and args[key] is not getattr(self, "_" + key):
-                    raise ValueError(f"{key} 与当前设置冲突，请先暂停或停止并通过 config 配置")
+                    raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
             if self._running:
                 if topic != self._input:
                     raise RuntimeError("stop before changing the input topic")
@@ -276,6 +295,11 @@ class BaseServoPlugin:
                 return {**self.info(), "state": "ready"}
             if self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
+            # A retry can confirm the third zero inside _step before the old
+            # output thread reaches its exit check. Never rearm it by starting
+            # a new session during that window.
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("previous output thread is still stopping. Retry start after it exits.")
             self.device.base_check_available("base_servo")
             self.device.servo_prepare(self._dry_run)
             self._arm()
@@ -358,11 +382,14 @@ class BaseServoPlugin:
             matched = self._dry_run or self.device.servo_publish(values)
         except Exception as exc:
             raise _OutputFailed(str(exc)) from exc
+        finally:
+            # A failed attempt also consumes its periodic output slot. Explicit
+            # stop requests still have their independent priority zero path.
+            self._last_publish = time.monotonic()
         if not matched:
             kind = "nonzero" if any(values) else "zero"
             raise _OutputFailed(f"{kind} output has no matched subscriber")
         self._last_output_nonzero = any(values)
-        self._last_publish = time.monotonic()
 
     def _apply(self, values, _gripper=None):
         values = tuple(values)
@@ -403,9 +430,6 @@ class BaseServoPlugin:
         try:
             self._publish(ZERO)
         except _OutputFailed as exc:
-            # A failed zero still consumed this output slot. Do not retry at
-            # the 10 ms controller poll rate when no reader is present.
-            self._last_publish = time.monotonic()
             self._stop_failed(str(exc))
             return
         self._zero_count += 1
@@ -415,26 +439,39 @@ class BaseServoPlugin:
                 self._reserved = False
                 self._stopped.set()
 
+    def _check_velocity_stream(self, command):
+        # A pure yaw from Navi's head port can look like a valid chassis turn
+        # even on a renamed topic and in the absence of a descriptor echo.
+        if command.get("source") == "mcp__actucore__navi_head":
+            raise ValueError("Navi head_cmd cannot drive the Panther chassis")
+        echo = command.get("control_interface", {})
+        if not isinstance(echo, dict):
+            raise ValueError("control_interface must be an object")
+        for key in ("control_interface", "mode", "dof", "joint_names"):
+            if key in echo and echo[key] != self._raw[key]:
+                raise ValueError(f"control_interface.{key} conflicts with Panther twist")
+        # Ordinary Core commands have no top-level frame or units. An optional
+        # extension must agree with every other explicit declaration.
+        for prefix, fields in (("control_interface.", echo), ("", command)):
+            units = fields.get("units", {})
+            if not isinstance(units, dict):
+                raise ValueError(f"{prefix}units must be an object")
+            for key, expected in self._raw["units"].items():
+                if key in units and units[key] != expected:
+                    raise ValueError(f"{prefix}units.{key} must be {expected}")
+            for key in ("frame", "frame_id"):
+                if key not in fields or fields[key] == self._descriptor.frame:
+                    continue
+                raise ValueError(f"{prefix}{key} must match Panther base_link")
+
     def _accept(self, command, received):
         try:
             # The receiver's arrival time is local to this adapter. The sink
             # owns all checks on the timestamps inside the command.
             if received < self._arm_time:
                 raise ValueError("command arrived before the current start/resume")
-            # Navi echoes the negotiated descriptor periodically. Its ordinary
-            # twist carries no top-level frame. Only veto explicit conflicts
-            # from extensions; no one alias may override another declaration.
             if isinstance(command, dict):
-                echo = command.get("control_interface", {})
-                if not isinstance(echo, dict):
-                    raise ValueError("control_interface must be an object")
-                for prefix, fields in (("control_interface.", echo), ("", command)):
-                    for key in ("frame", "frame_id"):
-                        if key not in fields or fields[key] == self._descriptor.frame:
-                            continue
-                        if not prefix and key == "frame" and fields[key] == "body":
-                            continue  # Legacy top-level name for the body frame.
-                        raise ValueError(f"{prefix}{key} must match Panther base_link")
+                self._check_velocity_stream(command)
             outcome = self._sink.submit(command)
             self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
             if outcome.applied:
@@ -446,6 +483,7 @@ class BaseServoPlugin:
             self._last_command = {"verdict": Verdict.ABORTED.value, "reason": str(exc)}
         except (ValueError, TypeError) as exc:
             self._rejected += 1
+            self._adapter_rejected += 1
             self._last_command = {"verdict": Verdict.REJECTED.value, "reason": str(exc)}
 
     def _step(self):
@@ -511,9 +549,18 @@ class BaseServoPlugin:
                 state = "running"
             else:
                 state = "ready"
+            sink = self._sink.stats() if self._sink else None
+            if sink is not None:
+                # Include pre-submit rejections in this session's reported
+                # total without mutating the shared sink's own counters.
+                sink["adapter_rejected"] = self._adapter_rejected
+                if self._adapter_rejected:
+                    counters = sink["counters"]
+                    counters["rejected"] = counters.get("rejected", 0) + self._adapter_rejected
             return {"state": state, "input_topic": self._input, "dry_run": self._dry_run,
+                    "dry_run_only": self._dry_run_only,
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
                     "applied": self._applied, "holds": self._holds, "rejected": self._rejected,
-                    "last_command": self._last_command, "sink": self._sink.stats() if self._sink else None,
+                    "last_command": self._last_command, "sink": sink,
                     "control_interface": copy.deepcopy(self._raw)}

@@ -162,15 +162,21 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 ### 用 Navi 控制 Panther 底盘
 
 1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。完全省略两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
-2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。旧挂载启用了 `base_drive` 但缺伺服开关时也只注册空跑卡。明确设置 `enabled: false` 会隐藏卡片。挂载已明确启用且设置 `dry_run: false` 的现场配置会保留，启动前务必检查。部署配置重启生效。画布在停止或确认暂停后用 `config` 设置空跑和仅转向，下次启动或恢复生效。与当前配置冲突的 `start` 参数会被拒绝。
+2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载已明确启用且设置 `dry_run: false` 的现场配置会保留，启动前务必检查。部署配置重启生效。画布在停止或确认暂停后用 `config` 设置空跑和仅转向，下次启动或恢复生效。与当前配置冲突的 `start` 参数会被拒绝。
 3. 先保持空跑，核对 `info` 的 `input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
 4. 先验证分轴归零、全零、断流、暂停、停止和重启。实动必须另获授权。即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后，暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
 
-旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载可覆盖完整的 `config.yaml`，因此驱动保留同一组收臂尺寸作为缺项回退，由测试核对两处数值。未提供车身声明时标记为 `estimate` 并注明随包默认值来源。
+旧挂载启用了 `base_drive` 但缺 `base_servo.enabled` 时，卡片可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
-Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`。仅顶层 `frame` 兼容旧值 `body`。任何显式冲突都会拒绝整帧，包括同时声明 `frame: body` 和 `frame_id: map` 的情况。
+旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载完全没有 `footprint` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。显式填写了不完整或无效的尺寸会报错。
 
-本次复用 AS2-W [#1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致。Panther 在构造共享 `ControlSink` 时显式启用 `reject_raw_bounds=True`，统一在仲裁和限步前拒绝原始速度越界。共享库默认行为不变。该项离线回归不能代替目标机器在 20 Hz 下的订阅稳定性与实际制动测试。
+Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
+
+头部 `head_cmd`（端口 2）也可能只发送偏航。卡片会拒绝以 `/head_cmd` 结尾的话题，以及改用自定义话题的 `mcp__actucore__navi_head` 消息。显式单位应为 `m/s`、`rad/s` 和 `s`，描述回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后，命令时间必须晚于切换所在毫秒。暂停期间保留各来源的序号，空跑切换到实动后也需发送新序号。重新启动整个上游使序号归零时，应先停止再重新启动伺服会话。
+
+查看 `info.sink.counters.rejected` 可核对本会话的拒绝总数，其中 `info.sink.adapter_rejected` 是提交给共享库之前被卡片拒绝的数量。旧序号等丢弃另记为 `dropped`。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
+
+本次复用 AS2-W [#1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致。Panther 显式启用 `reject_raw_bounds=True`，在仲裁和限步前拒绝原始速度越界。暂停后执行 `ControlSink.rearm` 推进最早可接受时间，保留原来源和序号记录。共享库默认行为不变。该项离线回归不能代替目标机器在 20 Hz 下的订阅稳定性与实际制动测试。
 
 Wire ActuCore `navi`'s `control/velocity` output to `base_servo`. Its
 `control_interface` declares `motus.control/1`, six body-frame SI values in
@@ -192,8 +198,9 @@ The default ceilings inherit `base_drive`: 0.50 m/s per linear axis and 45°/s
 step bounds use configured acceleration divided by the expected input rate
 (10 Hz by default). The maximum input rate is 20 Hz.
 The sink is rebased to zero for the first command and after each watchdog hold.
-Explicit zero axes stop immediately. Navi uses the configured chassis half-width
-of 0.33 m. The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
+Explicit zero axes stop immediately. Navi uses the bundled chassis half-width
+of 0.33 m. A mount omitting the footprint leaves Navi's conservative default
+in effect. The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
 0.33 m includes margin for the chassis. The separate turning radius of 0.37 m
 comes from vendor Nav2. The footprint describes the chassis with its arms stowed.
 
