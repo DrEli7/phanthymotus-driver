@@ -15,8 +15,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics/lynx_m20"
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(DRIVER))
 
 
 def load(name, path):
@@ -26,10 +24,16 @@ def load(name, path):
     return module
 
 
-device = load("lynx_m20_foundation_device", DRIVER / "device.py")
-with patch.dict(sys.modules, {"device": device}):
+# The image uses flat imports. Keep those names and search paths local to
+# this loader so another model's main or basic_server is never shadowed.
+with patch.object(sys, "path", [str(DRIVER), str(ROOT), *sys.path]), patch.dict(sys.modules):
+    sys.modules.pop("basic_server", None)
+    sys.modules.pop("m20_model", None)
+    device = load("lynx_m20_foundation_device", DRIVER / "device.py")
+    sys.modules["device"] = device
     entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
-bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
+    bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
+
 
 class DeploymentTests(unittest.TestCase):
     def test_fragment_matches_company_runtime_and_image(self):

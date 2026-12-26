@@ -136,6 +136,10 @@ class RobotReader:
         self._pose_feedback_leases = set()
         self._joint_poll_wake = None  # Create on the reader's running loop.
 
+    def move_head_or_pose_pending(self):
+        """Report existing command ownership without exposing pending tokens."""
+        return bool(self.move_pending or self.head_pending or self._pose_servo is not None)
+
     @contextmanager
     def pose_feedback(self):
         """Temporarily sample faster, using the existing single WS reader only.

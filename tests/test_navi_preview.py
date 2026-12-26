@@ -4,9 +4,49 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from common.control.navi_preview import NaviPreview
+from common.control.navi_preview import NaviPreview, ros_subscription
 
 TOPIC = "/actucore/navi/cmd"
+
+
+class SubscriptionTests(unittest.TestCase):
+    def connect(self, outcome):
+        self.node = Mock()
+        self.nodes = []
+
+        def add(node):
+            if outcome == "refuse":
+                return False
+            if outcome == "missing":
+                return None
+            self.nodes.append(node)
+            if outcome == "wake_error":
+                raise RuntimeError("wake failed after registration")
+            return outcome == "accepted" or None
+
+        executor = Mock(add_node=add, remove_node=self.nodes.remove, get_nodes=lambda: self.nodes)
+        with patch.dict("sys.modules", {
+            "rclpy.node": Mock(Node=Mock(return_value=self.node)),
+            "rclpy.qos": Mock(), "std_msgs.msg": Mock(),
+        }):
+            return ros_subscription(executor)(TOPIC, Mock())
+
+    def test_failed_or_incomplete_registration_never_leaks_a_node(self):
+        for outcome in ("refuse", "missing", "wake_error"):
+            with self.subTest(outcome=outcome):
+                with self.assertRaises(RuntimeError):
+                    self.connect(outcome)
+                self.assertEqual([], self.nodes)
+                self.node.destroy_node.assert_called_once_with()
+
+    def test_registration_tracks_membership_with_either_return_convention(self):
+        for outcome in ("accepted", "implicit"):
+            with self.subTest(outcome=outcome):
+                close = self.connect(outcome)
+                self.assertEqual([self.node], self.nodes)
+                close()
+                self.assertEqual([], self.nodes)
+                self.node.destroy_node.assert_called_once_with()
 
 
 class PreviewTests(unittest.TestCase):

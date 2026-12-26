@@ -176,6 +176,41 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bus.active)
         self.ws.send_json.assert_not_called()
 
+    async def test_preview_uses_read_only_adapter_status_on_start_and_resume(self):
+        status = self.adapter.wf_preview_status()
+        self.assertEqual(dict(status), {key: STATUS[key] for key in ('status', 'sw_version')})
+        with self.assertRaises(TypeError):
+            status['status'] = 'WALK'
+        with patch.object(self.adapter, 'wf_preview_status', side_effect=ValueError('adapter busy')):
+            with self.assertRaisesRegex(ValueError, 'adapter busy'):
+                await self.start()
+        self.assertFalse(self.bus.active)
+        await self.start()
+        await self.call('pause')
+        self.adapter.arm_servo.running = True
+        with self.assertRaisesRegex(ValueError, '其他运动请求占用'):
+            await self.call('resume')
+        self.adapter.arm_servo.paused = True
+        self.assertEqual((await self.call('resume'))['state'], 'ready')
+        await self.call('stop')
+        self.ws.send_json.assert_not_called()
+
+    async def test_preview_status_guards_do_not_start_subscriptions(self):
+        self.opt_in()
+        for owner, key, value in (
+                (self.adapter, '_lower_stopping', True), (self.adapter, '_lower_closed', True),
+                (self.adapter.stand, 'state', 'recovery_required'),
+                (self.adapter.sit_down, 'task', asyncio.current_task()),
+                (self.r, 'head_pending', True), (self.r, 'move_pending', True),
+                (self.r, '_pose_servo', {}), (self.r, 'info_at', None)):
+            with self.subTest(key=key), patch.object(owner, key, value), self.assertRaises(ValueError):
+                await self.start()
+        with patch.dict(os.environ, TRON2_MOTION_MAINTENANCE_FILE=__file__):
+            with self.assertRaisesRegex(ValueError, '维护保护'):
+                await self.start()
+        self.assertFalse(self.bus.active or self.r._pose_feedback_leases)
+        self.ws.send_json.assert_not_called()
+
     async def test_preempt_generation_and_reconnect(self):
         await self.start()
         old = self.bus.active[TOPIC]

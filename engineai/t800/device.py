@@ -1697,7 +1697,20 @@ class OdometerPlugin:
                 "data_state": self._snapshot().get("state"),
             }
         if action in ("odometer", "status"):
-            return self._snapshot()
+            # Expose just the read-only comparison metadata, including before
+            # the first measurement. Never return the mutable driver config.
+            control = self._config.get("control", {})
+            limits = {}
+            for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
+                limit = control.get(key)
+                if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
+                    limits[axis] = limit
+            return {
+                **self._snapshot(),
+                "source_topic": str(self._config.get("topics", {}).get("odometry", "")),
+                "timeout_sec": self._timeout,
+                "control_limits": limits,
+            }
         if action == "reset_trip":
             with self._lock:
                 self._trip_distance_m = 0.0
@@ -2065,8 +2078,8 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     if odometer is None:
         return {**result, "reason": "odometer_unavailable"}
     sample = odometer.dispatch("status", {})
-    result["source_topic"] = odometer._config["topics"]["odometry"]
-    result["timeout_sec"] = odometer._timeout
+    result["source_topic"] = sample["source_topic"]
+    result["timeout_sec"] = sample["timeout_sec"]
     # The dashboard retains the previous valid pose when it rejects an input.
     # Do not expose that cached twist as the latest Navi measurement.
     if sample["last_rejection"]:
@@ -2092,17 +2105,12 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
         return {**result, "reason": "unverified_frame"}
     if age is None or age < 0:
         return {**result, "reason": "missing_stamp" if age is None else "future_stamp"}
-    if sample["stale"] or age >= odometer._timeout * 1000:
+    if sample["stale"] or age >= sample["timeout_sec"] * 1000:
         return {**result, "reason": "stale"}
 
     # Configured driver command bounds are a comparison aid, not a safety
     # certification of the measured speed or a stationary threshold.
-    control = odometer._config.get("control", {})
-    limits = {}
-    for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
-        limit = control.get(key)
-        if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
-            limits[axis] = limit
+    limits = sample["control_limits"]
     exceeded = [axis for axis, limit in limits.items() if abs(values[axis]) > limit]
     return {
         **result, "velocity": values, "available": True, "control_limits": limits,

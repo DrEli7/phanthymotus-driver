@@ -66,7 +66,10 @@ def k1(monkeypatch):
 
 
 def bundle(k1):
-    b = k1.main.K1DeviceBundle(k1.cfg, "kit", MagicMock(), k1.robot)
+    k1.nodes = []
+    executor = MagicMock(add_node=k1.nodes.append, remove_node=k1.nodes.remove,
+                         get_nodes=lambda: list(k1.nodes))
+    b = k1.main.K1DeviceBundle(k1.cfg, "kit", executor, k1.robot)
     b.start_all()
     return b
 
@@ -129,7 +132,9 @@ def test_stream_preview_never_calls_robot(k1):
     assert servo(b, "start", input_topics=[CMD, "/other"])["state"] == "error"
     assert servo(b, "start", input_topic=CMD, dry_run=False)["state"] == "error"
     assert not k1.subs
+    before = list(k1.nodes)
     assert servo(b, "start", input_topic=CMD)["state"] == "ready"
+    assert len(k1.nodes) == len(before) + 1
     now = time.time_ns() // 1_000_000
     command = dict(schema="motus.control/1", mode="twist", dof=6, source="mcp__actucore__navi",
                    seq=1, stamp_ms=now, obs_stamp_ms=now, ttl_ms=300,
@@ -142,6 +147,7 @@ def test_stream_preview_never_calls_robot(k1):
     assert servo(b, "pause")["state"] == "paused"
     assert servo(b, "resume")["state"] == "ready"
     assert servo(b, "stop")["state"] == "idle"
+    assert k1.nodes == before
     assert k1.robot.mock_calls == []
 
 

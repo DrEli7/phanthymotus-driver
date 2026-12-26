@@ -1,8 +1,6 @@
 """TRON2 WF Navi diagnostics. No path to Walk, ServoJ or a mode change."""
 import asyncio
 from contextlib import ExitStack
-import os
-from pathlib import Path
 import re
 
 from common.control.navi_preview import NaviPreview
@@ -52,20 +50,7 @@ class WheelPreview:
     def _available(self):
         if not self.visible():
             raise ValueError('仅支持已连接并识别的 WF_TRON2A 轮足构型')
-        a, r = self.adapter, self.reader
-        if a._lower_stopping or a._lower_closed:
-            raise ValueError('下肢正在停止')
-        for owner in (a.walk, a.stand, a.sit_down):
-            if (owner.task is not None and not owner.task.done()) or owner.state not in (
-                    'idle', 'completed', 'stopped', 'rejected'):
-                raise ValueError('下肢动作占用或上次结果未确认')
-        if (r.move_pending or r.head_pending or r._pose_servo is not None
-                or (a.arm_servo.running and not a.arm_servo.paused)):
-            raise ValueError('其他运动请求占用')
-        if Path(os.environ.get('TRON2_MOTION_MAINTENANCE_FILE',
-                               '/config/tron2/motion-maintenance.json')).exists():
-            raise ValueError('维护保护已开启')
-        data = a.stand._read_status()['data']
+        data = self.adapter.wf_preview_status()
         if data.get('status') not in ('WALK', 'STAND', 'SIT', 'DAMPING'):
             raise ValueError('轮足姿态未知或异常，拒绝启动预览')
         return data

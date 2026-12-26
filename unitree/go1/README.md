@@ -49,6 +49,12 @@
 | `camera_depth` | 彩色深度图（5 机位·multiInstance） | `start` 才连对应 Nano → CompressedImage；`stop` 断开释放相机 |
 | `camera_pointcloud` | XYZ 点云与 JPEG 俯视预览（5 机位·multiInstance） | `start` 才连对应 Nano → PointCloud2；`stop` 断开释放相机 |
 
+**升级时核对运动反馈。** `loco_state` 不再把缺失的模式、步态和速度补成零。
+`mode`、`gait_type`、`velocity_body_mps.forward`、`velocity_body_mps.lateral`、
+`velocity_index_2_raw` 和 `yaw_speed_rad_s` 可能返回 `null`。仪表盘应显示“未知”，
+仅在对应数值有效时计算速度和判断静止。缺少平面速度分量时，
+`activity_monitor` 不将该样本计入运动占比，不能用 `moving_ratio` 证明底盘停稳。
+
 ### 控制卡（actuator，下发 `HighCmd` / 外设动作；须真机验证量程+安全后上架）
 
 | 卡片（= 文件） | 能力 | 关键动作 |

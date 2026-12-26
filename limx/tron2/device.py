@@ -5,6 +5,8 @@ import logging
 import math
 import os
 import time
+from pathlib import Path
+from types import MappingProxyType
 
 import aiohttp
 from aiohttp import web
@@ -284,6 +286,23 @@ class Adapter:
 
     def snapshot(self):
         return {name: self.reader.sample({'battery':'battery_state','joints':'joint_state'}.get(name,name)) for name in self.enabled if name in SENSOR_TOPICS}
+
+    def wf_preview_status(self):
+        """Check the existing motion owners and expose only read-only WF feedback."""
+        if self._lower_stopping or self._lower_closed:
+            raise ValueError('下肢正在停止')
+        for owner in (self.walk, self.stand, self.sit_down):
+            if (owner.task is not None and not owner.task.done()) or owner.state not in (
+                    'idle', 'completed', 'stopped', 'rejected'):
+                raise ValueError('下肢动作占用或上次结果未确认')
+        arm = self.arm_servo.info()
+        if self.reader.move_head_or_pose_pending() or (arm['state'] != 'idle' and not arm['paused']):
+            raise ValueError('其他运动请求占用')
+        if Path(os.environ.get('TRON2_MOTION_MAINTENANCE_FILE',
+                               '/config/tron2/motion-maintenance.json')).exists():
+            raise ValueError('维护保护已开启')
+        data = self.stand.checked_status()
+        return MappingProxyType({key: data.get(key) for key in ('status', 'sw_version')})
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}

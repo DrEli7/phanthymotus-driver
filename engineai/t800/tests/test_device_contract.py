@@ -456,6 +456,22 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertGreaterEqual(measured["source_age_ms"], 99)
         self.assertFalse(any(n.publishers for n in ros.executor_robot.nodes))
 
+    def test_navi_preview_needs_only_public_odometer_status(self):
+        config = dict(CONFIG, plugins={"odometer": {"source_timeout_sec": 0.25}})
+        odom = self.device.OdometerPlugin(config, "robot", self.ros)
+        public = types.SimpleNamespace(dispatch=odom.dispatch)
+        empty = self.device.navi_feedback(public, None)
+        self.assertEqual("no_data", empty["reason"])
+        self.assertEqual(CONFIG["topics"]["odometry"], empty["source_topic"])
+        self.assertEqual(0.25, empty["timeout_sec"])
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.4))
+        self.assertEqual("stale", self.device.navi_feedback(public, None)["reason"])
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.01, angular=(0, 0, -1.25)))
+        measured = self.device.navi_feedback(public, None)
+        self.assertEqual(-1.25, measured["velocity"]["yaw"])
+        self.assertEqual(["yaw"], measured["outside_control_limits"])
+        self.assertEqual(1.0, measured["control_limits"]["yaw"])
+
     def test_navi_preview_treats_rejected_odom_as_unknown_even_after_a_good_sample(self):
         now = time.time()
         for bad, reason in (

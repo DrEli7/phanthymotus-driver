@@ -21,14 +21,22 @@ def ros_subscription(executor, context=None):
         from std_msgs.msg import String
 
         ctx = context if context is not None else getattr(executor, "context", None)
+        members = getattr(executor, "get_nodes", None)
         node = Node(f"navi_preview_{id(receive)}", context=ctx)
         try:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             node.create_subscription(String, topic, lambda msg: receive(msg.data), qos)
-            if executor.add_node(node) is False:
+            accepted = executor.add_node(node)
+            if accepted is False or (callable(members) and node not in members()):
                 raise RuntimeError("Core executor refused subscription")
         except Exception:
-            node.destroy_node()
+            # add_node can fail while waking the executor, after insertion
+            # but before node.executor has been set.
+            try:
+                if callable(members) and node in members():
+                    executor.remove_node(node)
+            finally:
+                node.destroy_node()
             raise
 
         def close():
