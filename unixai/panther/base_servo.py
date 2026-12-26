@@ -37,6 +37,14 @@ def _require_live_confirmation(args):
         raise ValueError("Robot output requires operator confirmation for this call (confirm=true).")
 
 
+def _project_wiring_only(args):
+    # Core's _start_and_resolve sends only the card ID and resolved topic.
+    # DriverBundle adds _tool_name. This shape can only restrict output.
+    return (args.keys() == {"_tool_name", "instance_id", "input_topic"}
+            and args["_tool_name"] == "base_servo"
+            and isinstance(args["instance_id"], str) and bool(args["instance_id"].strip()))
+
+
 def _input_topic(args):
     topic = args.get("input_topic", INPUT_TOPIC)
     if "input_topics" in args:
@@ -157,6 +165,7 @@ class BaseServoPlugin:
         self._dry_run_only = dry_run_only
         if self._dry_run_only:
             self._dry_run = True
+        self._warning = ""
         self._ctx = mp.get_context("spawn")
         self._process = self._inbox = self._closing = None
         self._thread = None
@@ -235,7 +244,7 @@ class BaseServoPlugin:
                         raise RuntimeError("pause base_servo before resume")
                     if not self._stop_confirmed:
                         raise RuntimeError("previous zero-output stop is unconfirmed")
-                    self._check_run_settings(args)
+                    self._check_run_settings(args, dry_run=self._dry_run)
                     self.device.base_check_available("base_servo")
                     self.device.servo_prepare(self._dry_run)
                     if self._process is None or not self._process.is_alive():
@@ -251,11 +260,14 @@ class BaseServoPlugin:
                         _require_live_confirmation(args)
                     for key, value in updates.items():
                         setattr(self, "_" + key, value)
+                    if "dry_run" in updates:
+                        self._warning = ""
                 elif action != "info":
                     return {"state": "error", "error": "unknown action"}
                 return self.info()
         except Exception as exc:
-            return {"state": "error", "error": str(exc), "stop_confirmed": self._stop_confirmed}
+            with self._lock:
+                return {"state": "error", "error": str(exc), "stop_confirmed": self._stop_confirmed}
 
     def _arm(self, resume_reason=None):
         self._arm_time = time.monotonic()
@@ -294,11 +306,11 @@ class BaseServoPlugin:
         self._error = ""
         self._stopped.clear()
 
-    def _check_run_settings(self, args):
+    def _check_run_settings(self, args, *, dry_run):
         for key in ("dry_run", "rotate_only"):
             if key in args and args[key] is not getattr(self, "_" + key):
                 raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
-        if not self._dry_run:
+        if not dry_run:
             _require_live_confirmation(args)
 
     def _start(self, args):
@@ -311,7 +323,8 @@ class BaseServoPlugin:
                     raise RuntimeError("base_servo is paused; use resume")
             elif self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
-            self._check_run_settings(args)
+            dry_run = self._dry_run or (not self._running and _project_wiring_only(args))
+            self._check_run_settings(args, dry_run=dry_run)
             if self._running:
                 return self.info()
             # A retry can confirm the third zero inside _step before the old
@@ -320,7 +333,14 @@ class BaseServoPlugin:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous output thread is still stopping. Retry start after it exits.")
             self.device.base_check_available("base_servo")
-            self.device.servo_prepare(self._dry_run)
+            self.device.servo_prepare(dry_run)
+            if dry_run and not self._dry_run:
+                # Persist the safe mode through pause, replay and restart.
+                # Only a new, confirmed config may change it back.
+                self._dry_run = True
+                self._warning = ("No operator confirmation on project start. Dry run only for now. "
+                                 "Robot output requires confirm=true on config and again on start or resume.")
+                print(f"[base_servo] {self._warning}", flush=True)
             self._arm()
             self._running = True
             self._input = topic
@@ -578,7 +598,7 @@ class BaseServoPlugin:
                     counters = sink["counters"]
                     counters["rejected"] = counters.get("rejected", 0) + self._adapter_rejected
             return {"state": state, "input_topic": self._input, "dry_run": self._dry_run,
-                    "dry_run_only": self._dry_run_only,
+                    "dry_run_only": self._dry_run_only, "warning": self._warning,
                     "rotate_only": self._rotate_only, "reserved": self._reserved,
                     "stop_confirmed": self._stop_confirmed, "error": self._error,
                     "applied": self._applied, "holds": self._holds, "rejected": self._rejected,

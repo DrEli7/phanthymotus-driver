@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 from base_servo import BaseServoPlugin, descriptor, ZERO
 from device import PantherDevice
 from plugins import build_plugins
+from common.vendor_runtime import DriverBundle
 
 
 class Device:
@@ -617,6 +618,94 @@ class StreamTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_null_or_empty_mounted_footprint_leaves_navi_defaults(self):
+        drive = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_drive"]
+        for text in ("footprint:", "footprint: null", "footprint: {}"):
+            with self.subTest(text=text):
+                section = yaml.safe_load(text)
+                device = Device()
+                device._cfg["plugins"].update(base_drive=drive, base_servo=section)
+                bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
+                info = bundle.dispatch("base_servo", {"action": "info"})
+                self.assertNotIn("footprint", info["control_interface"])
+                self.assertTrue(info["dry_run_only"] and info["dry_run"])
+                self.assertEqual(section, yaml.safe_load(text))
+                device.servo_prepare.assert_not_called()
+
+    def test_invalid_mount_disables_only_the_servo_without_replacing_limits(self):
+        drive = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_drive"]
+        for section in (None, [], "false", {"enabled": 1}, {"dry_run": "false"},
+                        {"footprint": []}, {"footprint": {"radius": .37}},
+                        {"footprint": {"half_width": False}},
+                        {"footprint": {"half_width": .35, "turn_radius_m": .2}},
+                        {"enabled": True, "dry_run": False, "max_linear_mps": .9}):
+            with self.subTest(section=section):
+                device = Device()
+                device._cfg["plugins"].update(base_drive=drive, base_servo=section)
+                with patch("builtins.print") as log:
+                    bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
+                self.assertIn("base_servo", str(log.call_args_list))
+                self.assertIsNone(device._base_servo)
+                self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["base_drive"])
+                self.assertIsNone(bundle.dispatch("base_servo", {"action": "start", "confirm": True}))
+                device.servo_prepare.assert_not_called()
+                self.assertFalse(device.output)
+
+    def test_project_start_of_live_mount_requires_new_config_to_leave_dry_run(self):
+        device = Device()
+        drive = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_drive"]
+        settings = {"enabled": True, "dry_run": False, "rotate_only": True}
+        device._cfg["plugins"].update(base_drive=drive, base_servo=settings)
+        bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
+        card = device._base_servo
+        wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis"}
+        with patch.object(card, "_ctx"), patch("base_servo.threading.Thread"), patch("builtins.print") as log:
+            result = bundle.dispatch("base_servo", wire)
+            self.assertEqual(result["state"], "ready")
+            self.assertTrue(result["dry_run"] and result["rotate_only"])
+            self.assertIn("confirm", result["warning"])
+            self.assertIn(result["warning"], str(log.call_args_list))
+            self.assertEqual(bundle.dispatch("base_servo", {"action": "info"})["warning"], result["warning"])
+            self.assertFalse(settings["dry_run"])
+            device.servo_prepare.assert_called_once_with(True)
+            card._apply([0., 0., 0., 0., 0., .1])
+            self.assertFalse(device.output)
+            card.pause_for_explicit_command()
+            self.assertEqual(card.dispatch("config", {"dry_run": False})["state"], "error")
+            self.assertEqual(card.dispatch("resume", {"dry_run": False})["state"], "error")
+            self.assertTrue(card.dispatch("resume", {"confirm": True})["dry_run"])
+            card._apply([0., 0., 0., 0., 0., .1])
+            self.assertFalse(device.output)
+            card.pause_for_explicit_command()
+            config = card.dispatch("config", {"dry_run": False, "confirm": True})
+            self.assertFalse(config["dry_run"])
+            self.assertFalse(config.get("warning"))
+            self.assertIn("confirm", card.dispatch("resume", {})["error"])
+            self.assertEqual(card.dispatch("resume", {"confirm": True})["state"], "ready")
+            device.servo_prepare.assert_called_with(False)
+
+    def test_project_fallback_never_masks_explicit_or_invalid_requests(self):
+        device = Device()
+        card = BaseServoPlugin(device, {"dry_run": False})
+        bundle = DriverBundle([card])
+        wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis"}
+        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            for args in ({"action": "start"}, {"action": "start", "instance_id": "servo"},
+                         {**wire, "instance_id": ""}, {**wire, "instance_id": 1},
+                         {**wire, "dry_run": False}, {**wire, "rotate_only": False},
+                         {**wire, "confirm": False}, {**wire, "confirm": "true"},
+                         {**wire, "input_topic": "/navi/head_cmd"},
+                         {**wire, "input_topics": ["/navi/chassis", "/navi/b"]}):
+                self.assertEqual(bundle.dispatch("base_servo", args)["state"], "error", args)
+                self.assertFalse(card.info()["dry_run"])
+            device.servo_prepare.assert_not_called()
+            ctx.Process.assert_not_called()
+            self.assertFalse(bundle.dispatch("base_servo", {**wire, "confirm": True})["dry_run"])
+            self.assertEqual(bundle.dispatch("base_servo", wire)["state"], "error")
+            self.assertFalse(card.info()["dry_run"])
+            device.servo_prepare.assert_called_once_with(False)
+            ctx.Process.assert_called_once()
+
     def test_confirmation_is_not_a_setting_or_model_action_parameter(self):
         tool = BaseServoPlugin(Device(), {"dry_run": True}).get_tool()
         schema = tool["inputSchema"]

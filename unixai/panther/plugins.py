@@ -369,18 +369,31 @@ def build_plugins(config, namespace, device):
 
     servo_cfg = enabled.get("base_servo", {})
     # A string such as "false" must not opt a motion card into registration.
-    if servo_cfg.get("enabled", enabled.get("base_drive", {}).get("enabled")) is True:
+    if not isinstance(servo_cfg, dict):
+        print("[bundle] Skipping base_servo: plugins.base_servo must be a mapping", flush=True)
+    elif "enabled" in servo_cfg and type(servo_cfg["enabled"]) is not bool:
+        print("[bundle] Skipping base_servo: enabled must be boolean", flush=True)
+    elif servo_cfg.get("enabled", enabled.get("base_drive", {}).get("enabled")) is True:
         from base_servo import BaseServoPlugin
         # Runtime config cannot opt a legacy mount into robot output.
         servo_cfg = dict(servo_cfg)
         dry_run_only = "enabled" not in servo_cfg
-        if dry_run_only and servo_cfg.get("dry_run") is False:
-            print("[bundle] base_servo ignores dry_run: false without enabled: true. "
-                  "Dry run only until explicitly enabled in the deployment and restarted.")
         servo_cfg.setdefault("dry_run", True)
-        servo = BaseServoPlugin(device, servo_cfg, dry_run_only=dry_run_only)
-        device._base_servo = servo
-        plugins.append(servo)
+        # Old YAML mounts used a blank value or an empty mapping for an
+        # unspecified footprint. Leave Navi's conservative defaults intact.
+        if servo_cfg.get("footprint") in (None, {}):
+            servo_cfg.pop("footprint", None)
+        try:
+            servo = BaseServoPlugin(device, servo_cfg, dry_run_only=dry_run_only)
+        except (ValueError, TypeError, OverflowError) as exc:
+            # Invalid declarations must not become silently widened limits.
+            print(f"[bundle] Skipping base_servo: {type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+        else:
+            if dry_run_only and servo_cfg.get("dry_run") is False:
+                print("[bundle] base_servo ignores dry_run: false without enabled: true. "
+                      "Dry run only until explicitly enabled in the deployment and restarted.")
+            device._base_servo = servo
+            plugins.append(servo)
 
     if on("base_drive"):
         cfg = enabled["base_drive"]

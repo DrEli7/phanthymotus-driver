@@ -168,13 +168,15 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 **实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
 
+**自动接线时先读回 `info`。** 若当前设置为实动，已停止的卡片收到 Core 的标准接线请求（`action: start`、非空 `instance_id` 和单个 `input_topic`，无其他参数），会将本进程的设置切换到空跑，日志与 `info.warning` 提示缺少当次确认，`info.dry_run` 为真。这样可以启动项目并核对接线。仅靠暂停恢复、重放设置或停止再启动不会自动切回实动。不会改写挂载文件，重启容器后仍按部署配置和当次确认重新判断。若显式要求实动、携带无效确认或尝试无确认恢复实动，则拒绝。接线错误等启动失败在当前 Core 上可能导致整个项目回滚。
+
 - 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
 - `pause`、`stop`、`info` 和切回空跑无需确认。试验结束后停止并核对 `stop_confirmed`，再用 `config` 恢复 `dry_run: true`。
 
 旧挂载启用了 `base_drive` 但缺 `base_servo.enabled` 时，卡片可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
-旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载完全没有 `footprint` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。显式填写了不完整或无效的尺寸会报错。
+旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载缺少 `footprint`、留空、填 `null` 或 `{}` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。若尺寸声明非空却不完整、相互冲突或数值非法，驱动会在日志中报告 `Skipping base_servo`，仅跳过这张卡，其他工具仍可注册。请检查挂载并重启，系统不会替换无效的限值。
 
 Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
 
@@ -193,6 +195,13 @@ Panther `/cmd_vel` route (or its configured fallback) on robot domain 0.
 Angular values here are **rad/s**, unlike the call-shaped `base_drive` form.
 
 The card's bundle `start()` is inert. Canvas project startup supports dry-run.
+If live output was configured, a stopped card receiving only `action: start`,
+a nonempty `instance_id` and one `input_topic` over MCP switches to dry-run.
+Check `info.dry_run`, `info.warning` and the log. This change persists across
+pause, config replay and stop/start within the process. It leaves the deployment
+file untouched. To enable live output again, confirm both the configuration
+change and the next start or resume. Explicit requests for live output without
+confirmation still fail. A startup error can roll back the entire Core project.
 An accepted `start` reserves the chassis and attaches an isolated FastDDS
 domain-42 receiver. Repeating it on the same topic returns the actual state,
 including `running` during nonzero output. `pause` zeros the output and
@@ -220,8 +229,10 @@ step bounds use configured acceleration divided by the expected input rate
 (10 Hz by default). The maximum input rate is 20 Hz.
 The sink is rebased to zero for the first command and after each watchdog hold.
 Explicit zero axes stop immediately. Navi uses the bundled chassis half-width
-of 0.33 m. A mount omitting the footprint leaves Navi's conservative default
-in effect. The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
+of 0.33 m. An omitted, null or empty mapping for `footprint` leaves Navi's
+conservative default in effect. An invalid nonempty declaration logs
+`Skipping base_servo` and keeps the other cards available.
+The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
 0.33 m includes margin for the chassis. The separate turning radius of 0.37 m
 comes from vendor Nav2. The footprint describes the chassis with its arms stowed.
 
