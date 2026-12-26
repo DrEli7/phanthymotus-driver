@@ -4,6 +4,7 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace as N
 from unittest.mock import Mock
@@ -21,6 +22,20 @@ from servo_motion import PRIORITY, SOURCE, ServoMotion
 from vendor_link import LinkSession, VendorLink
 
 TOPIC = "/actucore/navi/cmd"
+
+
+def prepare_live(card, instance="one"):
+    info = card.dispatch("info", {"instance_id": instance})
+    code = info["confirmation_id"]
+    assert code and code in info["description"]
+    cfg = dict(instance_id=instance, confirm=True, dry_run=False, confirmation_id=code)
+    assert card.dispatch("config", cfg)["confirmation_valid"] is True
+    return cfg
+
+
+def start_live(card):
+    cfg = prepare_live(card)
+    return card.dispatch("start", {"instance_id": cfg["instance_id"], "input_topic": TOPIC})
 
 
 def command(seq, vx=.2, vy=0., wz=0., **override):
@@ -49,7 +64,7 @@ def test_manifest():
 
 
 @pytest.mark.parametrize("args", [
-    {}, {"input_topic": "relative"}, {"input_topic": "/camera_rgb/depth"},
+    {}, {"input_topic": "relative"}, {"input_topic": "/camera_rgb//depth"},
     {"input_topic": TOPIC, "input_topics": [TOPIC, "/another"]},
     {"input_topic": TOPIC, "input_topics": ["/another"]},
     {"input_topics": TOPIC}, {"input_topic": TOPIC, "dry_run": 0},
@@ -77,12 +92,17 @@ def test_canvas_and_rearm(clock):
     assert call("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
     assert call("start", input_topics=[TOPIC], input_topic=TOPIC)["dry_run"] is True
     first = card.gate
+    card._receive(first, json.dumps(command(1)))
+    assert first.last["verdict"] == "rejected" and first.values == ZERO
+    clock[0] += .002
     frame = json.dumps(command(1, .5, wz=.6, control_interface=INTERFACE))
     card._receive(first, frame)
     assert call("info")["target"] == [.2, 0., 0., 0., 0., .2]
     assert call("pause")["state"] == "paused"
     clock[0] += .1
     assert call("resume")["dry_run"] is True
+    card._receive(card.gate, json.dumps(command(2)))
+    assert card.gate.last["verdict"] == "rejected" and card.gate.values == ZERO
     card._receive(first, json.dumps(command(2)))
     card._receive(card.gate, frame)
     assert card.gate.last["verdict"] == "rejected"
@@ -93,6 +113,272 @@ def test_canvas_and_rearm(clock):
     bundle.stop_all()
     assert call("start", input_topic=TOPIC)["state"] == "error"
     card.link.request.assert_not_called()
+
+
+def test_canvas_instance_config_and_replay(clock):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    card.link.request.side_effect = lambda kind, packet, timeout: {
+        "ok": True, "state": "idle" if packet[1] == "close" else "running"}
+    bundle = DriverBundle([card])
+    tool, = bundle.get_all_tools()
+    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
+    assert set(tool["inputSchema"]["x-action-params"]) == {"info", "pause"}
+    assert all(field["scope"] == "instance" for field in tool["configSchema"]["properties"].values())
+    call = lambda action, **args: bundle.dispatch("loco_servo", dict(instance_id="one", action=action, **args))
+    code = call("info")["confirmation_id"]
+    cfg = {"dry_run": False, "confirm": True, "confirmation_id": code}
+    for _ in range(2):  # Explicit save, then Core auto-config before start.
+        result = call("config", **cfg)
+        assert result["dry_run"] is False and result["confirm"] and result["confirmation_valid"]
+    card.link.request.assert_not_called()
+    assert call("start", input_topic=TOPIC)["dry_run"] is False
+    assert not call("config", **cfg)["confirmation_valid"]
+    assert call("start", input_topic=TOPIC)["state"] == "error"
+    assert call("pause")["state"] == "paused"
+    assert not call("config", **cfg)["confirmation_valid"]
+    assert call("resume")["dry_run"] is True
+    assert call("stop")["state"] == "idle"
+    assert call("info")["confirmation_id"] != code
+    assert not call("config", **cfg)["confirmation_valid"]
+    assert call("start", input_topic=TOPIC)["state"] == "error"
+    assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close"]
+
+
+@pytest.mark.parametrize("cause", ["instance", "restart", "timeout", "failed_start", "pause", "stop",
+                                    "wrong_type", "no_confirm", "no_permission", "missing_id"])
+def test_confirmation_only_for_one_instance_and_start(clock, cause):
+    card = LocoServoCard(Mock(), Mock(), True)
+    cfg = prepare_live(card)
+    if cause == "instance":
+        cfg["instance_id"] = "other"
+    if cause in ("restart", "no_permission"):
+        card = LocoServoCard(Mock(), Mock(), cause == "restart")
+    if cause == "timeout":
+        clock[0] += 120.
+    if cause == "failed_start":
+        assert card.dispatch("start", {"instance_id": "one"})["state"] == "error"
+    if cause in ("pause", "stop"):
+        card.dispatch(cause, {})
+    if cause == "wrong_type":
+        cfg["confirm"] = "true"
+    if cause == "no_confirm":
+        cfg["confirm"] = False
+    if cause == "missing_id":
+        cfg.pop("instance_id")
+    card._subscribe = Mock()
+    assert not card.dispatch("config", cfg).get("confirmation_valid")
+    assert card.dispatch("start", {"instance_id": cfg.get("instance_id", ""), "input_topic": TOPIC})["state"] == "error"
+    card._subscribe.assert_not_called()
+    card.link.request.assert_not_called()
+
+
+def test_binding_validates_ros_type_not_camera_card_name():
+    card = LocoServoCard(Mock(), Mock(), False)
+    card._subscribe = Mock()
+    result = card.dispatch("start", {"input_topic": "/camera_rgb/depth"})
+    assert result["state"] == "running" and result["dry_run"]
+    card._subscribe.assert_called_once()
+    card.link.request.assert_not_called()
+
+
+def test_core_callbacks_and_tick_do_not_wait_for_blocked_vendor(clock):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    frames = []
+
+    def request(kind, packet, timeout, cancelled=None):
+        if packet[1] == "frame":
+            frames.append(packet[2])
+            if len(frames) == 1:
+                entered.set()
+                assert release.wait(3)
+            else:
+                done.set()
+        return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
+
+    card.link.request.side_effect = request
+    assert start_live(card)["state"] == "running"
+    gate = card.gate
+    clock[0] += .01
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def push(seq, vx):
+            executor.submit(card._receive, gate, json.dumps(command(seq, vx))).result(timeout=1)
+        try:
+            push(1, .5)
+            assert entered.wait(1)
+            clock[0] += .201
+            assert gate.condition.acquire(timeout=1)
+            try:
+                gate.tick()
+                assert gate.values == ZERO and gate.sink.holding
+            finally:
+                gate.condition.release()
+            push(2, .5)
+            push(3, 0.)
+            push(4, .5)
+            assert gate.pending["seq"] == 3
+        finally:
+            release.set()
+    assert done.wait(1)
+    card.stop()
+    assert [(f["seq"], f["values"][0]) for f in frames] == [(1, .2), (3, 0.)]
+
+
+@pytest.mark.parametrize("background_first", [False, True])
+@pytest.mark.parametrize("stop_priority", [50, 0])
+def test_pending_brake_survives_outranked_source(clock, background_first, stop_priority):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    frames = []
+
+    def request(kind, packet, timeout, cancelled=None):
+        if packet[1] == "frame":
+            frames.append(packet[2])
+            if len(frames) == 1:
+                entered.set()
+                assert release.wait(3)
+            else:
+                done.set()
+        return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
+
+    card.link.request.side_effect = request
+    assert start_live(card)["state"] == "running"
+    try:
+        clock[0] += .01
+        turn = .2 if background_first else 0.
+        card._receive(card.gate, json.dumps(command(1, .2, wz=turn)))
+        assert entered.wait(1)
+        clock[0] += .06
+        stop = command(2, 0., wz=turn, priority=stop_priority)
+        low = command(1, 0., source="background", priority=1)
+        for packet in ((low, stop) if background_first else (stop, low)):
+            card._receive(card.gate, json.dumps(packet))
+        release.set()
+        assert done.wait(.5), (frames, card.gate.last, card.gate.values)
+        assert [(p["source"], p["seq"], p["values"][0], p["values"][5]) for p in frames] == [
+            ("mcp__actucore__navi", 1, .2, turn), ("mcp__actucore__navi", 2, 0., turn)]
+        assert card.gate.values == (0., 0., 0., 0., 0., turn)
+    finally:
+        release.set()
+        card.stop()
+
+
+@pytest.mark.parametrize("priority,elapsed,accepted", [(1, .3, False), (1, .302, True), (50, .06, True), (60, .06, True)])
+def test_buffer_source_priority_and_watchdog_match_sink(clock, priority, elapsed, accepted):
+    gate = TwistGate()
+    assert gate.submit(command(1, .2))
+    clock[0] += elapsed
+    other = command(1, 0., source="other", priority=priority)
+    with gate.condition:
+        gate.enqueue(other)
+        assert (gate.pending is other) is accepted
+        # Enqueuing cannot itself consume a sequence or reserve the source.
+        assert (gate.submit(other) is not None) is accepted
+
+
+def test_expired_pending_brake_does_not_block_fresh_command(clock):
+    gate = TwistGate()
+    assert gate.submit(command(1))
+    with gate.condition:
+        gate.enqueue(command(2, 0., ttl_ms=30))
+        clock[0] += .06
+        gate.enqueue(command(3))
+        assert gate.pending["seq"] == 3
+
+
+@pytest.mark.parametrize("close_fault", [False, True])
+def test_forwarder_thread_start_failure_rolls_back(clock, monkeypatch, close_fault):
+    card = LocoServoCard(Mock(), Mock(), True)
+    node = Mock()
+    gates = []
+
+    def subscribe(topic, gate):
+        gates.append(gate)
+        card.node = node
+
+    def request(kind, packet, timeout):
+        if packet[1] == "close":
+            if close_fault:
+                return {"ok": False, "state": "error", "stop_fault": "未确认停车"}
+            return {"ok": True, "state": "idle", "published": None, "standstill_confirmed": None}
+        return {"ok": True, "state": "running"}
+
+    card._subscribe = subscribe
+    card.link.request.side_effect = request
+    monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("cannot start thread")))
+    try:
+        result = start_live(card)
+    except RuntimeError:
+        pytest.fail(f"thread startup leaked {card.dispatch('info', {})} {card.link.request.call_args_list}")
+    assert result["state"] == "error" and "cannot start thread" in result["message"] and result["dry_run"]
+    assert result["live_session_reserved"] is close_fault
+    assert card.gate is card.node is None
+    card.ros.executor_core.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    card._receive(gates[0], json.dumps(command(1)))
+    assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close"]
+    assert len({c.args[1][0] for c in card.link.request.call_args_list}) == 1
+    if close_fault:
+        assert result["vendor"]["stop_fault"] == "未确认停车"
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    else:
+        assert card.dispatch("start", {"input_topic": TOPIC})["dry_run"]
+        card.stop()
+
+
+def test_pause_cancels_waiting_frame_before_ipc_lock(clock):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    entered, cancelled_before_send = threading.Event(), threading.Event()
+
+    def request(kind, packet, timeout, cancelled=None):
+        if packet[1] == "frame":
+            entered.set()
+            if cancelled.wait(1):
+                cancelled_before_send.set()
+                return {"state": "cancelled"}
+        return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
+
+    card.link.request.side_effect = request
+    assert start_live(card)["state"] == "running"
+    clock[0] += .01
+    card._receive(card.gate, json.dumps(command(1)))
+    assert entered.wait(1)
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert cancelled_before_send.is_set()
+
+
+def test_raw_bounds_and_rate_admission_never_bypass_stop(clock):
+    gate = TwistGate()
+    assert gate.submit(command(1, .51)) is None and "outside" in gate.last["reason"]
+    assert gate.submit(command(1, .5)) and gate.values[0] == .2
+    assert gate.submit(command(2, .5)) is None and gate.values[0] == .2
+    assert gate.submit(command(3, 0., .3)) and gate.values == ZERO
+
+
+def test_stop_budget_preserves_lease_and_latches_unknown_release(clock):
+    engine, _, _ = run_live()
+    def release(add, deadline):
+        assert not add and deadline - time.monotonic() == 3.
+        engine.io.publish.assert_called_with((0., 0., 0.))
+        clock[0] += .18
+    engine.io.register.side_effect = release
+    closed = send(engine, "close")
+    assert closed["state"] == "stopping" and not closed["stop_fault"]
+    assert engine.expires == 100.2
+
+
+@pytest.mark.parametrize("values", [(0.,)*5, (.51, 0, 0, 0, 0, 0), (.01, 0, 0, 0, 0, 0),
+                                    (0, 0, .1, 0, 0, 0), (0, 0, 0, 0, 0, True)])
+def test_vendor_refuses_corrupt_ipc_before_registration(clock, values):
+    engine, _, _ = sample()
+    assert send(engine, "open")["ok"]
+    assert not send(engine, values=values)["ok"]
+    engine.io.publish.assert_not_called()
+    engine.io.register.assert_not_called()
 
 
 def test_stop_partial_stop_reverse_and_expiry(clock):
@@ -331,12 +617,14 @@ def test_driver_to_session_restart_and_old_callbacks(clock):
     session = [old]
     card = LocoServoCard(Mock(), Mock(), True)
     card._subscribe = Mock()
-    card.link.request.side_effect = lambda kind, args, timeout: session[0].handle(*args, time.monotonic() + timeout)
-    assert card.dispatch("start", {"input_topic": TOPIC, "confirm": True, "dry_run": False})["state"] == "running"
+    card.link.request.side_effect = lambda kind, args, timeout, **kw: session[0].handle(*args, time.monotonic() + timeout)
+    assert start_live(card)["state"] == "running"
+    clock[0] += .01
     old_gate = card.gate
     session[0], _, _ = sample()
     card._receive(old_gate, json.dumps(command(1)))
-    assert card.dispatch("info", {})["state"] == "error"
+    result = card.dispatch("info", {})
+    assert result["state"] == "error" and result["dry_run"] and result["live_session_reserved"]
     card._receive(old_gate, json.dumps(command(2)))
     session[0].io.publish.assert_not_called()
     session[0].io.register.assert_not_called()
@@ -348,7 +636,7 @@ def test_preflight_failure_does_not_lock_out_dry_run(clock):
     card = LocoServoCard(Mock(), Mock(), True)
     card._subscribe = Mock()
     card.link.request.side_effect = lambda kind, args, timeout: engine.handle(*args, time.monotonic() + timeout)
-    result = card.dispatch("start", {"input_topic": TOPIC, "confirm": True, "dry_run": False})
+    result = start_live(card)
     assert result["state"] == "error" and "rc" in result["message"]
     assert not engine.busy
     assert card.dispatch("start", {"input_topic": TOPIC})["dry_run"] is True
@@ -374,15 +662,22 @@ def test_replayed_feedback_cannot_release_the_base(clock, repeat):
 
 
 @pytest.mark.parametrize("invalid", [{"frame": "map"}, {"units": {"linear": "cm/s", "angular": "rad/s", "time": "s"}},
+                                    {"frame_id": "map"}, {"control_interface": {"frame_id": "head"}},
+                                    {"header": {"frame_id": "camera"}},
+                                    {"source": "mcp__actucore__navi_head"}, {"format": "control/head_velocity"},
+                                    {"joint_names": ["hx", "hy", "hz", "roll", "pitch", "yaw"]},
+                                    {"control_interface": {"frame": "map"}}, {"units": None},
                                     {"control_interface": {"units": {"linear": "m/s", "angular": "deg/s"}}}])
 def test_wrong_units_and_frame_are_not_forwarded(clock, invalid):
     card = LocoServoCard(Mock(), Mock(), True)
     card._subscribe = Mock()
     card.link.request.return_value = {"ok": True, "state": "running"}
-    assert card.dispatch("start", {"input_topic": TOPIC, "dry_run": False, "confirm": True})["state"] == "running"
+    assert start_live(card)["state"] == "running"
+    clock[0] += .01
     card._receive(card.gate, json.dumps(command(1, **invalid)))
     assert card.gate.last["verdict"] == "rejected"
     card.link.request.assert_called_once()
+    card.stop()
 
 
 def test_new_frame_after_expiry_before_timer(clock):

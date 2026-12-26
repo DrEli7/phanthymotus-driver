@@ -17,11 +17,16 @@ X, Y, W = FIELDS["vx"][2], FIELDS["vy"][2], math.radians(MAX_YAW_DEG_S)
 MIN = round(math.radians(MIN_YAW_DEG_S), 12)
 ZERO = (0.,) * 6
 WATCHDOG_MS = 300
+# Allow a frame that triggers a stop to return the result of DELETE as well.
+# Only the original packet lease can authorise publishing a nonzero velocity.
+IPC_TIMEOUT = 4.
+CONFIRM_TTL = 120
 INTERFACE = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
     "frame": "base_link", "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
     "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
     "limits": {"lower": [-X, -Y, 0, 0, 0, -W], "upper": [X, Y, 0, 0, 0, W],
+               # Inherited loco software thresholds, not a measured gait deadband.
                "min_magnitude": [MIN, MIN, 0, 0, 0, MIN],
                # One minimum increment per update, a software policy, not measured acceleration.
                "max_delta_per_step": [MIN] * 6, "zero_immediate": True},
@@ -41,29 +46,28 @@ def input_topic(args):
     if "input_topic" in args:
         topics = [*topics, args["input_topic"]]
     if not topics or not all(isinstance(x, str) and re.fullmatch(r"(/[a-zA-Z_]\w*)+", x, re.ASCII)
-                             and "camera_rgb" not in x.split("/") for x in topics) or len(set(topics)) != 1:
+                             for x in topics) or len(set(topics)) != 1:
         raise ValueError("请连接唯一的绝对 control/velocity 话题")
     return topics[0]
 
 
-def validate_values(values):
-    # The baseline ControlSink checks bounds *after* clamping. Never turn an
-    # out-of-range request into a valid step, nor raise a small request to a gait.
-    if not isinstance(values, (list, tuple)) or len(values) != 6:
-        raise ValueError("需要六轴 twist")
-    for axis, value, upper in zip(CONTRACT.joint_names, values, CONTRACT.upper):
-        if type(value) not in (int, float) or not -upper <= value <= upper or 0 < abs(value) < MIN:
-            raise ValueError(f"{axis} 必须为零或绝对值在 [{MIN:g}, {upper:g}] 内，锁定轴仅允许零")
+def check_deadband(values):
+    for axis, value in zip(CONTRACT.joint_names, values):
+        if 0 < abs(value) < MIN:
+            raise ValueError(f"{axis} 非零幅度不得小于 {MIN:g}")
 
 
 class TwistGate:
     """The only source/sequence arbiter. Preserve its monotonic lease through IPC."""
 
     def __init__(self):
-        self.ready_ms = math.ceil(time.time() * 1000)
         self.sink = ControlSink(CONTRACT, lambda *_: None, require_observation=True,
-                                future_tolerance_ms=0, min_stamp_ms=self.ready_ms,
+                                future_tolerance_ms=0, reject_raw_bounds=True, min_stamp_ms=math.ceil(time.time() * 1000),
                                 max_ttl_ms=WATCHDOG_MS, require_live_lease=True, hold_on_command_expiry=True)
+        self.condition = threading.Condition()
+        self.cancelled = threading.Event()
+        self.pending = None
+        self.holder = None
         self.rebase()
         self.last = {}
         self.next_step = 0.
@@ -78,38 +82,89 @@ class TwistGate:
             self.rebase()
             self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
 
-    def submit(self, message):
-        self.tick()
+    def validate(self, message):
         if not isinstance(message, dict) or "gripper" in message:
             raise ValueError("需要底盘控制对象")
-        validate_values(message.get("values"))
-        if message.get("frame", "base_link") != "base_link" or message.get("units", INTERFACE["units"]) != INTERFACE["units"]:
-            raise ValueError("速度必须使用 base_link 机身系、m/s 和 rad/s")
+        rejected = self.sink.validate(message, record_rejection=True)
+        if rejected is not None:
+            self.last = {"verdict": rejected.verdict.value, "reason": rejected.reason}
+            return False
+        check_deadband(message["values"])
         echo = message.get("control_interface", {})
-        if not isinstance(echo, dict) or any(echo.get(k, INTERFACE[k]) != INTERFACE[k] for k in
-                                              ("control_interface", "mode", "dof", "joint_names", "frame", "units")):
+        if not isinstance(echo, dict) or echo.get("control_interface", INTERFACE["control_interface"]) != INTERFACE["control_interface"]:
             raise ValueError("上游控制描述与 Q1 不一致")
-        if type(message.get("seq")) is not int or message["seq"] < 0 or not str(message.get("source", "")).strip():
+        for fields in (message, echo, message.get("header", {})):
+            if not isinstance(fields, dict):
+                raise ValueError("速度帧头无效")
+            if (fields.get("frame_id", "base_link") != "base_link"
+                    or fields.get("format", "control/velocity") != "control/velocity"
+                    or any(fields.get(k, INTERFACE[k]) != INTERFACE[k] for k in
+                           ("mode", "dof", "joint_names", "frame", "units"))):
+                raise ValueError("仅接收 base_link 机身系、m/s 和 rad/s 的底盘速度")
+        source = message["source"].strip()
+        priority = message.get("priority", 0)
+        if type(priority) not in (float, int) or not math.isfinite(priority):
+            raise ValueError("优先级无效")
+        if message["seq"] < 0 or not source:
             raise ValueError("缺少来源或有效序号")
-        if type(message.get("stamp_ms")) in (int, float) and message["stamp_ms"] < self.ready_ms:
-            raise ValueError("速度帧早于本次就绪时间")
+        if source.endswith("_head"):
+            raise ValueError("不能使用 Navi 头部速度帧")
+        return True
+
+    def braking(self, message):
+        return not any(message["values"]) or any(old and old * new <= 0
+                                                 for old, new in zip(self.values, message["values"]))
+
+    def enqueue(self, message):
+        if not self.validate(message):
+            return
+        # validate() deliberately doesn't arbitrate. Protect the one waiting
+        # slot using the last *applied* source's watchdog window, including
+        # when that source lowers its own priority on the braking frame.
+        source, priority = message["source"], int(message.get("priority", 0))
+        if self.holder:
+            owner, level, until_ms = self.holder
+            if source != owner and priority < level and int(time.monotonic() * 1000) <= until_ms:
+                self.last = {"verdict": "dropped", "reason": "低优先级帧不能占用待发指令位置"}
+                return
+        previous = self.pending
+        if previous and self.sink.validate(previous) is None:
+            if source == previous["source"]:
+                if message["seq"] <= previous["seq"]:
+                    return
+            elif priority < int(previous.get("priority", 0)):
+                return
+            if self.braking(previous) and any(message["values"]):
+                return
+        self.pending = message
+        self.condition.notify()
+
+    def submit(self, message):
+        self.tick()
+        if not self.validate(message):
+            return None
+        now = time.monotonic()
+        # Admission only. Never scale an already clamped vector a second time.
+        if now < self.next_step and any(abs(new) > abs(old) for old, new in zip(self.values, message["values"])):
+            if not self.braking(message):
+                self.last = {"verdict": "dropped", "reason": "速度步进频率超过 20 Hz"}
+                return None
+            # A mixed overspeed/stop must never suppress the stop.
+            message = dict(message, values=ZERO)
         result = self.sink.submit(message)
         self.last = {"verdict": result.verdict.value, "reason": result.reason,
                      "source": message.get("source"), "seq": message["seq"]}
         if not result.applied:
             return None
+        self.holder = (message["source"], int(message.get("priority", 0)),
+                       int(time.monotonic() * 1000) + CONTRACT.watchdog_ms)
         # A reversal may clamp to a small residual of the *old* sign. Brake
         # that axis before reversing and rebase to the actual outgoing vector.
         values = tuple(0. if v * desired <= 0 or abs(v) < MIN else v
                        for v, desired in zip(result.values, message["values"]))
-        now = time.monotonic()
-        if now < self.next_step:
-            values = tuple(0. if not v or old * v <= 0 else min((old, v), key=abs)
-                           for old, v in zip(self.values, values))
-        else:
-            self.next_step = now + 1 / INTERFACE["rate"]["max_hz"]
+        self.next_step = now + 1 / INTERFACE["rate"]["max_hz"]
         if values != result.values:
-            self.last.update(verdict="clamped", reason="反向、过小或过快的速度步进已受限")
+            self.last.update(verdict="clamped", reason="反向或小于机型死区的残差归零")
         self.rebase(values)
         return result.expires_at_ms / 1000
 
@@ -126,11 +181,13 @@ class LocoServoCard:
         self.vendor = {}
         self.after_stop = "idle"
         self.shutdown = False
+        self.settings = {}
+        self.confirmations = {}
 
     def get_tool(self):
         schema = action_schema({"info": ([], "查看空跑、控制源、限速、反馈与停车状态"),
                                 "pause": ([], "停车并暂停消费速度帧")}, {})
-        schema["properties"]["action"]["enum"] += ["start", "stop", "resume"]
+        schema["properties"]["action"]["enum"] += ["config", "start", "stop", "resume"]
         schema.update({"x-resource": list(CONTRACT.resources), "x-is-dangerous": True,
                        "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                                    "on_interrupt_all": {"action": "pause"}}})
@@ -140,6 +197,8 @@ class LocoServoCard:
         card["configSchema"] = {"type": "object", "properties": {
             "dry_run": {"type": "boolean", "scope": "instance", "default": True, "title": "仅空跑（下次启动生效）"},
             "confirm": {"type": "boolean", "scope": "instance", "default": False, "title": "确认已获得本次实机运动授权"},
+            "confirmation_id": {"type": "string", "scope": "instance", "title": "本次实机确认编号（空跑留空）",
+                                "description": "获得现场授权后，从本卡详情的描述中复制。仅在两分钟内启动一次有效。"},
         }}
         return card
 
@@ -148,44 +207,107 @@ class LocoServoCard:
         pass
 
     def stop(self):
+        self._cancel_frames()
         with self.lock:
             self.shutdown = True
             self._close("idle")
 
-    def _status(self):
+    def _status(self, instance=""):
+        live = self.token is not None and self.state == "running"
+        description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
+        code = None
+        if self.allow_live and instance and not self.shutdown and not self.gate and not self.token:
+            now = time.monotonic()
+            self.confirmations = {k: v for k, v in self.confirmations.items() if now < v[1]}
+            if instance not in self.confirmations:
+                self.confirmations[instance] = uuid4().hex[:12], now + CONFIRM_TTL
+            code, expiry = self.confirmations[instance]
+            description += f" 本卡本次实机确认编号 {code}，剩余 {math.ceil(expiry-now)} 秒。编号不能替代现场授权。"
+        gate = self.gate
+        if gate:
+            with gate.condition:
+                last, target, stats = gate.last.copy(), list(gate.values), gate.sink.stats()
+        else:
+            last, target, stats = {}, list(ZERO), {}
         return {"state": self.state, "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
-                "dry_run": self.token is None, "allow_live": self.allow_live,
-                "last_command": self.gate.last if self.gate else {},
-                "target": list(self.gate.values if self.gate else ZERO),
-                "sink": self.gate.sink.stats() if self.gate else {}, "vendor": self.vendor}
+                "description": description, "confirmation_id": code, "allow_live": self.allow_live,
+                "dry_run": not live, "live_session_reserved": self.token is not None,
+                "last_command": last, "target": target, "sink": stats, "vendor": self.vendor}
+
+    def _confirmed(self, instance, code):
+        expected, expiry = self.confirmations.get(instance, (None, 0.))
+        return bool(self.allow_live and code and code == expected and time.monotonic() < expiry)
+
+    def _config(self, instance, args):
+        # Core pushes this both on save and before start/pause/resume. Only a
+        # start can consume a confirmation. Config must never prevent a pause.
+        dry, confirm, code = args.get("dry_run", True), args.get("confirm", False), args.get("confirmation_id", "")
+        self.settings[instance] = None
+        if type(dry) is not bool or type(confirm) is not bool or not isinstance(code, str):
+            return {"state": "error", "message": "请使用布尔值 dry_run、confirm 和文本确认编号"}
+        self.settings[instance] = dry, confirm, code
+        valid = not dry and confirm and self._confirmed(instance, code)
+        return {"state": "configured", "dry_run": dry, "confirm": confirm, "confirmation_valid": valid,
+                "message": "仅保存下次启动设置，不改变本次运行状态"}
 
     def _request(self, action, **payload):
         try:
-            self.vendor = self.link.request("servo", (self.token, action, payload), .3)
+            options = {"cancelled": self.gate.cancelled} if action == "frame" else {}
+            self.vendor = self.link.request("servo", (self.token, action, payload), IPC_TIMEOUT, **options)
         except Exception as exc:
             self.vendor = {"state": "unknown", "message": f"厂家通信异常 {exc}"}
         if self.vendor.get("ok") is not True:
             self.state = "error"
+            if self.gate:
+                with self.gate.condition:
+                    self.gate.rebase()
+                    self.gate.pending = None
+                    self.gate.condition.notify()
             return False
         return True
 
     def _receive(self, gate, data):
-        with self.lock:
-            if self.gate is not gate or self.state != "running":
+        # The Core executor never takes the IPC/dispatch lock. At most one
+        # packet can wait while the vendor is busy. Preserve pending brakes.
+        with gate.condition:
+            if gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
                 return
             try:
                 if len(data) > 8192:
                     raise ValueError("速度帧过大")
-                deadline = gate.submit(json.loads(data))
+                message = json.loads(data)
+                if not self.token:
+                    gate.submit(message)
+                    return
+                gate.enqueue(message)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 gate.last = {"verdict": "rejected", "reason": str(exc)}
                 return
-            if self.token and deadline is not None:
-                if not self._request("frame", values=gate.values, expires=deadline,
-                                     source=gate.last["source"], seq=gate.last["seq"]):
-                    gate.rebase()
-                elif self.vendor["state"] == "priming":
-                    gate.rebase()
+
+    def _forward(self, gate):
+        while True:
+            with gate.condition:
+                while self.gate is gate and self.state == "running" and gate.pending is None:
+                    gate.condition.wait()
+                if self.gate is not gate or self.state != "running":
+                    return
+            with self.lock:
+                if gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
+                    return
+                with gate.condition:
+                    message, gate.pending = gate.pending, None
+                    # Recheck sequence, remaining TTL and observation age at
+                    # dequeue. Superseded frames never advance the slew baseline.
+                    deadline = gate.submit(message)
+                    if deadline is None:
+                        continue
+                    values = gate.values
+                if not self._request("frame", values=values, expires=deadline,
+                                     source=message["source"], seq=message["seq"]):
+                    return
+                if self.vendor.get("state") == "priming":
+                    with gate.condition:
+                        gate.rebase()
 
     def _subscribe(self, topic, gate):
         from rclpy.clock import Clock, ClockType
@@ -202,7 +324,7 @@ class LocoServoCard:
                                      QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
             def tick():
-                with self.lock:
+                with gate.condition:
                     if self.gate is gate:
                         gate.tick()
 
@@ -213,14 +335,29 @@ class LocoServoCard:
             node.destroy_node()
             raise
 
+    def _cancel_frames(self):
+        # A pause can arrive while a frame is waiting for the shared vendor
+        # pipe. Invalidate it before waiting for the dispatch lock.
+        gate = self.gate
+        if gate:
+            gate.cancelled.set()
+
     def _close(self, state):
-        self.gate = None
+        self.confirmations.clear()
+        self.settings.clear()
+        if self.gate:
+            gate = self.gate
+            with gate.condition:
+                self.gate = gate.pending = None
+                gate.condition.notify()
         if self.token:
             if self._request("close"):
                 if self.vendor.get("state") == "stopping":
                     self.after_stop, state = state, "stopping"
-                else:
+                elif self.vendor.get("state") == "idle":
                     self.token = None
+                else:
+                    state = "error"
             else:
                 state = "error"
         if self.node:
@@ -233,16 +370,23 @@ class LocoServoCard:
         return self._status()
 
     def dispatch(self, action, args):
+        if action in ("pause", "stop"):
+            self._cancel_frames()
         with self.lock:
+            instance = args.get("instance_id", "")
+            if action in ("pause", "stop"):
+                return self._close("paused" if action == "pause" and self.topic else "idle")
+            if not isinstance(instance, str):
+                return {"state": "error", "message": "实例编号无效"}
+            if action == "config":
+                return self._config(instance, args)
             if action in ("info", self.PREFIX):
                 if self.token:
                     if self._request("info") and self.state == "stopping" and self.vendor.get("state") == "idle":
                         self.token, self.state = None, self.after_stop
                         if self.state == "idle":
                             self.topic = None
-                return self._status()
-            if action in ("pause", "stop"):
-                return self._close("paused" if action == "pause" and self.topic else "idle")
+                return self._status(instance)
             if action == "resume":
                 if self.state != "paused":
                     return {"state": "error", "message": "未暂停"}
@@ -250,11 +394,16 @@ class LocoServoCard:
                 args = {"input_topic": self.topic}
             elif action != "start":
                 return None
-            if self.shutdown or self.node or self.token:
+            if self.shutdown or self.gate or self.node or self.token:
                 return {"state": "error", "message": "请先停止现有会话，并核对停车状态"}
-            dry, confirm = args.get("dry_run", True), args.get("confirm", False)
-            if type(dry) is not bool or type(confirm) is not bool or (not dry and not (confirm and self.allow_live)):
-                return {"state": "error", "message": "实机需要部署授权和布尔值 dry_run=false、confirm=true"}
+            settings = self.settings.pop(instance, (True, False, "")) if action == "start" else (True, False, "")
+            dry, confirm, code = settings or (True, False, "")
+            valid = confirm and self._confirmed(instance, code)
+            self.confirmations.clear()
+            if settings is None or any(k in args for k in ("dry_run", "confirm", "confirmation_id")):
+                return {"state": "error", "message": "请通过画布实例 config 保存启动参数"}
+            if not dry and not valid:
+                return {"state": "error", "message": "实机需要部署和现场授权、confirm=true 及本卡详情中的有效确认编号"}
             if getattr(self.ros, "executor_core", None) is None or getattr(self.ros, "ctx_core", None) is None:
                 return {"state": "error", "message": "Core ROS 2 未就绪"}
             try:
@@ -271,9 +420,16 @@ class LocoServoCard:
                     if failure.get("state") != "unknown":
                         self.token = None
                     self._close("error")
-                    return {"state": "error", "message": failure.get("message", "厂家连接未就绪"),
+                    return {**self._status(), "state": "error", "message": failure.get("message", "厂家连接未就绪"),
                             "vendor": failure}
-                # Discard any preflight callback queued while the native status RPC was pending.
-                gate.ready_ms = math.ceil(time.time() * 1000)
+            # Include the entire activation millisecond in the discarded window.
+            gate.sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
             self.gate, self.topic, self.state = gate, topic, "running"
+            if self.token:
+                try:
+                    threading.Thread(target=self._forward, args=(gate,), name="q1_servo_ipc", daemon=True).start()
+                except Exception as exc:
+                    self._cancel_frames()
+                    self.topic = None
+                    return {**self._close("error"), "state": "error", "message": f"启动速度转发线程失败 {exc}"}
             return self._status()

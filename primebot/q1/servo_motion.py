@@ -3,10 +3,11 @@ import math
 import time
 
 from led import BATTERY_MAX_AGE_S, warnings_for
-from loco_servo import WATCHDOG_MS, W, X, Y, validate_values
+from loco_servo import CONTRACT, WATCHDOG_MS, W, X, Y, check_deadband
 
 SOURCE = "phanthymotus_q1_navi"
 PRIORITY = 20  # SDK secondary development range 20–39, below rc/vr/app_proxy.
+RELEASE_TIMEOUT = 3.  # As in motion.call: up to 1 s discovery and 2 s for a response.
 ZERO = (0., 0., 0.)
 # Software standstill check using relative_motion's 5 mm / 1° over 0.6 s.
 QUIET_S = .6
@@ -75,6 +76,11 @@ class NativeIO:
         if add:
             request.input_source.priority = PRIORITY
             request.input_source.timeout = WATCHDOG_MS
+        else:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0 and self.motion.source.wait_for_service(timeout_sec=min(1., remaining)),
+                    "释放输入源服务不可用")
+            deadline = min(deadline, time.monotonic() + 2.)
         self.call(self.motion.source, request, deadline)
 
     def publish(self, velocity):
@@ -179,7 +185,7 @@ class ServoMotion:
                 except Exception as exc:
                     errors.append(f"零速发布失败 {exc}")
             try:
-                self.io.register(False, time.monotonic() + .1)
+                self.io.register(False, time.monotonic() + RELEASE_TIMEOUT)
             except Exception as exc:
                 errors.append(f"释放输入源失败 {exc}")
             self.registered = self.priming = False
@@ -234,7 +240,12 @@ class ServoMotion:
 
     def frame(self, payload, deadline):
         values = payload["values"]
-        validate_values(values)
+        # This process receives only the clamped vector, not the control frame.
+        # Independently reject corrupt IPC before indexing or publishing.
+        require(isinstance(values, (list, tuple)) and len(values) == CONTRACT.dof
+                and all(type(v) in (int, float) and lo <= v <= hi
+                        for v, lo, hi in zip(values, CONTRACT.lower, CONTRACT.upper)), "厂家进程收到错误速度向量")
+        check_deadband(values)
         velocity = values[0], values[1], values[5]
         expires = payload["expires"]
         now = time.monotonic()

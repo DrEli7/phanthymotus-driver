@@ -68,6 +68,7 @@ def test_core_subscriber_and_vendor_commands():
                 state.input_source = request.input_source
             else:
                 assert request.action.value == McInputAction.INPUTACTION_DELETE
+                time.sleep(.18)  # A successful release can take more than 100 ms.
                 state.input_source.name = ""
         return response
 
@@ -76,9 +77,11 @@ def test_core_subscriber_and_vendor_commands():
     robot.create_subscription(McLocomotionVelocity, topic, lambda msg: records.append(
         (msg.source, msg.forward_velocity, msg.lateral_velocity, msg.angular_velocity)), 10)
     pub = navi.create_publisher(String, "/q1_test/cmd", 10)
+    navi.create_publisher(Odometry, "/camera_rgb/depth", 10)
 
-    def request(kind, packet, timeout):
+    def request(kind, packet, timeout, cancelled=None):
         assert kind == "servo"
+        assert not cancelled or not cancelled.is_set()
         stamp = robot.get_clock().now().to_msg()
         odom.header.stamp = state.header.stamp = battery.header.stamp = stamp
         controller.observe(state)
@@ -92,9 +95,13 @@ def test_core_subscriber_and_vendor_commands():
     try:
         wait_until(lambda: all(s.service_is_ready() for s in (controller.mode, controller.source, engine.io.current))
                    and controller.publisher.get_subscription_count())
-        result = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/q1_test/cmd",
-                                               "dry_run": False, "confirm": True})
-        assert result["state"] == "running", result
+        call = lambda action, **args: bundle.dispatch("loco_servo", dict(action=action, instance_id="q1", **args))
+        bad = call("start", input_topic="/camera_rgb/depth")
+        assert bad["state"] == "error" and "String" in bad["message"]
+        code = call("info")["confirmation_id"]
+        assert call("config", dry_run=False, confirm=True, confirmation_id=code)["confirmation_valid"]
+        result = call("start", input_topic="/q1_test/cmd")
+        assert result["state"] == "running", (result.get("message"), result.get("vendor"))
         wait_until(pub.get_subscription_count)
         for seq, (vx, wz) in enumerate(((.2, .2), (.2, -.2), (0., -.2), (0., 0.)), 1):
             time.sleep(.06)
@@ -106,6 +113,9 @@ def test_core_subscriber_and_vendor_commands():
             wait_until(lambda: len(records) >= seq)
         assert records == [(SOURCE, 0., 0., 0.), (SOURCE, .2, 0., -.2),
                            (SOURCE, 0., 0., -.2), (SOURCE, 0., 0., 0.)]
+        result = call("stop")
+        assert result["state"] == "stopping" and result["dry_run"] and result["live_session_reserved"]
+        assert not result["vendor"]["stop_fault"] and state.input_source.name == ""
     finally:
         bundle.stop_all()
         controller.close()
