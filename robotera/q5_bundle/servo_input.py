@@ -7,6 +7,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+MAX_PACKET = 65536
+
+
+def _forward(channel, node, topic, msg):
+    if node.count_publishers(topic) != 1:
+        raise RuntimeError("Navi 速度话题来源冲突或不可用")
+    data = msg.data.encode()
+    if not 0 < len(data) <= MAX_PACKET:
+        raise ValueError("Navi 指令长度无效")
+    channel.sendall(data)
+
+
+def _handshake(sock):
+    sock.settimeout(4.)
+    if sock.recv(16) != b"ready":
+        raise RuntimeError("Navi 订阅进程未就绪")
+    sock.settimeout(.02)
+
 
 class Input:
     """One socket per subscription. An old callback cannot reach a new session."""
@@ -22,20 +40,17 @@ class Input:
                 self.proc = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), str(child.fileno()), topic],
                     pass_fds=(child.fileno(),), env=env)
-            self.sock.settimeout(4.)
-            if self.sock.recv(16) != b"ready":
-                raise RuntimeError("Navi 订阅进程未就绪")
-            self.sock.settimeout(.02)
+            _handshake(self.sock)
         except Exception:
             self.close()
             raise
 
     def read(self):
         try:
-            data = self.sock.recv(65537)
+            data = self.sock.recv(MAX_PACKET + 1)
         except socket.timeout:
             return None
-        if not data or len(data) > 65536:
+        if not data or len(data) > MAX_PACKET:
             raise RuntimeError("Navi 接收中断或指令过大")
         return data
 
@@ -51,6 +66,8 @@ class Input:
 
 
 def receive(fd, topic):
+    from common import logsafe
+    logsafe.install(check_fd=False)
     from fastdds_transport import configure_fastdds_transport
     configure_fastdds_transport()
     import rclpy
@@ -63,12 +80,7 @@ def receive(fd, topic):
         node = rclpy.create_node("q5_navi_input")
         try:
             def forward(msg):
-                if node.count_publishers(topic) != 1:
-                    raise RuntimeError("Navi 速度话题来源冲突或不可用")
-                data = msg.data.encode()
-                if not 0 < len(data) <= 65536:
-                    raise ValueError("Navi 指令长度无效")
-                channel.sendall(data)
+                _forward(channel, node, topic, msg)
 
             node.create_subscription(String, topic, forward, QoSProfile(
                 depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))

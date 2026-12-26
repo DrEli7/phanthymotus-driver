@@ -9,14 +9,14 @@ import re
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 from base_drive import TOPIC as OUTPUT
 import servo_guard as guard
 from servo_input import Input
 
 CARD = "loco_servo"
 ZERO = (0.,) * 6
-WATCHDOG_MS = 300
+PERIOD_MS = 100  # Q5 publisher and Navi are both configured at 10 Hz.
 DEFAULT_TOPIC = "/actucore/navi/cmd"
 
 
@@ -49,6 +49,7 @@ class Plugin:
         self.allow_live = config.get("allow_live") is True and config.get("enabled") is True
         self.calibration = config.get("calibration", {})
         self.dry = True
+        self.config_error = ""
         self.rotate = False
         self.state = "idle"
         self.topic = ""
@@ -60,7 +61,7 @@ class Plugin:
         self.braked_ms = None
         self.feedback = {}
         self.last = None
-        self.written = self.simulated = self.refused = 0
+        self.written = self.simulated = self.refused = self.dropped = 0
         self.bind(None, None, None)
 
     def bind(self, base, odom, teleop):
@@ -76,9 +77,13 @@ class Plugin:
                 self.vx, self.wz = min(self.vx, vx), min(self.wz, wz)
         if not (base and odom and teleop):
             self.blocker = "实发需要 base_drive、odom 和 teleop_state"
-        if os.environ.get("ROS_DOMAIN_ID", "211") != "211":
+        if os.environ.get("ROS_DOMAIN_ID") != "211":
             self.blocker = "底盘反馈和发布须同在 Q5 域 211"
         self.calibration_error = guard.calibration_problem(self.calibration, self.vx, self.wz)
+        self.watchdog_ms = (guard.WATCHDOG_CAP_MS if self.calibration_error
+                            else self.calibration["watchdog_ms"])
+        self.max_obs_age_ms = (guard.AGE_CAP_MS if self.calibration_error
+                               else self.calibration["max_obs_age_ms"])
         self.blocker = self.blocker or self.calibration_error
         if not self.allow_live:
             self.blocker = "部署配置仅允许空跑"
@@ -100,12 +105,12 @@ class Plugin:
                 {"name": "base_linear", "offset": 0, "count": 3, "resource": "base", "unit": "m/s"},
                 {"name": "base_angular", "offset": 3, "count": 3, "resource": "base", "unit": "rad/s"},
             ],
-            "rate": {"max_hz": 10, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
-                     "max_obs_age_ms": guard.MAX_AGE_MS, "max_command_ttl_ms": WATCHDOG_MS},
+            "rate": {"max_hz": 10, "expected_hz": 10, "watchdog_ms": self.watchdog_ms,
+                     "max_obs_age_ms": self.max_obs_age_ms, "max_command_ttl_ms": self.watchdog_ms},
             "force_torque": None, "dry_run": self.dry, "rotate_only": self.rotate,
         }
         if not self.calibration_error:
-            interface["footprint"] = {"shape": "box", "source": "measured",
+            interface["footprint"] = {"shape": "box", "source": "operator-declared",
                                       "half_width": c["half_width_m"], "half_length": c["half_length_m"],
                                       "turn_radius_m": math.hypot(c["half_width_m"], c["half_length_m"])}
         return interface
@@ -119,8 +124,14 @@ class Plugin:
                               "desc": "Navi 差速底盘速度"}],
                 "control_interface": self.interface(),
                 "inputSchema": {"type": "object", "required": ["action"],
-                    "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info"]},
-                                   "input_topic": {"type": "string"}},
+                    "properties": {"action": {"type": "string",
+                                              "enum": ["start", "pause", "resume", "stop", "info", "config"]},
+                                   "input_topic": {"type": "string"},
+                                   "input_topics": {"type": "array", "items": {"type": "string"},
+                                                    "minItems": 1, "maxItems": 1},
+                                   "dry_run": {"type": "boolean"}, "rotate_only": {"type": "boolean"}},
+                    # Core turns each listed action into a model tool. Only
+                    # the Canvas wiring and config flow should start motion.
                     "x-action-params": {"pause": {"params": [], "description": "暂停并请求底盘停车"},
                                         "info": {"params": [], "description": "查看伺服及反馈状态"}},
                     "x-hooks": {"on_interrupt_motion": {"action": "pause"},
@@ -147,9 +158,11 @@ class Plugin:
                         "topic_in": ([{"topic": self.topic, "format": "control/velocity"}]
                                      if self.topic else []),
                         "reason": self.reason, "live_blocker": self.blocker, "fault": self.fault,
+                        "config_error": self.config_error,
                         "calibration_error": self.calibration_error, "dry_run": self.dry,
                         "last": copy.deepcopy(self.last), "last_feedback": copy.deepcopy(self.feedback),
-                        "simulated": self.simulated, "refused": self.refused, "published": self.written,
+                        "simulated": self.simulated, "refused": self.refused, "dropped": self.dropped,
+                        "published": self.written,
                         "stats": self.sink.stats() if self.sink else {},
                         "awaiting_stop_feedback": self.braked_ms is not None}
             if action in ("stop", "pause"):
@@ -158,12 +171,13 @@ class Plugin:
                 return _error(self.fault)
             if action == "config":
                 config = args.get("config", args)
-                if (not isinstance(config, dict) or set(config) - {"dry_run", "rotate_only"}
+                if (("config" in args and len(args) != 1) or not isinstance(config, dict)
+                        or set(config) - {"dry_run", "rotate_only"}
                         or any(type(value) is not bool for value in config.values())):
-                    return _error("只允许设置布尔值 dry_run 和 rotate_only")
+                    return self._invalid_config("只允许设置布尔值 dry_run 和 rotate_only")
                 dry, rotate = config.get("dry_run", self.dry), config.get("rotate_only", self.rotate)
                 if not dry and self.blocker:
-                    return _error(self.blocker)
+                    return self._invalid_config(self.blocker)
                 if (self.dry, self.rotate) != (dry, rotate) and self.state != "idle":
                     if not dry or rotate != self.rotate:
                         return _error("请先停止伺服再修改配置")
@@ -171,22 +185,42 @@ class Plugin:
                     if result.get("state") != "idle":
                         return result
                 self.dry, self.rotate = dry, rotate
+                self.config_error = ""
                 return {"ok": True, "state": self.state, "dry_run": dry, "rotate_only": rotate,
                         "control_interface": self.interface()}
             if action == "start":
+                if self.config_error:
+                    return _error(self.config_error)
                 try:
+                    if set(args) - {"input_topics", "input_topic", "instance_id"}:
+                        raise ValueError("start 只接受话题接线，参数请在停止后通过 config 设置")
                     topic = _topic(args)
                 except ValueError as exc:
+                    if self.state == "idle":
+                        self.dry = True
                     return _error(str(exc))
                 if self.state != "idle":
                     return ({"state": self.state, "input": self.topic} if topic == self.topic
                             else _error("先停止当前话题"))
-                return self._open(topic)
+                result = self._open(topic)
+                if result["state"] == "error":
+                    self.dry = True
+                return result
             if action == "resume":
                 if self.state != "paused":
                     return _error("只有暂停状态可恢复")
+                if set(args) - {"instance_id"}:
+                    return _error("resume 不接受修改接线或配置")
                 return self._open(self.topic)
             return None
+
+    def _invalid_config(self, reason):
+        # Core can still send start after receiving an ordinary ok=false.
+        # Never reuse earlier live settings after a rejected config.
+        if self.state == "idle":
+            self.config_error = reason
+            self.dry = True
+        return _error(reason)
 
     def _check(self):
         if self.blocker:
@@ -217,13 +251,22 @@ class Plugin:
                 if problem:
                     channel.close()
                     return _error(problem)
-                self.base.servo_owner = self
-            self.sink = ControlSink(parse_descriptor(self.interface()), lambda *_: None,
-                                    clock=_ms, wall_clock=_wall, min_stamp_ms=_wall() + 1,
-                                    hold_on_command_expiry=True, max_ttl_ms=WATCHDOG_MS,
-                                    require_observation=True, require_live_lease=True, future_tolerance_ms=0)
+                if not self.base.claim_servo(self):
+                    channel.close()
+                    return _error("无法取得底盘控制权")
+            if self.state == "paused" and self.sink is not None:
+                # A pause retires the receiver, not the source's sequence.
+                self.sink.rearm(min_stamp_ms=_wall() + 1)
+            else:
+                self.last_accepted = None
+                self.sink = ControlSink(parse_descriptor(self.interface()), lambda *_: None,
+                                        clock=_ms, wall_clock=_wall, min_stamp_ms=_wall() + 1,
+                                        hold_on_command_expiry=True, max_ttl_ms=self.watchdog_ms,
+                                        require_observation=True, require_live_lease=True,
+                                        reject_raw_bounds=True, future_tolerance_ms=0)
             self.sink.rebase(ZERO)
             self.last_step = None
+            self.last_velocity = (0., 0.)
             self.receiver = channel
             self.state, self.topic, self.reason = "running", topic, ""
             threading.Thread(target=self._read, args=(channel,), name="q5_navi", daemon=True).start()
@@ -231,7 +274,7 @@ class Plugin:
             if channel:
                 channel.close()
             if self.base and self.base.servo_owner is self:
-                self.base.servo_owner = None
+                self.base.release_servo(self)
             self.state, self.receiver = "idle", None
             return _error(f"无法建立伺服订阅，{exc}")
         return {"state": self.state, "input": topic, "dry_run": self.dry,
@@ -257,6 +300,7 @@ class Plugin:
         if self.sink:
             self.sink.rebase(ZERO)
         self.last_step = None
+        self.last_velocity = (0., 0.)
         if not self.moving:
             return
         try:
@@ -291,10 +335,11 @@ class Plugin:
                     problem = str(exc)
                 if problem:
                     return _error(f"已请求零速，尚未确认释放底盘，{problem}")
-            self.base.servo_owner = None
+            self.base.release_servo(self)
         if stop:
             self.state, self.topic = "idle", ""
             self.dry = True
+            self.config_error = ""
             self.sink = None
         return {"ok": True, "state": self.state}
 
@@ -308,7 +353,17 @@ class Plugin:
         else:
             self._brake()
 
+    def _drop(self, reason):
+        self.refused += 1
+        self.dropped += 1
+        self.reason = reason
+        self.last["verdict"] = "dropped"
+
     def _tick(self):
+        if not self.moving and self.last_step is None:
+            # No output is pending after a confirmed zero or a pause. A
+            # rearmed sink keeps its old counters until a new frame arrives.
+            return
         if self.sink.tick() is not None:
             self._reject("输入断流或超过有效期")
         elif self.moving:
@@ -339,15 +394,27 @@ class Plugin:
         stamp, obs = msg.get("stamp_ms"), msg.get("obs_stamp_ms")
         if guard.finite(stamp) and guard.finite(obs) and obs > stamp:
             return self._reject("观测时间晚于指令时间")
-        values = msg.get("values")
-        if (not isinstance(values, list) or len(values) != 6 or
-                any(not guard.finite(v) or abs(v) > bound
-                    for v, bound in zip(values, self.interface()["limits"]["upper"]))):
-            return self._reject("原始速度缺失、无效或越界，仅允许 vx、wz")
-        result = self.sink.submit(msg)
+        # Reject bad data even in a burst. Dropping *after* submit would
+        # consume a sequence, advance the ramp and renew the previous lease.
+        now = _ms()
+        packet = msg
+        if self.last_step is not None and now < self.last_step + PERIOD_MS * 3 // 4:
+            failure = self.sink.validate(msg, record_rejection=True)
+            if failure:
+                return self._not_applied(msg, failure)
+            request = (0. if self.rotate else msg["values"][0], msg["values"][5])
+            if any(request):
+                if not any(old and not new for old, new in zip(self.last_velocity, request)):
+                    return self._drop("速度帧过密，未续期")
+                # A cancelled axis must reach zero immediately. An early
+                # cancellation cannot authorize motion on the other axis.
+                packet = dict(msg, values=list(ZERO))
+                self.last["early_stop"] = True
+        result = self.sink.submit(packet)
         self.last["sink_verdict"] = result.verdict.value
         if not result.applied:
-            return self._reject(result.reason)
+            return self._not_applied(msg, result)
+        self.last_accepted = msg
         vx, wz = result.values[0], result.values[5]
         if self.rotate:
             vx = 0.
@@ -364,11 +431,10 @@ class Plugin:
                 self.last["verdict"] = ("simulated" if self.dry else
                                         self.last.get("stop_write", "already_idle"))
             return
-        now = _ms()
-        # Bound repeated acceleration steps, allowing 25 ms of delivery jitter.
-        if self.last_step is not None and now < self.last_step + 75:
-            return self._reject("速度帧过密")
-        self.last_step = now if self.last_step is None else max(now, self.last_step + 100)
+        # At most one quarter-period early, keeping a 10 Hz average even
+        # under sustained bursts. Dropped frames never advance this clock.
+        self.last_step = now if self.last_step is None else max(now, self.last_step + PERIOD_MS)
+        self.last_velocity = (vx, wz)
         if self.dry:
             self.simulated += 1
             self.last["verdict"] = "simulated"
@@ -391,6 +457,16 @@ class Plugin:
         self.written += 1
         self.motion_deadline_ms = result.expires_at_ms
         self.last.update(motion_write="published", verdict="published")
+
+    def _not_applied(self, msg, result):
+        self.last["sink_verdict"] = result.verdict.value
+        if result.verdict == Verdict.DROPPED:
+            # Ordinary redelivery or expired observation. Reuse of a live
+            # sequence with changed contents is a conflicting command.
+            if (not self.last_accepted or msg["seq"] != self.last_accepted["seq"]
+                    or msg == self.last_accepted):
+                return self._drop(result.reason)
+        self._reject(result.reason)
 
 
 def make_plugin(plugin_config, namespace, executor, client):

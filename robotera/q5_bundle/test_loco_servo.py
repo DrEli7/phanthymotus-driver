@@ -1,6 +1,8 @@
 """Offline contract, guard and transport checks. No ROS discovery or hardware."""
 import json
 import math
+import queue
+import socket
 from pathlib import Path
 import sys
 import time
@@ -14,8 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import base_drive
 import loco_servo as servo
 import main
+import odom
 import q5_sdk_client
 import servo_guard as guard
+import servo_input
+import teleop_state
 from joint_limits import JOINT_LIMITS
 
 
@@ -23,6 +28,7 @@ from joint_limits import JOINT_LIMITS
 def calibration():
     return {"half_width_m": .45, "half_length_m": .47, "teleop_idle": "sim_idle",
             "controller_node": "/sim_controller",
+            "watchdog_ms": 300, "max_obs_age_ms": 500, "max_feedback_age_ms": 500,
             "step_vx_mps": .03, "step_wz_radps": .05, "still_vx_mps": .01,
             "still_vy_mps": .01, "still_wz_radps": .01,
             "pose_rad": {key: [max(lo, -.1), min(hi, .1)]
@@ -33,7 +39,7 @@ def odometry(now):
     return NS(header=NS(frame_id="odom", stamp=NS(sec=now // 1000, nanosec=(now % 1000) * 1000000)),
               pose=NS(pose=NS(position=NS(x=0., y=0., z=0.), orientation=NS(x=0.,y=0.,z=0.,w=1.))),
               child_frame_id="base_link", twist=NS(twist=NS(
-                  linear=NS(x=0., y=0.), angular=NS(z=0.))))
+                  linear=NS(x=0., y=0., z=0.), angular=NS(x=0., y=0., z=0.))))
 
 
 def message(now, seq=1, vx=.2, wz=.3, **kw):
@@ -61,8 +67,11 @@ def rig(monkeypatch):
     client.sensor_snapshot.side_effect = {"robot_status": bus.fsm, "battery": bus.battery}.get
     bus.pose = {name: 0. for name in guard.POSE}
     client.snapshot.return_value = dict(shared, position_unit="rad", joints=bus.pose)
-    bus.odom = NS(servo_sample=(odometry(bus.time), time.monotonic()))
-    bus.teleop = NS(servo_sample=(NS(data="sim_idle"), time.monotonic()))
+    bus.odom = odom.Plugin({}, "test", None, client)
+    bus.sample = odometry(bus.time)
+    bus.odom._on_msg(bus.sample)
+    bus.teleop = teleop_state.Plugin({}, "test", None, client)
+    bus.teleop._on_msg(NS(data="sim_idle"))
     base = bus.base = base_drive.Plugin({}, "test", None, client)
     base._driver = Mock()
     base._driver.get_status.return_value = dict(subproc_alive=True, publisher_ready=True)
@@ -139,7 +148,7 @@ def test_step_cancel_each_axis_expiry_and_new_session(rig):
     assert p.dispatch("pause", {})["state"] == "error"  # only pre-brake feedback
     assert rig.base.servo_owner is p
     rig.client.snapshot.return_value.update(received_at_ms=rig.time, message_timestamp_ms=rig.time)
-    rig.odom.servo_sample = odometry(rig.time), time.monotonic()
+    rig.odom._on_msg(odometry(rig.time))
     assert p.dispatch("pause", {})["state"] == "paused"
     assert rig.base.servo_owner is None
     assert p.dispatch("resume", {})["state"] == "running"
@@ -149,6 +158,8 @@ def test_step_cancel_each_axis_expiry_and_new_session(rig):
     p._accept(message(rig.time - 5))
     assert len(rig.writes) == 5
     p._accept(message(rig.time))
+    assert len(rig.writes) == 5 and "seq" in p.reason
+    p._accept(message(rig.time, seq=6))
     assert rig.writes[-1][:2] == (.03, .05)
     rig.time += 200
     p._tick()
@@ -248,9 +259,9 @@ def test_zero_failure_only_one_request_and_no_false_applied(rig, next_ack):
     ("estop", "FSM"), ("battery", "电池"), ("joint", "姿态"),
     ("lifecycle", "motion_manager"), ("teleop", "遥操作"), ("subscriber", "底盘控制器")])
 def test_guard_denies_unknown_and_unsafe(rig, case, reason):
-    msg = rig.odom.servo_sample[0]
+    msg = rig.sample
     if case == "absent":
-        rig.odom.servo_sample = None
+        rig.plugin.odom = odom.Plugin({}, "test", None, rig.client)
     elif case == "conflict":
         rig.client.servo_publishers.return_value = 2
     elif case == "nan":
@@ -280,7 +291,7 @@ def test_guard_denies_unknown_and_unsafe(rig, case, reason):
     elif case == "subscriber":
         rig.client.servo_controller.return_value = False
     else:
-        rig.teleop.servo_sample = NS(data="manual"), time.monotonic()
+        rig.teleop._on_msg(NS(data="manual"))
     p = rig.plugin
     assert p.dispatch("config", {"dry_run": False})["ok"]
     result = p.dispatch("start", {"input_topic": "/one"})
@@ -301,7 +312,8 @@ def test_loss_while_moving_and_no_bypass(rig):
 
 
 @pytest.mark.parametrize("key", ["half_length_m", "half_width_m", "teleop_idle", "pose_rad",
-                                 "step_vx_mps", "still_vy_mps"])
+                                 "step_vx_mps", "still_vy_mps", "watchdog_ms",
+                                 "max_obs_age_ms", "max_feedback_age_ms"])
 def test_missing_calibration_blocks_live(rig, key):
     c = calibration()
     del c[key]
@@ -360,6 +372,23 @@ def test_old_acknowledgement_does_not_clear_new_error():
     assert [call.args[0]["token"] for call in driver._cmd_q.put_nowait.call_args_list] == [1, 2]
 
 
+def test_full_ack_queue_brakes_before_deadline_without_discarding_receipts(monkeypatch):
+    scheduler = base_drive._CommandScheduler(10, 3)
+    acks = queue.Queue(maxsize=4)
+    for token in range(4):
+        assert base_drive._ack_servo(acks, token, True, scheduler)
+    publish = Mock()
+    cmd = dict(vx=.1, wz=-.1, deadline=1.3, send_before=1.1)
+    assert base_drive._servo_write(cmd, scheduler, publish, True, 1.)
+    publish.assert_called_once_with(.1, -.1)
+    monkeypatch.setattr(base_drive.time, "monotonic", lambda: 1.)
+    assert not base_drive._ack_servo(acks, 4, True, scheduler)
+    assert scheduler.next_output(1.) == (0., 0.)
+    assert scheduler.next_output(1.11) == (0., 0.)
+    assert scheduler.next_output(1.22) == (0., 0.)
+    assert [acks.get_nowait() for _ in range(4)] == [(i, True) for i in range(4)]
+
+
 def test_observation_lease_survives_queue_and_fences_old_session(rig):
     p = start(rig)
     p._accept(message(rig.time, obs_stamp_ms=rig.time - 450))
@@ -415,7 +444,7 @@ def test_angular_units_and_single_binding_lifecycle(rig):
     rig.time += 100
     p._accept(message(rig.time, seq=2, vx=0., wz=0.))
     rig.time += 100
-    rig.odom.servo_sample = odometry(rig.time), time.monotonic()
+    rig.odom._on_msg(odometry(rig.time))
     assert p.stop()["ok"]
     assert p.dispatch("info", {})["topic_in"] == []
 
@@ -450,3 +479,216 @@ def test_publisher_queue_cannot_renew_an_expired_command(monkeypatch):
     publish = Mock()
     assert not base_drive._servo_write(cmd, base_drive._CommandScheduler(10, 3), publish, True, 10.05)
     publish.assert_called_once_with(0., 0.)
+
+
+def test_paused_source_cannot_replay_seq_even_with_new_time(rig):
+    p = start(rig)
+    p._accept(message(rig.time, seq=7, vx=0., wz=0.))
+    assert p.dispatch("pause", {})["state"] == "paused"
+    rig.time += 1
+    assert p.dispatch("resume", {})["state"] == "running"
+    rig.time += 1
+    p._accept(message(rig.time, seq=7))
+    assert not rig.writes and p.last["sink_verdict"] == "dropped"
+    p._accept(message(rig.time, seq=8))
+    assert rig.writes[-1][:2] == (.03, .05)
+
+
+def test_restart_ignores_earlier_session_and_requires_live_opt_in(rig):
+    p = start(rig)
+    before = rig.time
+    old = p.receiver
+    assert p.stop()["ok"] and p.dry
+    rig.time += 5
+    start(rig)
+    old.read.return_value = json.dumps(message(rig.time, seq=99))
+    p._read(old)
+    p._accept(message(before, seq=1))
+    assert not rig.writes and "predates" in p.reason
+    p._accept(message(rig.time, seq=1))
+    assert rig.writes[-1][:2] == (.03, .05)
+
+
+@pytest.mark.parametrize("remaining,delay", [(1, 1), (2, 3)])
+def test_short_lease_expires_during_feedback_without_output(rig, remaining, delay):
+    p = start(rig)
+    def delayed():
+        rig.time += delay
+        return ""
+    p._check = delayed
+    p._accept(message(rig.time, ttl_ms=remaining))
+    assert p.state == "paused" and not rig.writes
+    assert p.last["verdict"] == "rejected" and "已过期" in p.reason
+
+
+@pytest.mark.parametrize("axis,invalid", [(0, .5001), (5, -math.pi / 4 - .0001), (1, 1e-10)])
+def test_shared_raw_limits_reject_before_clamping_or_claiming_sequence(rig, axis, invalid):
+    p = start(rig)
+    raw = message(rig.time)
+    raw["values"][axis] = invalid
+    p._accept(raw)
+    assert p.last["sink_verdict"] == "rejected"
+    assert p.sink.stats()["holder"] is None and not rig.writes
+    p._accept(message(rig.time))
+    assert rig.writes[-1][:2] == (.03, .05)
+
+
+def test_control_claim_and_release_only_by_owner(rig):
+    base, p = rig.base, rig.plugin
+    assert not base.claim_servo(None)
+    assert not base.write_servo(None, .1, 0., 10.)
+    base._active_action = {"action_id": "busy"}
+    assert not base.claim_servo(p)
+    base._active_action = None
+    assert base.claim_servo(p)
+    assert not base.claim_servo(object()) and not base.release_servo(object())
+    assert not base.write_servo(object(), .1, 0., 10.)
+    assert not base.write_servo(p, math.nan, 0., 10.)
+    assert base.release_servo(p) and not base.write_servo(p, .1, 0., 10.)
+    assert not rig.writes
+
+
+@pytest.mark.parametrize("field,bad", [("watchdog_ms", 301), ("watchdog_ms", True),
+                                       ("max_obs_age_ms", 501), ("max_obs_age_ms", 0),
+                                       ("max_feedback_age_ms", 501), ("max_feedback_age_ms", 1.2)])
+def test_invalid_commissioned_periods_only_allow_dry_run(rig, field, bad):
+    p = rig.plugin
+    p.calibration[field] = bad
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert field in p.blocker
+    assert not p.dispatch("config", {"dry_run": False})["ok"]
+    assert not p.dispatch("start", {"input_topic": "/one"})["ok"]
+    assert p.dispatch("config", {"dry_run": True})["ok"]
+    assert p.dispatch("start", {"input_topic": "/one"})["dry_run"]
+    assert not rig.writes
+
+
+def test_commissioned_periods_bound_observation_and_feedback(rig):
+    p = rig.plugin
+    p.calibration.update(watchdog_ms=155, max_obs_age_ms=170, max_feedback_age_ms=101)
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert p.interface()["rate"] == dict(max_hz=10, expected_hz=10, watchdog_ms=155,
+                                         max_command_ttl_ms=155, max_obs_age_ms=170)
+    start(rig)
+    p._accept(message(rig.time, ttl_ms=156))
+    assert not rig.writes and "exceeds" in p.reason
+    p._accept(message(rig.time, ttl_ms=155, obs_stamp_ms=rig.time - 60))
+    assert rig.writes[-1][2] == (rig.time + 110) / 1000
+    rig.time += 100
+    p._tick()
+    assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
+    assert p.feedback["axes"]["vx"]["status"] == "stale"
+
+
+@pytest.mark.parametrize("domain", [None, "42"])
+def test_unknown_feedback_domain_forbids_live(rig, monkeypatch, domain):
+    if domain is None:
+        monkeypatch.delenv("ROS_DOMAIN_ID")
+    else:
+        monkeypatch.setenv("ROS_DOMAIN_ID", domain)
+    rig.plugin.bind(rig.base, rig.odom, rig.teleop)
+    assert "211" in rig.plugin.blocker
+    assert not rig.plugin.dispatch("config", {"dry_run": False})["ok"]
+    assert not rig.writes
+
+
+def test_core_arguments_and_invalid_config_cannot_reuse_live_mode(rig):
+    p = rig.plugin
+    schema = p.get_tool()["inputSchema"]
+    assert "config" in schema["properties"]["action"]["enum"]
+    assert set(schema["x-action-params"]) == {"pause", "info"}
+    args = {"instance_id": "test", "input_topic": "/one"}
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    assert not p.dispatch("config", {"config": {"dry_run": False}, "allow_live": True})["ok"]
+    assert not p.dispatch("start", args)["ok"] and p.dry
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    assert not p.dispatch("start", dict(args, dry_run=True))["ok"]
+    assert p.dispatch("start", args)["dry_run"]
+    assert not rig.writes and rig.base.servo_owner is None
+
+
+@pytest.mark.parametrize("kind", ["early", "duplicate", "out_of_order", "stale_observation"])
+def test_routine_drop_leaves_motion_and_original_lease_intact(rig, kind):
+    p = start(rig)
+    msg = message(rig.time, seq=2)
+    p._accept(msg)
+    deadline, step = p.motion_deadline_ms, p.last_step
+    rig.time += 25 if kind == "early" else 100
+    replay = {"early": message(rig.time, seq=3), "duplicate": dict(msg),
+              "out_of_order": message(rig.time, seq=1),
+              "stale_observation": message(rig.time, seq=3, obs_stamp_ms=rig.time - 501)}[kind]
+    p._accept(replay)
+    assert p.state == "running" and p.last["verdict"] == "dropped"
+    assert p.motion_deadline_ms == deadline and p.last_step == step
+    rig.time = deadline - 1
+    p._tick()
+    assert len(rig.writes) == 1
+    rig.time += 1
+    p._tick()
+    assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
+
+
+def test_burst_never_accumulates_steps_or_hides_invalid_raw_value(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    for seq in range(2, 5):
+        rig.time += 20
+        p._accept(message(rig.time, seq=seq))
+    assert p.dropped == 3 and len(rig.writes) == 1
+    rig.time += 40
+    p._accept(message(rig.time, seq=5))
+    assert rig.writes[-1][:2] == (.06, .1)
+    rig.time += 20
+    p._accept(message(rig.time, seq=6, vx=.6))
+    assert rig.writes[-1][:2] == (0., 0.) and p.state == "paused"
+
+
+@pytest.mark.parametrize("vx,wz", [(0., 0.), (.1, 0.), (0., -.1)])
+def test_early_axis_cancellation_never_renews_motion(rig, vx, wz):
+    p = start(rig)
+    p._accept(message(rig.time))
+    rig.time += 15
+    p._accept(message(rig.time, seq=2, vx=vx, wz=wz))
+    assert rig.writes[-1][:2] == (0., 0.) and p.motion_deadline_ms is None
+    assert p.state == "running" and p.braked_ms == rig.time
+
+
+def test_input_handshake_and_payload_over_real_socket():
+    parent, child = socket.socketpair()
+    with parent, child:
+        child.sendall(b"ready")
+        servo_input._handshake(parent)
+        channel = servo_input.Input.__new__(servo_input.Input)
+        channel.sock = parent
+        assert channel.read() is None
+        node = NS(count_publishers=lambda topic: int(topic == "/one"))
+        servo_input._forward(child, node, "/one", NS(data='{"seq":1}'))
+        assert channel.read() == b'{"seq":1}'
+        child.close()
+        with pytest.raises(RuntimeError, match="接收中断"):
+            channel.read()
+
+
+@pytest.mark.parametrize("reply", [b"READY", b"ready-extra", b""])
+def test_bad_child_handshake_never_succeeds(reply):
+    parent, child = socket.socketpair()
+    with parent, child:
+        child.sendall(reply)
+        child.close()
+        with pytest.raises(RuntimeError, match="未就绪"):
+            servo_input._handshake(parent)
+
+
+def test_single_source_and_utf8_packet_limit():
+    channel, node = Mock(), Mock()
+    for count in (0, 2):
+        node.count_publishers.return_value = count
+        with pytest.raises(RuntimeError, match="冲突"):
+            servo_input._forward(channel, node, "/one", NS(data="{}"))
+    node.count_publishers.return_value = 1
+    for data in ("", "x" * 65537, "速" * 21846):
+        with pytest.raises(ValueError, match="长度"):
+            servo_input._forward(channel, node, "/one", NS(data=data))
+    channel.sendall.assert_not_called()
+    servo_input._forward(channel, node, "/one", NS(data="x" * 65536))
+    channel.sendall.assert_called_once_with(b"x" * 65536)

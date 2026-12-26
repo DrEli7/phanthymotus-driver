@@ -17,7 +17,10 @@ POSE = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint") + tuple(
 ODOM = "/wr1_base_drive_controller/odom"
 AXES = ("vx", "vy", "wz")
 UNITS = ("m/s", "m/s", "rad/s")
-MAX_AGE_MS = 500
+# Software ceilings only. Three 10 Hz periods and Navi Config.max_obs_age_ms.
+# Operational limits must be supplied separately from commissioned measurements.
+WATCHDOG_CAP_MS = 300
+AGE_CAP_MS = 500
 
 
 def finite(value):
@@ -30,6 +33,10 @@ def finite(value):
 def calibration_problem(c, vx, wz):
     if not isinstance(c, dict):
         return "calibration 必须是对象"
+    for key, maximum in (("watchdog_ms", WATCHDOG_CAP_MS), ("max_obs_age_ms", AGE_CAP_MS),
+                         ("max_feedback_age_ms", AGE_CAP_MS)):
+        if type(c.get(key)) is not int or not 0 < c[key] <= maximum:
+            return f"未标定 {key}，须为 1 到 {maximum} 之间的整数毫秒"
     # These are lower bounds from the suspension and lidar origins in the
     # bundled URDF, not estimates of the footprint.
     for key, minimum in (("half_width_m", .166), ("half_length_m", .1875)):
@@ -71,8 +78,8 @@ def _fresh(snap, now_ms, limit):
                 for key in ("received_at_ms", "message_timestamp_ms")))
 
 
-def velocity_report(sample, publishers, limits, now_ms):
-    msg, arrival = sample or (None, None)
+def velocity_report(sample, publishers, limits, now_ms, max_age_ms):
+    msg, stamp_ms, arrival = sample or (None, None, None)
     recv_age = (time.monotonic() - arrival) * 1000 if arrival is not None else None
     status = "ok"
     values = [None] * 3
@@ -80,17 +87,15 @@ def velocity_report(sample, publishers, limits, now_ms):
     if msg is None or not publishers:
         status = "missing"
     else:
-        stamp = msg.header.stamp
-        twist = msg.twist.twist
-        values = [twist.linear.x, twist.linear.y, twist.angular.z]
-        if stamp.sec > 0 and 0 <= stamp.nanosec < 1_000_000_000:
-            age = now_ms - (stamp.sec * 1000 + stamp.nanosec // 1_000_000)
+        values = [msg["linear"]["x"], msg["linear"]["y"], msg["angular"]["z"]]
+        if stamp_ms is not None:
+            age = now_ms - stamp_ms
         if publishers != 1:
             status = "conflict"
-        elif (msg.child_frame_id != "base_link" or age is None or age < 0 or
+        elif (msg["child_frame_id"] != "base_link" or age is None or age < 0 or
               recv_age is None or recv_age < 0):
             status = "invalid"
-        elif not age_ok(age, MAX_AGE_MS) or not age_ok(recv_age, MAX_AGE_MS):
+        elif not age_ok(age, max_age_ms) or not age_ok(recv_age, max_age_ms):
             status = "stale"
     axes = {}
     for key, unit, value, limit in zip(AXES, UNITS, values, limits):
@@ -102,21 +107,22 @@ def velocity_report(sample, publishers, limits, now_ms):
                 verdict = "over_limit"
         axes[key] = {"value": value if finite(value) else None, "limit": limit,
                      "unit": unit, "status": verdict}
-    return {"topic": ODOM, "age_ms": age, "received_age_ms": recv_age, "axes": axes}
+    return {"topic": ODOM, "age_ms": age, "received_age_ms": recv_age,
+            "max_age_ms": max_age_ms, "axes": axes}
 
 
 def check(client, odom, teleop, c, vx, wz, moving, now_ms):
     limits = (vx if moving else c["still_vx_mps"], c["still_vy_mps"],
               wz if moving else c["still_wz_radps"])
-    sample = odom.servo_sample
-    report = velocity_report(sample, client.servo_publishers(ODOM), limits, now_ms)
+    max_age = c["max_feedback_age_ms"]
+    sample = odom.servo_feedback()
+    report = velocity_report(sample, client.servo_publishers(ODOM), limits, now_ms, max_age)
     for axis, data in report["axes"].items():
         if data["status"] != "ok":
             return f"底盘反馈 {axis} {data['status']}", report
     msg = sample[0]
-    position, q = msg.pose.pose.position, msg.pose.pose.orientation
-    if (not msg.header.frame_id or not all(map(finite, (position.x, position.y, position.z)))
-            or not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=1e-3)):
+    if (not msg["frame_id"] or not all(map(finite, msg["position"].values()))
+            or not math.isclose(math.hypot(*msg["orientation"].values()), 1., abs_tol=1e-3)):
         return "里程计位姿无效", report
     for topic in ("/teleop_state", "/battery_state", "/xbot_state", "/joint_states"):
         count = client.servo_publishers(topic)
@@ -136,12 +142,12 @@ def check(client, odom, teleop, c, vx, wz, moving, now_ms):
     if not (_fresh(battery, now_ms, 5000) and battery.get("present") is True
             and finite(level) and 30 < level <= 100 and battery.get("power_supply_status") == 2):
         return "电池状态未核实，须已放电供电且电量高于低电提醒线 30%", report
-    raw, received = teleop.servo_sample or (None, None)
-    if (raw is None or not age_ok((time.monotonic() - received) * 1000, MAX_AGE_MS)
-            or raw.data != c["teleop_idle"]):
+    state, received = teleop.servo_feedback() or (None, None)
+    if (state != c["teleop_idle"] or received is None
+            or not age_ok((time.monotonic() - received) * 1000, max_age)):
         return "遥操作未确认空闲", report
     joints = client.snapshot()
-    if not _fresh(joints, now_ms, MAX_AGE_MS) or joints.get("position_unit") != "rad":
+    if not _fresh(joints, now_ms, max_age) or joints.get("position_unit") != "rad":
         return "姿态反馈缺失、过期或单位错误", report
     for joint, (lo, hi) in c["pose_rad"].items():
         value = joints.get("joints", {}).get(joint)

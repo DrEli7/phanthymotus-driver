@@ -215,9 +215,21 @@ def _servo_write(cmd, scheduler, publish, exclusive, now):
     return allowed
 
 
+def _ack_servo(acks, token, written, scheduler):
+    """Failure to reach the waiting parent must leave a working brake."""
+    try:
+        acks.put_nowait((token, written))
+        return True
+    except (queue.Full, ValueError, OSError):
+        scheduler.accept({"kind": "stop"}, time.monotonic())
+        return False
+
+
 def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
                   frame_id: str, servo_ack):
     """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
+    from common import logsafe
+    logsafe.install(check_fd=False)
     os.environ["ROS_DOMAIN_ID"] = "211"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
     os.environ.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
@@ -284,7 +296,9 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
                 except Exception as exc:
                     scheduler.accept({"kind": "stop"}, time.monotonic())
                     node.get_logger().error(f"servo write failed: {exc}")
-                servo_ack.put_nowait((cmd["token"], written))
+                if not _ack_servo(servo_ack, cmd["token"], written, scheduler):
+                    # Run the scheduled zero before draining any more commands.
+                    break
         except queue.Empty:
             pass
         output = scheduler.next_output(time.monotonic())
@@ -324,7 +338,7 @@ class Plugin:
         )
         self._action_lock = threading.Lock()
         self.motion_lock = threading.RLock()
-        self.servo_owner = None
+        self._servo_owner = None
         self._active_action = None
 
         if min(self._max_linear, self._max_angular, self._max_duration, self._publish_rate) <= 0:
@@ -498,10 +512,33 @@ class Plugin:
         status = self._driver.get_status()
         return status["subproc_alive"] and status["publisher_ready"]
 
+    @property
+    def servo_owner(self):
+        with self.motion_lock:
+            return self._servo_owner
+
+    def claim_servo(self, owner):
+        with self.motion_lock:
+            if (owner is None or self._servo_owner is not None or self.busy()
+                    or not self.servo_available()):
+                return False
+            self._servo_owner = owner
+            return True
+
+    def release_servo(self, owner):
+        with self.motion_lock:
+            if owner is None or self._servo_owner is not owner:
+                return False
+            self._servo_owner = None
+            return True
+
     def write_servo(self, owner, vx, wz, deadline):
-        if self.servo_owner is not owner or abs(vx) > self._max_linear or abs(wz) > self._max_angular:
-            return False
-        return self._driver.servo(vx, wz, deadline)
+        with self.motion_lock:
+            if (owner is None or self._servo_owner is not owner
+                    or not math.isfinite(vx) or not math.isfinite(wz)
+                    or abs(vx) > self._max_linear or abs(wz) > self._max_angular):
+                return False
+            return self._driver.servo(vx, wz, deadline)
 
     def _finish_active(self, status: str, result: dict, action_id: str | None = None):
         with self._action_lock:
