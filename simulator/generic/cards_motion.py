@@ -337,7 +337,13 @@ class SwitchModeCard(Card):
         acp.notify(action_id, payload["status"], payload, tool=self.NAME)
 
     def _posture(self, mode: str):
-        self.world.set_mode(mode)
+        if not self.world.set_mode(mode):
+            # Repeating a mode must not preempt a velocity stream or replace
+            # the action whose completion the caller is already awaiting.
+            job = self.world.snapshot()["job"]
+            if job and job["action_id"] in self._owned and job["status"] == "running":
+                return {"state": "running", "action_id": job["action_id"], "mode": mode}
+            return {"state": "idle", "mode": mode}
         # Modelled as a rotate-free job so it takes real simulated time and shows
         # up in the barrier exactly like the real one does.
         job = self.world.submit_job("rotate_to", Pose(0.0, 0.0, self.world.snapshot()["pose"]["yaw"]),

@@ -89,15 +89,15 @@ def test_action_params_cover_every_action_in_the_enum(definition):
     if not enum:
         return
     documented = set(schema.get("x-action-params", {}))
-    if definition["name"] == "loco_servo":
-        # Core turns each x-action-params entry into a model-callable tool.
-        # Canvas wiring, shutdown and permission to resume belong to the operator.
-        assert documented == {"pause", "info"}
-        assert set(enum) == documented | {"start", "stop", "resume"}
-        return
-    assert set(enum) == documented, (
-        f"{definition['name']}: enum {sorted(set(enum) - documented)} undocumented, "
-        f"{sorted(documented - set(enum))} documented but unreachable")
+    cls = CARD_TYPES[definition["name"]]
+    # Lifecycle actions withheld from Core's model tools must be accounted
+    # for explicitly. All other actions require parameter documentation.
+    operator = set(getattr(cls, "OPERATOR_ACTIONS", ()))
+    assert documented == set(getattr(cls, "MODEL_ACTIONS", enum))
+    assert documented.isdisjoint(operator)
+    assert set(enum) == documented | operator, (
+        f"{definition['name']}: enum {sorted(set(enum) - documented - operator)} undocumented, "
+        f"{sorted((documented | operator) - set(enum))} declared but unreachable")
 
 
 @pytest.mark.parametrize("definition", tools(), ids=[cls.NAME for cls in ALL_CARDS])

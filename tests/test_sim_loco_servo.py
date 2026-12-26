@@ -32,6 +32,15 @@ class Rig:
                                     SwitchModeCard(self.world, {}, "sim")])
         monkeypatch.setattr(loco_servo, "_wall_ms", self.wall)
         monkeypatch.setattr(self.card, "_subscribe", self.subscribe)
+        # Verify each actual write independently of the scenario event log.
+        drive = self.world.drive_servo
+        self._commands = []
+
+        def record_drive(session, lin, ang, expires_ms):
+            drive(session, lin, ang, expires_ms)
+            self._commands.append({"lin": lin, "ang": ang, "expires_ms": expires_ms})
+
+        monkeypatch.setattr(self.world, "drive_servo", record_drive)
 
     def wall(self):
         return 1_780_000_000_000 + round(self.clock.now() * 1000)
@@ -65,7 +74,7 @@ class Rig:
         return self.world.snapshot()
 
     def commands(self):
-        return [e for e in self.world.events() if e["event"] == "servo_velocity"]
+        return self._commands.copy()
 
 
 @pytest.fixture
@@ -303,7 +312,133 @@ def test_motion_schema_danger_and_no_model_arming(rig):
     schema = rig.card.get_tool()["inputSchema"]
     assert schema["x-is-dangerous"] is True
     assert set(schema["x-action-params"]) == {"pause", "info"}
+    assert set(schema["properties"]["action"]["enum"]) == {"pause", "info", "start", "stop", "resume"}
     assert rig.call("unknown") == {"error": "unknown action: unknown"}
+
+
+def test_stream_arbitration_uses_priority_per_source_and_honours_expiry(rig):
+    rig.start()
+    rig.send(ttl_ms=150)
+    rig.advance()
+    first = rig.commands()
+    rig.send(source="mcp__actucore__vla", priority=10, ttl_ms=300)
+    dropped = rig.call("info")
+    assert dropped["last"]["verdict"] == "dropped" and "outranked" in dropped["last"]["reason"]
+    assert dropped["sink"]["holder"] == "mcp__actucore__navi"
+    assert rig.commands() == first and rig.advance()["lin"] == pytest.approx(.04)
+    assert rig.advance()["lin"] < .04  # original deadline, no renewal by the VLA
+    rig.advance(4)
+    rig.send(source="mcp__actucore__vla", priority=10)
+    assert rig.call("info")["sink"]["holder"] == "mcp__actucore__vla"
+    assert len(rig.commands()) == 2 and rig.commands()[-1]["lin"] == pytest.approx(.04)
+    rig.send(seq=2, priority=50)
+    assert rig.call("info")["sink"]["holder"] == "mcp__actucore__navi"
+    rig.send(source="mcp__actucore__vla", seq=1, priority=80)
+    assert rig.call("info")["last"]["verdict"] == "dropped" and len(rig.commands()) == 3
+
+
+def test_stream_arbitration_high_priority_and_independent_sequences(rig):
+    rig.start()
+    rig.send(seq=27)
+    rig.send(seq=1, source="sim_policy", priority=60, vx=0.)
+    info = rig.call("info")
+    assert info["sink"]["holder"] == "sim_policy" and info["last"]["submitted_to_world"]
+    assert rig.commands()[-1]["lin"] == 0
+    rig.send(seq=28, source="mcp__actucore__navi")
+    assert rig.call("info")["last"]["verdict"] == "dropped"
+    assert len(rig.commands()) == 2
+    rig.send(seq=28, priority=70)
+    assert rig.call("info")["last"]["submitted_to_world"] and len(rig.commands()) == 3
+
+
+@pytest.mark.parametrize("source", [None, False, 1, {}, "", "  ", " policy", "policy ", "navi\nhead",
+                                    "mcp__actucore__navi_head", "other_head", "OTHER_HEAD", "head"])
+def test_stream_rejects_bad_or_head_source_even_with_pure_yaw(rig, source):
+    rig.start()
+    rig.send()
+    rig.send(seq=2, source=source, priority=100, vx=0.)
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert rig.world.events()[-1]["event"] == "servo_stop" and len(rig.commands()) == 1
+
+
+@pytest.mark.parametrize("conflict", [
+    {"format": "control/head_velocity"}, {"frame_id": "map"}, {"resource": "head"},
+    {"groups": [{"name": "yaw", "resource": "head"}]}, {"groups": None},
+    {"mode": "position"}, {"axes": ["wz", "vx"]}, {"units": {"linear": "mm/s"}},
+])
+@pytest.mark.parametrize("layer", ["packet", "echo"])
+def test_stream_foreign_source_cannot_hide_conflicts(rig, layer, conflict):
+    rig.start()
+    interface = rig.call("info")["control_interface"]
+    rig.send()
+    if layer == "echo":
+        interface.update(conflict)
+    rig.send(seq=2, source="alternate", priority=100, vx=0., control_interface=interface,
+             **(conflict if layer == "packet" else {}))
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert rig.world.events()[-1]["event"] == "servo_stop" and len(rig.commands()) == 1
+
+
+def test_stream_refuses_the_head_port_at_start(rig):
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("start", input_topic="/actucore/navi/head_cmd", instance_id="base-card")["state"] == "error"
+    assert rig.call("info")["state"] == "idle" and not rig.commands()
+
+
+@pytest.mark.parametrize("mode", ["normal", "stand"])
+def test_stream_repeated_mode_preserves_velocity_owner(rig, mode):
+    rig.world.set_mode(mode)
+    rig.start()
+    rig.send()
+    rig.bundle.dispatch("switch_mode", {"action": mode})
+    assert rig.call("info")["state"] == "running"
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2 and rig.advance()["lin"] > 0
+    rig.bundle.dispatch("switch_mode", {"action": "normal" if mode == "stand" else "stand"})
+    assert rig.call("info")["state"] == "error"
+    rig.send(seq=3)
+    assert len(rig.commands()) == 2
+
+
+def test_repeat_stand_keeps_pending_action_and_one_completion(rig, monkeypatch):
+    complete = Mock()
+    monkeypatch.setattr("simulator.generic.cards_motion.acp.notify", complete)
+    first = rig.bundle.dispatch("switch_mode", {"action": "stand"})
+    assert first["state"] == "running" and first["action_id"]
+    assert rig.bundle.dispatch("switch_mode", {"action": "stand"}) == first
+    complete.assert_not_called()
+    rig.advance()
+    complete.assert_called_once()
+    assert complete.call_args.args[:2] == (first["action_id"], "completed")
+    rig.start()
+    rig.send()
+    assert rig.bundle.dispatch("switch_mode", {"action": "stand"}) == {"state": "idle", "mode": "stand"}
+    assert rig.advance()["lin"] > 0
+    complete.assert_called_once()
+
+
+def test_stream_event_log_retains_scenario_and_only_bounded_transitions(rig):
+    rig.start()
+    first = rig.world.log("arrive", label="first")
+    for seq in range(1, 301):
+        rig.send(seq=seq, vx=0., wz=.1 if seq % 2 else .2)
+        rig.clock.advance(.1)
+    assert len(rig.commands()) == 300
+    assert [e["event"] for e in rig.world.events()] == ["arrive", "servo_velocity"]
+    rig.send(seq=301, vx=0., wz=0.)
+    for seq in range(302, 402):
+        rig.send(seq=seq, vx=0., wz=0.)
+    assert [e["event"] for e in rig.world.events()] == ["arrive", "servo_velocity", "servo_stop"]
+    marker = rig.world.log("injection", text="keep")
+    for seq in range(402, 602):
+        rig.send(seq=seq, vx=0., wz=.1 if seq % 2 == 0 else 0.)
+        rig.clock.advance(.1)
+    events = rig.world.events()
+    assert events[:2] == [first, marker] and len(events) <= 34
+    assert events[-1]["event"] == "servo_stop" and len(rig.commands()) == 601
+    assert rig.world.snapshot()["event_count"] == len(events)
+    rig.world.reset({})
+    assert not rig.world.events()
 
 
 @pytest.mark.parametrize("key", ["radius", "max_lin", "max_ang", "accel", "ang_accel"])

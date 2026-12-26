@@ -11,8 +11,8 @@ from simulator.generic.card_base import Card
 
 AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
 ZERO = (0.0,) * 6
-# Match the reference G1 watchdog. Core Navi's default command lifetime
-# is two periods (200 ms at 10 Hz), and may be shorter than this ceiling.
+# Simulation defaults, not measured timing bounds. Match the G1 watchdog.
+# Navi's default lifetime is two periods (200 ms at 10 Hz), below this cap.
 WATCHDOG_MS = 300
 # actucore/plugins/navi/policy.py Config.max_obs_age_ms and plugin.py
 # _capabilities(). The perception stream has its own, slower cadence.
@@ -60,14 +60,24 @@ def _topic(args: dict) -> str:
     if (not isinstance(topic, str) or not topic.startswith("/") or topic != topic.strip()
             or (topics and topic != topics[0])):
         raise ValueError("请将 Navi 的 control/velocity 单路接入仿真底盘")
+    if topic.casefold().endswith("/head_cmd"):
+        raise ValueError("头部速度话题不能接入仿真底盘")
     return topic
 
 
 def _check_declarations(frame: dict, interface: dict) -> None:
-    """Navi can echo its descriptor periodically. Reject conflicting metadata
+    """Producers may echo the descriptor periodically. Reject conflicting metadata
     on either layer before accepting a frame into the shared sink."""
+    source = frame.get("source")
+    if (not isinstance(source, str) or not source or source != source.strip()
+            or not source.isprintable()):
+        raise ValueError("速度来源须为非空字符串且首尾无空白")
+    # Core head_cmd uses the same six-axis twist even on remapped topics.
+    # Between descriptor echoes its producer suffix identifies pure head yaw.
+    if source.casefold() == "head" or source.casefold().endswith("_head"):
+        raise ValueError("头部速度指令不能驱动仿真底盘")
     expected = {
-        "format": "control/velocity", "schema": SCHEMA,
+        "format": "control/velocity", "schema": SCHEMA, "resource": "base", "source": source,
         "mode": interface["mode"], "control_mode": interface["mode"],
         "frame": interface["frame"], "frame_id": interface["frame"],
         "joint_names": interface["joint_names"], "axes": interface["joint_names"],
@@ -79,12 +89,16 @@ def _check_declarations(frame: dict, interface: dict) -> None:
         if (not isinstance(echo, dict) or echo.get("control_interface") != SCHEMA
                 or type(echo.get("dof")) is not int or echo["dof"] != interface["dof"]
                 or "mode" not in echo or "joint_names" not in echo):
-            raise ValueError("Navi 回传的动作空间不完整或不匹配")
+            raise ValueError("回传的动作空间不完整或不匹配")
         layers.append(echo)
     for layer in layers:
+        groups = layer.get("groups", [])
+        if not isinstance(groups, list) or any(
+                not isinstance(g, dict) or g.get("resource", "base") != "base" for g in groups):
+            raise ValueError("控制分组只能指向底盘")
         for key, value in expected.items():
             if key in layer and layer[key] != value:
-                raise ValueError(f"Navi 速度流的 {key} 与仿真底盘声明不一致")
+                raise ValueError(f"速度流的 {key} 与仿真底盘声明不一致")
 
 
 class LocoServoCard(Card):
@@ -95,6 +109,8 @@ class LocoServoCard(Card):
     RESOURCES = ["base"]
     HOOKS = {"on_interrupt_motion": {"action": "pause"}, "on_interrupt_all": {"action": "pause"}}
     ACTIONS = {"pause": ([], "仿真底盘暂停跟随并减速停车"), "resume": ([], "恢复接收新帧")}
+    MODEL_ACTIONS = ("pause", "info")
+    OPERATOR_ACTIONS = ("start", "stop", "resume")
     CONFIG_SCHEMA = {
         "type": "object", "properties": {
             "dry_run": {"type": "boolean", "scope": "instance", "default": True,
@@ -119,7 +135,7 @@ class LocoServoCard(Card):
         schema = tool["inputSchema"]
         schema["x-is-dangerous"] = True
         # Only these two actions expand to model-callable functions in Core.
-        schema["x-action-params"] = {k: schema["x-action-params"][k] for k in ("pause", "info")}
+        schema["x-action-params"] = {k: schema["x-action-params"][k] for k in self.MODEL_ACTIONS}
         return tool
 
     def start(self):
@@ -290,8 +306,8 @@ class LocoServoCard(Card):
             try:
                 self._tick()
                 frame = json.loads(msg.data)
-                if not isinstance(frame, dict) or frame.get("source") != "mcp__actucore__navi":
-                    raise ValueError("只接受 Navi 底盘速度源")
+                if not isinstance(frame, dict):
+                    raise ValueError("底盘速度帧须为 JSON 对象")
                 if (type(frame.get("seq")) is not int or frame["seq"] < 1
                         or type(frame.get("dof")) is not int):
                     raise ValueError("seq 须为正整数，dof 须为整数")
@@ -303,7 +319,7 @@ class LocoServoCard(Card):
                     raise ValueError("底盘不接收夹爪指令")
                 _check_declarations(frame, self._sink.descriptor.raw)
                 outcome = self._sink.submit(frame)
-                self._last = {"seq": frame["seq"], "verdict": outcome.verdict.value,
+                self._last = {"source": frame["source"], "seq": frame["seq"], "verdict": outcome.verdict.value,
                               "reason": outcome.reason, "values": outcome.values,
                               "submitted_to_world": False}
                 if not outcome.applied:

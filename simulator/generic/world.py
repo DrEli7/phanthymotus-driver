@@ -53,6 +53,7 @@ _STATUS_BY_RESULT = {RESULT_OK: "completed", RESULT_CANCELLED: "cancelled", RESU
 POS_TOL = 0.12          # m
 YAW_TOL = 0.06          # rad, final heading
 STEER_TOL = 0.30        # rad, above this turn in place instead of driving
+SERVO_EVENT_LIMIT = 32  # recent motion transitions only, independent of scenario history
 
 
 @dataclass
@@ -153,6 +154,7 @@ class VirtualWorld:
         self._speech: Utterance | None = None
         self._speech_queue: list[Utterance] = []
         self._events: list[dict] = []
+        self._servo_events: list[dict] = []
         self._manual = (0.0, 0.0)
         self._mode = "normal"
         self._servo: ServoSession | None = None
@@ -435,10 +437,13 @@ class VirtualWorld:
         with self._lock:
             return self._mode
 
-    def set_mode(self, mode: str) -> None:
+    def set_mode(self, mode: str) -> bool:
         with self._lock:
+            if self._mode == mode:
+                return False
             self._release_servo_locked("姿态切换")
             self._mode = mode
+            return True
 
     def servo_time_ms(self) -> float:
         return self._clock.now() * 1000
@@ -474,9 +479,19 @@ class VirtualWorld:
             if self.servo_time_ms() >= expires_ms:
                 self._zero_servo_locked("速度或观测已过期")
                 raise ValueError("等待仿真锁时指令过期")
-            session.lin, session.ang = lin, ang
-            session.expires_ms = expires_ms if lin or ang else 0.0
-            self._log_locked("servo_velocity", lin=lin, ang=ang)
+            if not (lin or ang):
+                self._zero_servo_locked("收到零速指令")
+                return
+            if not session.expires_ms:
+                self._servo_event_locked("servo_velocity", lin=lin, ang=ang)
+            session.lin, session.ang, session.expires_ms = lin, ang, expires_ms
+
+    def _servo_event_locked(self, event: str, **payload) -> None:
+        # Even a stream alternating zero and nonzero every tick must not grow
+        # the report indefinitely or evict arrivals used by scenario injections.
+        if len(self._servo_events) == SERVO_EVENT_LIMIT:
+            self._events.remove(self._servo_events.pop(0))
+        self._servo_events.append(self._log_locked(event, **payload))
 
     def stop_servo(self, session: ServoSession, reason: str, *, release: bool) -> None:
         with self._lock:
@@ -490,7 +505,7 @@ class VirtualWorld:
     def _zero_servo_locked(self, reason: str) -> None:
         if self._servo and self._servo.expires_ms:
             self._servo.lin = self._servo.ang = self._servo.expires_ms = 0.0
-            self._log_locked("servo_stop", reason=reason)
+            self._servo_event_locked("servo_stop", reason=reason)
 
     def _release_servo_locked(self, reason: str) -> None:
         if self._servo is not None:
@@ -652,6 +667,7 @@ class VirtualWorld:
             self._speech = None
             self._speech_queue = []
             self._events = []
+            self._servo_events.clear()
             self._manual = (0.0, 0.0)
             self._trail = []
             self._tags = {}
