@@ -515,14 +515,18 @@ class TianyiDeviceBundle:
         self._base_owner = ""
         self._loco_servo = None
         servo_cfg = plugins_cfg.get("loco_servo", {})
-        if ros2 is not None and servo_cfg.get("enabled", True) is True:
+        if not isinstance(servo_cfg, dict) or not isinstance(servo_cfg.get("enabled", True), bool):
+            print("[bundle] plugins.loco_servo.enabled 必须为布尔值，跳过底盘伺服卡")
+        elif ros2 is not None and servo_cfg.get("enabled", True):
             from loco_servo_process import LocoServoPlugin
-            if "enabled" not in servo_cfg:
-                # Legacy mounts gain the card, never an implicit SDK connection.
-                servo_cfg = {**servo_cfg, "dry_run": True}
+            # Missing deployment opt-in permits inspection and dry runs only.
+            dry_run_only = "enabled" not in servo_cfg
+            if dry_run_only and servo_cfg.get("dry_run") is False:
+                print("[bundle] loco_servo 缺少 enabled，dry_run: false 不生效。"
+                      "仅允许空跑，实动需在部署配置中明确 enabled: true 并重启")
             self._loco_servo = LocoServoPlugin(
                 servo_cfg, namespace, ros2,
-                conflict=self._base_motion_problem)
+                conflict=self._base_motion_problem, dry_run_only=dry_run_only)
             self._plugins.append(self._loco_servo)
             print("[bundle] LocoServoPlugin loaded")
 

@@ -326,6 +326,51 @@ def test_navi_bad_wiring_never_spawns_or_revokes_an_existing_worker(process_setu
     assert info["counts"]["dry_run_commands"] == 1 and not info["backend"]["connected"]
 
 
+def test_navi_legacy_mount_stays_dry_across_worker_start_and_config(process_setup, monkeypatch):
+    from test_tianyi_loco_servo import load_bundle
+
+    monkeypatch.setitem(sys.modules, "loco_servo_process", process_setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": {"dry_run": False}}},
+                           "lab", process_setup.ros, None)
+    card = bundle._loco_servo
+    topic = {"input_topic": "/actucore/navi/cmd"}
+    try:
+        # Reject before spawning or attempting SDK access.
+        for action in ("config", "start"):
+            assert card.dispatch(action, {**topic, "dry_run": False})["state"] == "error"
+            assert card._process is None and not card._nodes
+        info = card.dispatch("start", topic)
+        assert info["dry_run_only"] and info["dry_run"] and not info["backend"]["connected"]
+        epoch = card._epoch
+        for action in ("config", "start"):
+            result = card.dispatch(action, {**topic, "enabled": True, "dry_run": False})
+            assert result["state"] == "error" and "enabled" in result["error"]
+            assert card._epoch == epoch and card._outbox.info()["active"]
+        time.sleep(.01)
+        send(card, command())
+        info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+        assert not info["backend"]["connected"] and info["counts"]["published"] == 0
+    finally:
+        bundle.stop_all()
+
+
+def test_navi_bad_min_wz_config_or_head_topic_does_not_revoke_session(process_setup):
+    card = process_setup.create(start=False)
+    for started in (False, True):
+        if started:
+            assert card.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+        original = (card._process, card._epoch, card._subscription_generation)
+        for action, args in (("config", {"min_wz": -1}), ("config", {"min_wz": True}),
+                             ("start", {"input_topic": "/navi/head_cmd"})):
+            assert card.dispatch(action, args)["state"] == "error"
+            assert original == (card._process, card._epoch, card._subscription_generation)
+    assert card._outbox.info()["active"]
+    time.sleep(.01)
+    send(card, command())
+    info = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
+    assert stats(info)["set_attempts"] == 1
+
+
 def test_process_preserves_sequence_arbitration(process_setup):
     card = process_setup.create()
     original = command()

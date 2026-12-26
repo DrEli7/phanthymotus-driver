@@ -314,6 +314,158 @@ def test_navi_legacy_mount_defaults_to_inert_dry_run(setup, monkeypatch, section
         bundle.stop_all()
 
 
+@pytest.mark.parametrize("section", [None, {}, {"dry_run": False, "rotate_only": True}])
+def test_navi_mount_without_enabled_cannot_opt_into_motion_at_runtime(
+        setup, monkeypatch, capsys, section):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    plugins = {} if section is None else {"loco_servo": section}
+    bundle = load_bundle()({"plugins": plugins}, "lab", setup.ros, None)
+    try:
+        servo = bundle._loco_servo
+        topic = {"input_topic": "/actucore/navi/cmd"}
+        for action in ("config", "start"):
+            result = servo.dispatch(action, {**topic, "enabled": True, "dry_run": False})
+            assert result["state"] == "error" and "enabled" in result["error"]
+            assert not servo._nodes and servo._backend is None
+        info = servo.dispatch("start", topic)
+        assert info["state"] == "running" and info["dry_run"] and info["dry_run_only"]
+        assert servo.get_tool()["configSchema"]["properties"]["dry_run"]["const"] is True
+        assert info["rotate_only"] is bool(section)
+        if section:
+            assert section["dry_run"] is False
+            log = capsys.readouterr().out
+            assert "dry_run: false" in log and "enabled: true" in log
+        assert servo.dispatch("config", {"dry_run": False})["state"] == "error"
+        setup.clock.advance()
+        send(servo, command(setup))
+        assert servo._counts["dry_run_commands"] == 1
+        assert not servo._backend.connected and not servo._backend.messages
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("setting", ["true", "false", 1, None])
+def test_navi_non_boolean_enable_is_reported_and_hidden(setup, monkeypatch, capsys, setting):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    bundle = load_bundle()({"plugins": {"loco_servo": {"enabled": setting}}}, "lab", setup.ros, None)
+    assert bundle._loco_servo is None
+    assert "loco_servo.enabled" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("topic", ["/actucore/navi/head_cmd", "/custom/navi/head_cmd"])
+def test_navi_head_topic_is_rejected_before_subscription(setup, topic):
+    servo = setup.create()
+    result = servo.dispatch("start", {"input_topics": [topic]})
+    assert result["state"] == "error" and "head_cmd" in result["error"]
+    assert not servo._nodes and servo._backend is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"source": "mcp__actucore__navi_head"},
+    {"frame": "body", "frame_id": "map"},
+    {"frame": "map", "frame_id": "base_link"},
+    {"frame_id": None}, {"control_interface": "head_link"},
+    {"frame": "base_link", "control_interface": {"frame": "head_link"}},
+    {"control_interface": {"frame": "base_link", "frame_id": "odom"}},
+    {"control_interface": {"control_interface": "motus.control/2"}},
+    {"control_interface": {"mode": "joint_position"}},
+    {"control_interface": {"dof": 2}},
+    {"control_interface": {"joint_names": ["wz", "vy", "vz", "wx", "wy", "vx"]}},
+    {"control_interface": {"units": {"linear": "cm/s"}}},
+    {"units": {"angular": "rad/s"}, "control_interface": {"units": {"angular": "deg/s"}}},
+    {"units": {"time": "ms"}, "control_interface": {"units": {"time": "s"}}},
+    {"control_interface": {"units": {"time": "ms"}}},
+    {"units": "deg/s"},
+])
+def test_navi_pure_yaw_from_wrong_source_or_frame_never_drives_chassis(setup, extra):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    send(servo, command(setup, yaw, priority=99, **extra))
+    assert not servo._backend.messages and servo._counts["accepted"] == 0
+    assert servo._last["verdict"] == "REJECTED"
+    assert servo._sink.stats()["holder"] is None
+    send(servo, command(setup, yaw, frame="body", frame_id="base_link",
+                        control_interface=servo._descriptor))
+    assert servo._backend.messages == [yaw]
+
+
+@pytest.mark.parametrize("issue,verdict", [
+    ("missing_obs", "REJECTED"), ("long_ttl", "REJECTED"),
+    ("exact_ttl", "DROPPED"), ("exact_obs", "DROPPED"),
+    ("raw_yaw", "REJECTED"), ("raw_vx", "REJECTED"), ("strafe", "REJECTED"),
+])
+def test_navi_raw_admission_before_turn_cap_and_rotation_only(setup, issue, verdict):
+    servo = start(setup, rotate_only=True, wz_limit=.1)
+    setup.clock.advance(1)
+    payload = command(setup, priority=100)
+    if issue == "missing_obs":
+        del payload["obs_stamp_ms"]
+    elif issue == "long_ttl":
+        payload["ttl_ms"] = 1001
+    elif issue == "exact_ttl":
+        payload["stamp_ms"] -= payload["ttl_ms"]
+    elif issue == "exact_obs":
+        payload["obs_stamp_ms"] -= 600
+    else:
+        axis, value = {"raw_yaw": (5, 1.01), "raw_vx": (0, .31), "strafe": (1, .01)}[issue]
+        payload["values"][axis] = value
+    send(servo, payload)
+    assert servo._last["verdict"] == verdict
+    assert not servo._backend.messages and servo._counts["accepted"] == 0
+    assert servo._sink.stats()["holder"] is None
+    assert servo._sink.counters[verdict.lower()] == 1
+    send(servo, command(setup))
+    assert servo._backend.messages == [[0, 0, 0, 0, 0, .1]]
+
+
+def test_navi_resume_preserves_seq_and_drops_older_timestamps(setup):
+    servo = start(setup)
+    send(servo, command(setup, seq=8))
+    assert servo.dispatch("pause", {})["state"] == "paused"
+    setup.clock.advance(.01)
+    paused = command(setup, seq=9)
+    setup.clock.advance(.01)
+    assert servo.dispatch("resume", {})["state"] == "running"
+    writes = list(servo._backend.messages)
+    setup.clock.advance(.01)
+    for old in (paused, command(setup, seq=7), command(setup, seq=8)):
+        send(servo, old)
+        assert servo._last["verdict"] == "DROPPED" and servo._backend.messages == writes
+    send(servo, command(setup, seq=9))
+    assert servo._counts["accepted"] == 2
+    assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+def test_navi_enabled_mount_separates_config_start_and_drops_same_ms_motion(setup, monkeypatch):
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    section = {"enabled": True, "dry_run": False, "wz_limit": .1}
+    bundle = load_bundle()({"plugins": {"loco_servo": section}}, "lab", setup.ros, None)
+    servo = bundle._loco_servo
+    bundle.start_all()
+    try:
+        info = bundle.dispatch("loco_servo", {"action": "info"})
+        assert not info["dry_run"] and not info["backend"]["connected"]
+        assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": True})["ok"]
+        info = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/navi/cmd"})
+        assert info["dry_run"] and info["wz_limit"] == .1
+        setup.clock.advance()
+        send(servo, command(setup))
+        assert servo._counts["dry_run_commands"] == 1 and not servo._backend.connected
+        same_ms = command(setup, seq=2)
+        assert bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
+        assert servo._backend.connected and not servo._backend.messages
+        setup.clock.advance()
+        send(servo, same_ms)
+        assert "predates" in servo._last["reason"] and not servo._backend.messages
+        send(servo, command(setup, seq=1))
+        assert "seq" in servo._last["reason"] and not servo._backend.messages
+        send(servo, command(setup, seq=2))
+        assert servo._backend.messages == [[.03, 0, 0, 0, 0, .1]]
+        assert not info["dry_run_only"]
+    finally:
+        bundle.stop_all()
+
+
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
     assert descriptor["footprint"] == {"half_width": 0.275,

@@ -189,10 +189,16 @@ can be used as a precision target. This follows the upstream
 
 ### 在画布连接天轶 2.0 与 Navi
 
-1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。不要接头部输出。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。接线有误时不会新建控制进程，也不会更改原会话。更换话题前先停止。
-2. 部署参数在 `plugins.loco_servo`，重启生效。随包默认启用并空跑，旧挂载缺整个配置段或缺 `enabled` 时有 ROS 接收端才注册，且强制以空跑启动。显式 `enabled: false` 隐藏卡片。容器启动不订阅速度、不连接底盘 SDK。画布齿轮保存的配置在 `config` 时生效，`start` 中显式传入的参数也会生效。先核实 `dry_run: true`，已有实动设置不会被空跑表单默认值覆盖。更改速度档后重启 Navi 以重新读取上限。
-3. 查看 `info` 的 `input`、`control_interface` 和 `dry_run`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。空跑时 `published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。旧会话帧、缺观测时间以及超过时限的帧不得触发新动作或续期。
+1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。多路、话题冲突和头部 `/head_cmd` 接线会在创建控制进程或更改原会话前被拒绝。更换话题前先停止。
+2. 部署参数在 `plugins.loco_servo`，重启生效。有 ROS 接收端才注册。随包 `enabled: true`，默认 `dry_run: true`。明确启用的挂载保留现场参数，启动前先核实空跑状态。画布齿轮保存的参数在 `config` 时生效，`start` 只更新显式传入的参数。容器启动不订阅速度、不连接底盘 SDK。更改速度档后重启 Navi 以重新读取上限。
+3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号。
 4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
+
+**旧挂载仅空跑。** 缺整个配置段或缺 `enabled` 时，卡片可见且 `dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。需要实动时须先获得授权，在部署配置显式设定 `enabled: true` 并重启，重启前先检查原有 `dry_run` 设置。显式 `enabled: false` 隐藏卡片，非布尔值会告警并跳过注册。
+
+Navi 的 `head_cmd`（端口 2）可能只含偏航，卡片会拒绝来源 `mcp__actucore__navi_head`，改用自定义话题也会拒绝。普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
+
+共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。要求 `obs_stamp_ms` 和有效期，过期、观测已满 600 毫秒或 `ttl_ms` 超过 1000 毫秒的帧不会触发动作或续期。
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired

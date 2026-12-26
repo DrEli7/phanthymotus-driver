@@ -43,10 +43,12 @@ def _validated_input_topic(args):
             raise ValueError("input_topic 与 input_topics 不一致")
         topic = topics[0]
     if not isinstance(topic, str) or not topic.strip():
-        raise ValueError("input_topic is required; connect a control/velocity source")
+        raise ValueError("input_topic 必填，请连接一路 control/velocity")
     topic = topic.strip()
     if not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
-        raise ValueError("input_topic must be an absolute ROS topic")
+        raise ValueError("input_topic 必须是绝对 ROS 话题名")
+    if topic.endswith("/head_cmd"):
+        raise ValueError("input_topic 不能接头部 head_cmd，请连接 Navi 底盘 cmd")
     return topic
 
 
@@ -257,7 +259,7 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
 
 
 class LocoServoPlugin:
-    def __init__(self, config, namespace, ros2, conflict=None):
+    def __init__(self, config, namespace, ros2, conflict=None, *, dry_run_only=False):
         self._ros2 = ros2
         self._backend_config = dict(config)
         self._conflict = conflict or (lambda: "")
@@ -293,6 +295,10 @@ class LocoServoPlugin:
                 if not isinstance(config[key], bool):
                     raise ValueError(f"loco_servo.{key} must be boolean")
                 self._settings[key] = config[key]
+        # A deployment restriction survives config/start, pause/resume and IPC.
+        self._dry_run_only = dry_run_only
+        if self._dry_run_only:
+            self._settings["dry_run"] = True
         self._standing_topic = str(config.get("standing_topic", "")).strip()
         self._standing_timeout = self._positive(config, "standing_timeout", 1.0)
         self._standing = None
@@ -399,6 +405,9 @@ class LocoServoPlugin:
         # as ``action: config`` before ``start``. A stale action-schema default
         # (notably dry_run=true from deployment YAML) would otherwise be filled
         # into start and overwrite the value the user just saved in the gear.
+        if self._dry_run_only:
+            tool["configSchema"]["properties"]["dry_run"].update(
+                const=True, description="仅允许空跑。实动需在部署配置中明确 enabled: true 并重启。")
         action_settings = copy.deepcopy(tool["configSchema"]["properties"])
         for field in action_settings.values():
             field.pop("default", None)
@@ -512,7 +521,8 @@ class LocoServoPlugin:
         # this adapter, but never promise to accept beyond action cancellation.
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
                                  require_observation=True, max_ttl_ms=CANCEL_AFTER_MS,
-                                 require_live_lease=True,
+                                 require_live_lease=True, future_tolerance_ms=100,
+                                 reject_raw_bounds=True,
                                  on_watchdog=self._soft_hold, on_abort=self._soft_hold)
         self._sink.rebase([0.0] * 6)
         try:
@@ -652,7 +662,13 @@ class LocoServoPlugin:
             self._counts["received"] += 1
             try:
                 command = json.loads(message.data)
-                problem = self._validate(command)
+                # Check the original yaw before the optional turn cap can hide
+                # a hard-limit violation. Only submit may claim the channel.
+                refused = self._sink.validate(command, record_rejection=True)
+                if refused is not None:
+                    self._record_refusal(refused)
+                    return
+                problem = self._velocity_stream_problem(command)
                 if problem:
                     self._counts["rejected"] += 1
                     self._record("REJECTED", problem)
@@ -740,8 +756,7 @@ class LocoServoPlugin:
                                  output=list(self._last_output),
                                  dry_run=self._settings["dry_run"])
                 else:
-                    self._counts["dropped" if outcome.verdict.name == "DROPPED" else "rejected"] += 1
-                    self._record(outcome.verdict.name, outcome.reason)
+                    self._record_refusal(outcome)
             except _PostureRefused as exc:
                 self._counts["rejected"] += 1
                 self._record("REFUSED", str(exc))
@@ -788,31 +803,43 @@ class LocoServoPlugin:
                 self._hold()
                 self._record("ERROR", str(exc))
 
-    def _validate(self, command):
-        if not isinstance(command, dict):
-            return "command must be an object"
-        if command.get("frame", "base_link") not in ("base_link", "body"):
-            return "only body/base_link velocity commands are supported"
-        # The shared sink performs schema, shape, seq, TTL and source arbitration.
-        # Guard NaN/Inf before its comparisons, and reject unsupported axes even
-        # in rotate_only mode: silently accepting a strafe is misleading.
-        values = command.get("values")
-        if not isinstance(values, list) or len(values) != 6:
-            return "values must contain six numbers"
-        for i, value in enumerate(values):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                return "values must contain finite numbers"
-            if not self._descriptor["limits"]["lower"][i] <= value <= self._descriptor["limits"]["upper"][i]:
-                return f"axis {i} is unsupported or exceeds configured velocity limits"
-        now = int(time.time() * 1000)
-        for key in ("stamp_ms", "ttl_ms", "priority", "obs_stamp_ms"):
-            value = command.get(key, 0)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                return f"{key} must be finite"
-        if command.get("stamp_ms", 0) > now + 100:
-            return "command timestamp is in the future"
-        if command.get("obs_stamp_ms", 0) > now + 100:
-            return "observation timestamp is in the future"
+    def _record_refusal(self, outcome):
+        self._counts["dropped" if outcome.verdict.name == "DROPPED" else "rejected"] += 1
+        reason = outcome.reason
+        # Preserve the axis index in existing diagnostics alongside the sink's
+        # named velocity and limits. No limit decisions depend on this text.
+        name = reason.partition(" at ")[0]
+        axes = self._descriptor["joint_names"]
+        if name in axes:
+            reason = f"axis {axes.index(name)}: {reason}"
+        self._record(outcome.verdict.name, reason)
+
+    def _velocity_stream_problem(self, command):
+        # Navi's head stream can also be a six-axis, pure-yaw twist, including
+        # on a custom topic and on frames without a descriptor echo.
+        if command["source"] == "mcp__actucore__navi_head":
+            return "Navi head_cmd cannot drive the chassis"
+        echo = command.get("control_interface", {})
+        if not isinstance(echo, dict):
+            return "control_interface must be an object"
+        # The sink validates the message itself. A periodic descriptor echo
+        # must not contradict it. Older producers may omit the echo entirely.
+        for key in ("control_interface", "mode", "dof", "joint_names"):
+            if key in echo and echo[key] != self._descriptor[key]:
+                return f"control_interface.{key} conflicts with chassis twist"
+        for prefix, fields in (("control_interface.", echo), ("", command)):
+            units = fields.get("units", {})
+            if not isinstance(units, dict):
+                return f"{prefix}units must be an object"
+            for key, expected in self._descriptor["units"].items():
+                if key in units and units[key] != expected:
+                    return f"{prefix}units.{key} must be {expected}"
+            for key in ("frame", "frame_id"):
+                if key not in fields or fields[key] == self._descriptor["frame"]:
+                    continue
+                if not prefix and key == "frame" and fields[key] == "body":
+                    continue  # Legacy top-level body-frame alias.
+                return f"{prefix}{key} must match base_link"
         return ""
 
     def _native_expiry_update(self):
@@ -1007,11 +1034,17 @@ class LocoServoPlugin:
                 self._soft_hold()
             self._sink.tick()
 
-    def _configure(self, args):
+    def _validated_toggles(self, args):
         updates = {key: args[key] for key in TOGGLES if key in args}
         if any(not isinstance(value, bool) for value in updates.values()):
-            return {"state": "error", "error": "configuration toggles must be boolean"}
+            raise ValueError("configuration toggles must be boolean")
+        if self._dry_run_only and updates.get("dry_run") is False:
+            raise ValueError("仅允许空跑，实动需在部署配置中明确 plugins.loco_servo.enabled: true 并重启")
+        return updates
+
+    def _configure(self, args):
         try:
+            updates = self._validated_toggles(args)
             acceleration = (self._positive(args, "linear_acceleration", self._accel[0]),
                             self._positive(args, "angular_acceleration", self._accel[1]))
             speed_preset, vx_limit = _validated_speed_preset(
@@ -1093,6 +1126,7 @@ class LocoServoPlugin:
         return {
             "state": "stopping" if self._closing else "paused" if self._running and self._paused else "running" if self._running else "idle",
             "input": self._input_topic, "speed_preset": self._speed_preset,
+            "dry_run_only": self._dry_run_only,
             "vx_limit": self._vx_limit, "min_vx": self._min_vx, "min_wz": self._min_wz, **self._settings,
             "linear_acceleration": self._accel[0], "angular_acceleration": self._accel[1],
             "wz_limit": self._wz_limit,
