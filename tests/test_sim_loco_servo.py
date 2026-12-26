@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,6 +71,182 @@ class Rig:
 @pytest.fixture
 def rig(monkeypatch):
     return Rig(monkeypatch)
+
+
+@pytest.fixture
+def subscription(rig, monkeypatch):
+    # Exercise the real _subscribe and rollback paths without a DDS process.
+    node = Mock()
+    constructor = Mock(return_value=node)
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=constructor))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
+        QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=str))
+    monkeypatch.delattr(rig.card, "_subscribe")
+    rig.card._ros2.executor_core.get_nodes.return_value = []
+    return node, rig.card._ros2.executor_core, constructor
+
+
+@pytest.mark.parametrize("failure", ["create_subscription", "add_raised", "add_declined"])
+def test_subscription_failure_releases_only_the_orphan(rig, subscription, failure):
+    node, executor, constructor = subscription
+    if failure == "create_subscription":
+        node.create_subscription.side_effect = RuntimeError("subscription failed")
+    elif failure == "add_raised":
+        executor.add_node.side_effect = RuntimeError("add failed")
+    else:
+        executor.add_node.return_value = False
+    executor.remove_node.side_effect = RuntimeError("not registered")
+    rig.call("config", dry_run=False, instance_id="base-card")
+    result = rig.call("start", **START)
+    assert result["state"] == "error" and result["message"]
+    executor.remove_node.assert_not_called()
+    node.destroy_node.assert_called_once()
+    assert rig.call("info")["state"] == "idle" and not rig.commands()
+    executor.add_node.side_effect = executor.remove_node.side_effect = None
+    executor.add_node.return_value = True
+    constructor.return_value = Mock()
+    rig.start()
+    rig.send(node=node)
+    assert not rig.commands()
+    rig.send()
+    assert len(rig.commands()) == 1
+
+
+def test_subscription_orphan_cleanup_preserves_both_errors(rig, subscription):
+    node, executor, _ = subscription
+    executor.add_node.side_effect = RuntimeError("add failed")
+    node.destroy_node.side_effect = [RuntimeError("destroy failed"), None]
+    result = rig.call("start", **START)
+    assert result["state"] == "error"
+    assert "add failed" in result["message"] and "destroy failed" in result["message"]
+    executor.remove_node.assert_not_called()
+    assert rig.call("stop")["state"] == "idle"
+    assert node.destroy_node.call_count == 2
+
+
+@pytest.mark.parametrize("node_has_executor", [False, True])
+def test_partial_executor_add_failure_is_detached(rig, subscription, node_has_executor):
+    node, executor, _ = subscription
+
+    def attach_then_raise(new_node):
+        executor.get_nodes.return_value = [new_node]
+        new_node.executor = executor if node_has_executor else None
+        raise RuntimeError("wake failed")
+
+    executor.add_node.side_effect = attach_then_raise
+    result = rig.call("start", **START)
+    assert result["state"] == "error" and "wake failed" in result["message"]
+    executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    assert rig.call("info")["state"] == "idle"
+
+
+@pytest.mark.parametrize("failure", ["detach", "destroy", "both"])
+def test_subscription_teardown_failure_brakes_and_retries_only_pending_steps(rig, subscription, failure):
+    node, executor, constructor = subscription
+    rig.start()
+    rig.send()
+    rig.advance()
+    if failure in ("detach", "both"):
+        executor.remove_node.side_effect = [RuntimeError("detach failed"), None]
+    if failure in ("destroy", "both"):
+        node.destroy_node.side_effect = [RuntimeError("destroy failed"), None]
+    result = rig.call("stop")
+    assert result["state"] == "error"
+    if failure in ("detach", "both"):
+        assert "detach failed" in result["message"]
+    if failure in ("destroy", "both"):
+        assert "destroy failed" in result["message"]
+    assert rig.call("info")["state"] == "error"
+    assert rig.call("start", **START)["state"] == "error"
+    rig.send(seq=2, node=node)
+    assert rig.advance(6)["lin"] == 0 and len(rig.commands()) == 1
+    assert rig.call("stop")["state"] == "idle"
+    assert executor.remove_node.call_count == (1 if failure == "destroy" else 2)
+    assert node.destroy_node.call_count == (1 if failure == "detach" else 2)
+    constructor.return_value = Mock()
+    rig.start(live=False)
+    rig.send()
+    assert len(rig.commands()) == 1
+
+
+@pytest.mark.parametrize("layer", ["top", "echo"])
+@pytest.mark.parametrize("conflict", [
+    {"frame": "map"}, {"frame_id": "odom"}, {"joint_names": list(reversed(loco_servo.AXES))},
+    {"mode": "joint_velocity"}, {"dof": 6.0}, {"units": {"linear": "mm/s", "angular": "deg/s"}},
+    {"units": None}, {"format": "control/head_velocity"}, {"axes": ["wz", "vx"]},
+])
+def test_declaration_conflict_brakes_before_slew(rig, layer, conflict):
+    rig.start()
+    echo = rig.call("info")["control_interface"]
+    rig.send()
+    if layer == "echo":
+        echo.update(conflict)
+    rig.send(seq=2, control_interface=echo, **(conflict if layer == "top" else {}))
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert rig.world.events()[-1]["event"] == "servo_stop"
+    assert len(rig.commands()) == 1
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2 and rig.commands()[-1]["lin"] == pytest.approx(.04)
+
+
+def test_declaration_matching_echo_and_top_level_fields(rig):
+    rig.start()
+    echo = rig.call("info")["control_interface"]
+    echo["frame_id"] = "base_link"
+    rig.send(frame="base_link", frame_id="base_link", mode="twist", units=echo["units"],
+             joint_names=echo["joint_names"], control_interface=echo)
+    assert rig.call("info")["last"]["submitted_to_world"]
+
+
+def test_world_stop_revokes_running_subscription(rig):
+    rig.start()
+    rig.send()
+    rig.world.stop()
+    rig.send(seq=2)
+    assert rig.call("info")["state"] == "error"
+    assert rig.advance(5)["lin"] == 0 and len(rig.commands()) == 1
+
+
+def test_hook_pause_clears_configuration_before_start(rig):
+    rig.call("config", dry_run=False, instance_id="base-card")
+    hook = rig.card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
+    assert rig.call(hook["action"])["state"] == "idle"
+    rig.start(live=False)
+    rig.send()
+    assert not rig.commands()
+
+
+def test_info_when_local_backend_limits_unavailable(rig, monkeypatch):
+    monkeypatch.setattr(rig.world, "servo_limits", Mock(side_effect=ValueError("no local backend")))
+    info = rig.call("info")
+    assert info["state"] == "idle" and info["dry_run"] and not info["control_interface"]
+    assert "no local backend" in info["message"]
+    assert rig.call("start", **START)["state"] == "error"
+    assert rig.call("stop")["state"] == "idle"
+
+
+def test_lost_backend_limits_during_motion_revoke_control(rig, monkeypatch):
+    rig.start()
+    rig.send()
+    rig.advance()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.world, "servo_limits", Mock(side_effect=ValueError()))
+        info = rig.call("info")
+        assert info["state"] == "error" and info["message"] and not info["control_interface"]
+    rig.send(seq=2)
+    assert rig.advance(5)["lin"] == 0 and len(rig.commands()) == 1
+    assert rig.call("stop")["state"] == "idle"
+    rig.start()
+    rig.send()
+    assert len(rig.commands()) == 2
+
+
+def test_footprint_reports_scenario_geometry_as_estimated(rig):
+    rig.world.reset({"motion": {"radius": .37}})
+    footprint = rig.call("info")["control_interface"]["footprint"]
+    assert footprint["source"] == "estimate" and footprint["half_width"] == .37
 
 
 def test_default_discovery_and_config_scope(monkeypatch):

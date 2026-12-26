@@ -45,7 +45,7 @@ def descriptor(motion: dict) -> dict:
         },
         "footprint": {"shape": "circle", "radius": radius, "half_width": radius,
                       "half_length": radius, "front": radius, "rear": radius,
-                      "turn_radius_m": radius, "source": "simulation"},
+                      "turn_radius_m": radius, "source": "estimate"},
         "rate": {"expected_hz": expected_hz, "max_hz": motion["tick_hz"], "watchdog_ms": WATCHDOG_MS,
                  "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
@@ -61,6 +61,30 @@ def _topic(args: dict) -> str:
             or (topics and topic != topics[0])):
         raise ValueError("请将 Navi 的 control/velocity 单路接入仿真底盘")
     return topic
+
+
+def _check_declarations(frame: dict, interface: dict) -> None:
+    """Navi can echo its descriptor periodically. Reject conflicting metadata
+    on either layer before accepting a frame into the shared sink."""
+    expected = {
+        "format": "control/velocity", "schema": SCHEMA,
+        "mode": interface["mode"], "control_mode": interface["mode"],
+        "frame": interface["frame"], "frame_id": interface["frame"],
+        "joint_names": interface["joint_names"], "axes": interface["joint_names"],
+        "axis_names": interface["joint_names"], "units": interface["units"],
+    }
+    layers = [frame]
+    if "control_interface" in frame:
+        echo = frame["control_interface"]
+        if (not isinstance(echo, dict) or echo.get("control_interface") != SCHEMA
+                or type(echo.get("dof")) is not int or echo["dof"] != interface["dof"]
+                or "mode" not in echo or "joint_names" not in echo):
+            raise ValueError("Navi 回传的动作空间不完整或不匹配")
+        layers.append(echo)
+    for layer in layers:
+        for key, value in expected.items():
+            if key in layer and layer[key] != value:
+                raise ValueError(f"Navi 速度流的 {key} 与仿真底盘声明不一致")
 
 
 class LocoServoCard(Card):
@@ -88,6 +112,7 @@ class LocoServoCard(Card):
         self._sink = None
         self._error = ""
         self._last = {}
+        self._pending_remove = self._pending_destroy = None
 
     def get_tool(self) -> dict:
         tool = super().get_tool()
@@ -103,6 +128,8 @@ class LocoServoCard(Card):
     def stop(self):
         with self._lock:
             self._stop()
+            if self._error:
+                raise RuntimeError(self._error)
 
     def _brake(self, reason: str, *, release=False):
         if self._session:
@@ -115,11 +142,35 @@ class LocoServoCard(Card):
         self._brake("停止伺服", release=True)
         self._session = self._sink = self._configured = None
         self._dry_run = True
-        self._topic = self._error = ""
-        self._close_publisher()  # Card's shared node detach/destroy path
+        self._topic = ""
+        self._error = self._close_subscription()
+
+    def _close_subscription(self) -> str:
+        """Invalidate callbacks first. A failed registration needs destruction
+        only. If cleanup fails, stop can retry just the unfinished operations."""
+        if self._node is not None:
+            self._pending_remove = self._pending_destroy = self._node
+            self._node = None
+        errors = []
+        if self._pending_remove is not None:
+            try:
+                self._ros2.executor_core.remove_node(self._pending_remove)
+                self._pending_remove = None
+            except Exception as exc:
+                errors.append(f"移除订阅节点失败: {exc}")
+        if self._pending_destroy is not None:
+            try:
+                self._pending_destroy.destroy_node()
+                self._pending_destroy = None
+            except Exception as exc:
+                errors.append(f"销毁订阅节点失败: {exc}")
+        return "，".join(errors)
 
     def dispatch(self, action: str, args: dict) -> dict:
         with self._lock:
+            if action in ("config", "start") and (self._pending_remove is not None
+                                                  or self._pending_destroy is not None):
+                return {"state": "error", "message": self._error + "，请先重试停止", "adapter_ok": False}
             try:
                 if action == "config":
                     value = args.get("dry_run", True)
@@ -152,9 +203,12 @@ class LocoServoCard(Card):
                     return super().dispatch(action, args)
                 return self.info()
             except Exception as exc:
+                message = str(exc) or type(exc).__name__
                 if action in ("config", "start"):
                     self._stop()
-                return {"state": "error", "message": str(exc), "adapter_ok": False}
+                    if self._error:
+                        message += "，" + self._error
+                return {"state": "error", "message": message, "adapter_ok": False}
 
     def _start(self, args):
         topic = _topic(args)
@@ -196,11 +250,28 @@ class LocoServoCard(Card):
         from std_msgs.msg import String
 
         node = Node("sim_loco_servo", context=self._ros2.ctx_core)
-        self._node = node
+        # Until add_node succeeds, rollback must destroy the orphan without
+        # removing a node the executor never accepted.
+        self._pending_destroy = node
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         node.create_subscription(String, topic, lambda msg: self._receive(node, msg), qos)
-        if not self._ros2.executor_core.add_node(node):
+        executor = self._ros2.executor_core
+        try:
+            added = executor.add_node(node)
+        except Exception:
+            # rclpy inserts into the executor before setting node.executor.
+            # A failure in the setter itself can leave a partially added node.
+            try:
+                attached = node in executor.get_nodes()
+            except Exception:
+                attached = getattr(node, "executor", None) is executor
+            if attached:
+                self._pending_remove = node
+            raise
+        if not added:
             raise RuntimeError("仿真伺服节点无法加入 Core 执行器")
+        self._node = node
+        self._pending_destroy = None
 
     def _fault(self):
         return self._error or (self._session.revoked if self._session else "")
@@ -228,18 +299,9 @@ class LocoServoCard(Card):
                         or type(frame.get("obs_stamp_ms")) is not int
                         or frame["obs_stamp_ms"] > frame["stamp_ms"]):
                     raise ValueError("时间戳无效或观测晚于指令")
-                if frame.get("frame", "base_link") != "base_link":
-                    raise ValueError("仅接受 base_link 机身速度")
                 if frame.get("gripper") is not None:
                     raise ValueError("底盘不接收夹爪指令")
-                if "control_interface" in frame:
-                    echoed = frame["control_interface"]
-                    if (not isinstance(echoed, dict)
-                            or any(echoed.get(key) != self._sink.descriptor.raw[key]
-                                   for key in ("control_interface", "mode", "dof", "joint_names"))
-                            or any(key in echoed and echoed[key] != self._sink.descriptor.raw[key]
-                                   for key in ("frame", "units"))):
-                        raise ValueError("Navi 回传的动作空间、单位或坐标系不一致")
+                _check_declarations(frame, self._sink.descriptor.raw)
                 outcome = self._sink.submit(frame)
                 self._last = {"seq": frame["seq"], "verdict": outcome.verdict.value,
                               "reason": outcome.reason, "values": outcome.values,
@@ -269,18 +331,18 @@ class LocoServoCard(Card):
     def info(self) -> dict:
         with self._lock:
             self._tick()
-            motion = self.world.servo_limits()
-            if self._running and self._motion != motion:
-                self._error = "场景限值已改变，请重新启动项目"
-                self._brake(self._error, release=True)
             try:
+                motion = self.world.servo_limits()
                 interface = descriptor(motion)
                 problem = ""
             except ValueError as exc:
                 # Preserve inspection and stop even for an invalid scene.
                 # Start performs the same validation and refuses to subscribe.
                 interface = None
-                problem = str(exc)
+                problem = str(exc) or "无法获取仿真底盘参数"
+            if self._running and (interface is None or self._motion != motion):
+                self._error = problem or "场景限值已改变，请重新启动项目"
+                self._brake(self._error, release=True)
             # Core negotiates *before* replaying this instance's saved config.
             # Idle dry_run is a safe default, not a promise about a future start.
             if interface and self._running and self._dry_run:
