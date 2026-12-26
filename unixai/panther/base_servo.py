@@ -28,6 +28,10 @@ RESUME_LOG_INTERVAL_S = 2.0
 ZERO = (0.,) * 6
 
 
+class _OutputFailed(RuntimeError):
+    """An output failure requires a stop, even if the writer raised ValueError."""
+
+
 def _input_topic(args):
     topic = args.get("input_topic", INPUT_TOPIC)
     if "input_topics" in args:
@@ -68,10 +72,11 @@ def descriptor(config, drive_config):
               "groups": [{"name": "base", "offset": 0, "count": 6, "unit": "m/s", "resource": "base"}],
               "rate": {"max_hz": MAX_HZ, "expected_hz": hz, "watchdog_ms": WATCHDOG_MS,
                        "max_obs_age_ms": MAX_OBS_AGE_MS}}
-    # Older mounts predate this card. Use Panther's documented stowed-arm
-    # chassis envelope, never an inferred half-length from the turning circle.
+    # A mount can replace config.yaml entirely. Keep this fallback aligned
+    # with the shipped stowed-arm envelope (checked by the YAML test).
     footprint = copy.deepcopy(config.get("footprint", {
-        "shape": "circle", "half_width": .33, "radius": .37, "source": "configured",
+        "shape": "circle", "half_width": .33, "radius": .37, "source": "estimate",
+        "provenance": "Panther config.yaml defaults for stowed arms, no mounted footprint",
     }))
     if not isinstance(footprint, dict) or "half_width" not in footprint:
         raise ValueError("base_servo footprint requires half_width")
@@ -80,7 +85,7 @@ def descriptor(config, drive_config):
             v = footprint[key]
             if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
                 raise ValueError(f"base_servo footprint {key} must be positive finite metres")
-    if footprint.get("shape") == "circle" and "radius" in footprint:
+    if "radius" in footprint:
         if footprint.setdefault("turn_radius_m", footprint["radius"]) != footprint["radius"]:
             raise ValueError("base_servo footprint radius and turn_radius_m disagree")
     if footprint.get("turn_radius_m", footprint["half_width"]) < footprint["half_width"]:
@@ -156,6 +161,7 @@ class BaseServoPlugin:
         self._lease_until = 0.
         self._arm_time = 0.
         self._last_publish = self._last_apply = 0.
+        self._last_output_nonzero = False
         self._pending = None
         self._zero_count = 0
         self._stop_confirmed = True
@@ -239,6 +245,7 @@ class BaseServoPlugin:
             max_ttl_ms=MAX_TTL_MS,
             future_tolerance_ms=FUTURE_TOLERANCE_MS,
             require_observation=True,
+            reject_raw_bounds=True,
             min_stamp_ms=time.time() * 1000,
             require_live_lease=True,
         )
@@ -248,6 +255,7 @@ class BaseServoPlugin:
         self._reserved = True
         self._pending = None
         self._values = ZERO
+        self._last_output_nonzero = False
         self._lease_until = 0.
         self._zero_count = 0
         self._stop_confirmed = False
@@ -297,7 +305,12 @@ class BaseServoPlugin:
         if not ready.wait(8) or not self._process.is_alive():
             self._halt(stop=True)
             raise RuntimeError("control input receiver did not start")
-        return {**self.info(), "state": "ready"}
+        # The output thread can have lost its reader during receiver setup.
+        # Never mask that pause as a successful start or release its stop gate.
+        with self._lock:
+            if self._paused:
+                raise RuntimeError(self._error or "base_servo paused during start")
+            return self.info()
 
     def _halt(self, stop=False):
         with self._lock:
@@ -340,19 +353,26 @@ class BaseServoPlugin:
             if not self._stop_confirmed:
                 raise RuntimeError("base_servo stop is unconfirmed; explicit motion refused")
 
+    def _publish(self, values):
+        try:
+            matched = self._dry_run or self.device.servo_publish(values)
+        except Exception as exc:
+            raise _OutputFailed(str(exc)) from exc
+        if not matched:
+            kind = "nonzero" if any(values) else "zero"
+            raise _OutputFailed(f"{kind} output has no matched subscriber")
+        self._last_output_nonzero = any(values)
+        self._last_publish = time.monotonic()
+
     def _apply(self, values, _gripper=None):
         values = tuple(values)
         if self._rotate_only:
             values = (0., 0., 0., 0., 0., values[5])
-        matched = self._dry_run or self.device.servo_publish(values)
-        if any(values) and not matched:
-            raise RuntimeError("nonzero stream output has no matched subscriber")
+        self._publish(values)
         self._values = values
-        self._last_publish = self._last_apply = time.monotonic()
-        self._zero_count = 0 if any(values) or not matched else self._zero_count + 1
+        self._last_apply = self._last_publish
+        self._zero_count = 0 if any(values) else self._zero_count + 1
         self._stop_confirmed = self._zero_count >= 3
-        if not matched:
-            self._stop_failed("zero output has no matched subscriber")
         self._applied += 1
         if any(values) and self._resume_reason:
             reason, self._resume_reason = self._resume_reason, None
@@ -375,23 +395,25 @@ class BaseServoPlugin:
         self._pending = None
         self._zero_count = 0
         self._stop_confirmed = False
-        self._error = reason
+        # Preserve the triggering write error across subsequent stop retries.
+        self._error = self._error or reason
         self._hold()
 
     def _zero(self):
         try:
-            matched = self._dry_run or self.device.servo_publish(ZERO)
-            self._zero_count = self._zero_count + 1 if matched else 0
-            if not matched:
-                self._stop_failed("zero output has no matched subscriber")
+            self._publish(ZERO)
+        except _OutputFailed as exc:
+            # A failed zero still consumed this output slot. Do not retry at
+            # the 10 ms controller poll rate when no reader is present.
             self._last_publish = time.monotonic()
-            if self._zero_count >= 3:
-                self._stop_confirmed = True
-                if self._paused or not self._running:
-                    self._reserved = False
-                    self._stopped.set()
-        except Exception as exc:
             self._stop_failed(str(exc))
+            return
+        self._zero_count += 1
+        if self._zero_count >= 3:
+            self._stop_confirmed = True
+            if self._paused or not self._running:
+                self._reserved = False
+                self._stopped.set()
 
     def _accept(self, command, received):
         try:
@@ -399,21 +421,29 @@ class BaseServoPlugin:
             # owns all checks on the timestamps inside the command.
             if received < self._arm_time:
                 raise ValueError("command arrived before the current start/resume")
-            values = command.get("values") if isinstance(command, dict) else None
-            if isinstance(command, dict) and command.get("frame", "base_link") not in ("base_link", "body"):
-                raise ValueError("only body/base_link velocity commands are supported")
-            # ControlSink checks physical limits after slew limiting. Do not
-            # let the first small step hide an out-of-range requested speed.
-            if isinstance(values, (list, tuple)) and len(values) == 6:
-                for i, value in enumerate(values):
-                    if type(value) in (int, float) and not self._descriptor.lower[i] <= value <= self._descriptor.upper[i]:
-                        raise ValueError(f"{self._descriptor.joint_names[i]} outside Panther velocity limits")
+            # Navi echoes the negotiated descriptor periodically. Its ordinary
+            # twist carries no top-level frame. Only veto explicit conflicts
+            # from extensions; no one alias may override another declaration.
+            if isinstance(command, dict):
+                echo = command.get("control_interface", {})
+                if not isinstance(echo, dict):
+                    raise ValueError("control_interface must be an object")
+                for prefix, fields in (("control_interface.", echo), ("", command)):
+                    for key in ("frame", "frame_id"):
+                        if key not in fields or fields[key] == self._descriptor.frame:
+                            continue
+                        if not prefix and key == "frame" and fields[key] == "body":
+                            continue  # Legacy top-level name for the body frame.
+                        raise ValueError(f"{prefix}{key} must match Panther base_link")
             outcome = self._sink.submit(command)
             self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
             if outcome.applied:
-                self._lease_until = 0. if self._paused else outcome.expires_at_ms / 1000
+                self._lease_until = outcome.expires_at_ms / 1000
             else:
                 self._rejected += 1
+        except _OutputFailed as exc:
+            self._stop_failed(str(exc))
+            self._last_command = {"verdict": Verdict.ABORTED.value, "reason": str(exc)}
         except (ValueError, TypeError) as exc:
             self._rejected += 1
             self._last_command = {"verdict": Verdict.REJECTED.value, "reason": str(exc)}
@@ -447,9 +477,10 @@ class BaseServoPlugin:
             now = time.monotonic()
             if self._reserved and now - self._last_publish >= 1 / MAX_HZ:
                 if self._running and not self._paused and self._lease_until > now and any(self._values):
-                    if not self._dry_run and not self.device.servo_publish(self._values):
-                        raise RuntimeError("nonzero stream output has no matched subscriber")
-                    self._last_publish = now
+                    try:
+                        self._publish(self._values)
+                    except _OutputFailed as exc:
+                        self._stop_failed(str(exc))
                 else:
                     if any(self._values):
                         self._hold("command expiry")
@@ -474,7 +505,9 @@ class BaseServoPlugin:
                 state = "idle"
             elif self._paused:
                 state = "paused"
-            elif self._lease_until > time.monotonic() and any(self._values):
+            # Wall time can cross the lease deadline between output ticks.
+            # Only a real (or dry-run) write can report the return to zero.
+            elif self._last_output_nonzero:
                 state = "running"
             else:
                 state = "ready"

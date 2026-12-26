@@ -368,11 +368,12 @@ def build_plugins(config, namespace, device):
             plugins.append(SpatialMapPlugin(spatial, namespace))
 
     servo_cfg = enabled.get("base_servo", {})
-    if servo_cfg.get("enabled", on("base_drive")) is True:
+    # A string such as "false" must not opt a motion card into registration.
+    if servo_cfg.get("enabled", enabled.get("base_drive", {}).get("enabled")) is True:
         from base_servo import BaseServoPlugin
         # A legacy mount with no enable flag must never opt into motion.
-        servo_cfg = {"dry_run": True, **servo_cfg}
-        if "enabled" not in servo_cfg:
+        servo_cfg = dict(servo_cfg)
+        if "enabled" not in servo_cfg or "dry_run" not in servo_cfg:
             servo_cfg["dry_run"] = True
         servo = BaseServoPlugin(device, servo_cfg)
         device._base_servo = servo

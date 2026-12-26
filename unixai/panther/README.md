@@ -161,10 +161,16 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 ### 用 Navi 控制 Panther 底盘
 
-1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。未传这两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
+1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。完全省略两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
 2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。旧挂载启用了 `base_drive` 但缺伺服开关时也只注册空跑卡。明确设置 `enabled: false` 会隐藏卡片。挂载已明确启用且设置 `dry_run: false` 的现场配置会保留，启动前务必检查。部署配置重启生效。画布在停止或确认暂停后用 `config` 设置空跑和仅转向，下次启动或恢复生效。与当前配置冲突的 `start` 参数会被拒绝。
 3. 先保持空跑，核对 `info` 的 `input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
-4. 先验证分轴归零、全零、断流、暂停、停止和重启。实动必须另获授权。实际输出通路失去订阅者时，卡片暂停并保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后仍需显式恢复并发送新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
+4. 先验证分轴归零、全零、断流、暂停、停止和重启。实动必须另获授权。即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后，暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
+
+旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载可覆盖完整的 `config.yaml`，因此驱动保留同一组收臂尺寸作为缺项回退，由测试核对两处数值。未提供车身声明时标记为 `estimate` 并注明随包默认值来源。
+
+Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`。仅顶层 `frame` 兼容旧值 `body`。任何显式冲突都会拒绝整帧，包括同时声明 `frame: body` 和 `frame_id: map` 的情况。
+
+本次复用 AS2-W [#1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致。Panther 在构造共享 `ControlSink` 时显式启用 `reject_raw_bounds=True`，统一在仲裁和限步前拒绝原始速度越界。共享库默认行为不变。该项离线回归不能代替目标机器在 20 Hz 下的订阅稳定性与实际制动测试。
 
 Wire ActuCore `navi`'s `control/velocity` output to `base_servo`. Its
 `control_interface` declares `motus.control/1`, six body-frame SI values in
