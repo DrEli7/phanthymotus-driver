@@ -1946,7 +1946,11 @@ def build_plugins(config, namespace=None, ros2=None):
     native = BasicServerClient(config)
     nodes = S10Nodes(config, namespace or "", ros2) if ros2 is not None else None
     motion = S10MotionPlugin(native, nodes)
-    servo = S10LocoServoPlugin(native, ros2, motion, config=config.get("loco_servo", {}))
+    # The call-shaped cards also share the servo's chassis lifecycle lock.
+    # Retain their arbitration even when the streaming card is not registered.
+    servo_config = dict(config.get("loco_servo", {}))
+    servo_enabled = servo_config.pop("enabled", True) is True
+    servo = S10LocoServoPlugin(native, ros2, motion, config=servo_config if servo_enabled else {})
     motion.attach_servo(servo)
     navigation = (S10NavigationPlugin(native)
                   if str(config.get("model_variant", "standard")).lower() == "pro" else None)
@@ -1954,7 +1958,7 @@ def build_plugins(config, namespace=None, ros2=None):
         navigation.attach_servo(servo)
         servo.attach_navigation(navigation)
     plugins = [S10ModelPlugin(), S10StatePlugin(native, nodes), motion,
-               servo,
+               *([servo] if servo_enabled else []),
                S10SingleLightPlugin(native, "head"),
                S10SingleLightPlugin(native, "tail"),
                S10ChargePlugin(native)]

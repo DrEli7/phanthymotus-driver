@@ -1974,7 +1974,9 @@ def test_loco_servo_start_respects_explicitly_saved_live_configuration(monkeypat
     plugin = S10LocoServoPlugin(FakeNative({}), ros2=object())
     try:
         tool_schema = plugin.get_tool()["inputSchema"]
-        assert "dry_run" in tool_schema["x-action-params"]["start"]["params"]
+        assert {"start", "config"} <= set(tool_schema["properties"]["action"]["enum"])
+        assert tool_schema["properties"]["dry_run"]["type"] == "boolean"
+        assert set(tool_schema["x-action-params"]) == {"pause", "info"}
         assert "default" not in tool_schema["properties"]["dry_run"]
         assert plugin.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
         started = plugin.dispatch("start", {"input_topic": "/policy/velocity", "confirm": True})
@@ -2153,13 +2155,20 @@ def test_loco_servo_core_stream_validates_messages_and_watchdog_holds(monkeypatc
 
         time.sleep(0.06)
         subscriber.payloads.append(command([2.0, 0.0, 0.0, 0.0, 0.0, 0.0], seq=3))
+        wait_for(lambda: (plugin._last or {}).get("verdict") == "REJECTED")
+        assert "vx" in plugin._last["reason"]
+        assert len(native.calls) == 1
+
+        # A valid large step still slews from the last applied target.
+        subscriber.payloads.append(command([0.5, 0.0, 0.0, 0.0, 0.0, 0.0], seq=4))
         wait_for(lambda: (plugin._last or {}).get("verdict") == "CLAMPED")
         assert len(native.calls) == 2
         assert native.calls[-1][0][2]["X"] == pytest.approx(.06)
 
         time.sleep(0.06)
-        subscriber.payloads.append(command([0.1, 0.0, 0.2, 0.0, 0.0, 0.0], seq=4))
+        subscriber.payloads.append(command([0.1, 0.0, 0.2, 0.0, 0.0, 0.0], seq=5))
         wait_for(lambda: (plugin._last or {}).get("verdict") == "REJECTED")
+        assert "vz" in plugin._last["reason"]
         assert len(native.calls) == 2
 
         refused = plugin.dispatch("info", {})["refused"]

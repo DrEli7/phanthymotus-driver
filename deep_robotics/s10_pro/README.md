@@ -87,6 +87,27 @@ procedure cannot confirm plaintext or reports that the robot must be rebooted,
 the card start fails with the reason shown in the frontend; no execution command
 is sent. After a successful check, this driver uses TCP for basic_server.
 Dry-run loco_servo skips this transport handshake.
+
+### 将 Navi 速度接到 S10 Pro
+
+1. 保留随包 `loco_servo.dry_run: true`，在画布搜索 `loco_servo`，把 Navi 的 `cmd`
+   （端口 0，`control/velocity`）接入本卡，只接一路。旧挂载缺少整段配置时默认注册并空跑，
+   `enabled: false` 则不注册。未接线不会启动，也不会为错误接线准备模式或步态。
+2. 在卡片齿轮中设置速度档、只转不走和限步参数。保存后旧帧失效，修改规划上限后重启
+   Navi 重新读入。模型工具仅保留暂停和查询。人工配置、启动、停止和恢复仍从画布执行。
+   关闭空跑后启动或恢复可能改变底盘模式、步态并产生运动，需现场安全检查和单独授权，
+   仍受 `S10_MOTION_ENABLED` 及原有姿态和控制权检查约束。启动参数仅在订阅和必要的
+   准备成功后生效，失败或取消不会把临时实控参数写入历史配置。已连接且等待起身时，
+   启动已受理，站立检查通过后才会准备模式和步态。
+3. 查看 `info.topic_in` 和 `control_interface`，核对 `motus.control/1` 速度帧
+   `[vx, vy, vz, wx, wy, wz]`。仅前后 m/s 和偏航 rad/s 可动。先验证合法帧、单轴归零、
+   全零，再检查超限、未来时间戳、过期与断流。空跑应只更新计数，不发送原厂速度。
+   头部输出、非 `base_link` 坐标系和不一致的接线均拒绝。先检查原始限值再限步，
+   过期后的新帧也要先发零。姿态读取后与 TCP 写入前复核指令和观测期限，
+   超过任一期限只请求停车。读取异常暂停输出并请求停车，
+   发送失败检查 `stop_pending`、`stop_error`。TCP 发送成功不代表设备已停稳。
+   本次仅离线验证，未在真机测量制动时延和距离。
+
 `loco_servo` is the streaming counterpart for visual navigation policies. It
 subscribes on Core domain 42 through a loopback-only bridge process. The card defaults to dry run. Start/restart preserve the settings saved by the
 card; action schemas carry no stale defaults that could overwrite the gear form.
