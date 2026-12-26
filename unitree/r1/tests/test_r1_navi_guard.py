@@ -16,12 +16,39 @@ import pytest
 import yaml
 
 from common import lifecycle
+from common.control import sink as control_sink
 
 BASE = Path(__file__).resolve().parents[1]
 TOPIC = "/actucore/navi/cmd"
 SPEC = importlib.util.spec_from_file_location("r1_navi_servo", BASE / "loco_servo.py")
 servo = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(servo)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Drive the producer, sink watchdog and RPC deadline with the same ticks."""
+    class Clock:
+        ms = 10000
+
+        def time(self):
+            return (1798300000000 + self.ms) / 1000
+
+        def monotonic(self):
+            return self.ms / 1000
+
+        def advance(self, ms):
+            self.ms += ms
+
+        def sleep(self, seconds):
+            self.advance(round(seconds * 1000))
+
+    clock = Clock()
+    # No process-global time patch: pytest and IPC keep their own real clocks.
+    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(control_sink, "time", clock)
+    monkeypatch.setattr(servo, "time", clock)
+    return clock
 
 
 def frame(seq=1, vx=1.0, wz=0., **fields):
@@ -33,7 +60,7 @@ def frame(seq=1, vx=1.0, wz=0., **fields):
     return SimpleNamespace(data=json.dumps(command))
 
 
-def open_card(dry=False):
+def open_card(dry=False, *, advance=True):
     client = Mock()
     client.SetVelocity.return_value = client.StopMove.return_value = 0
     client.GetFsmId.return_value = (0, 811)
@@ -41,7 +68,8 @@ def open_card(dry=False):
     card._open = Mock()
     assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "running"
     # A real 10 Hz publisher advances beyond the activation millisecond.
-    time.sleep(.002)
+    if advance:
+        time.sleep(.002)
     return card, client
 
 
@@ -109,7 +137,7 @@ def test_sdk_failure_is_not_an_applied_velocity():
     assert card._info()["last"]["verdict"] == "REFUSED"
 
 
-def test_live_dry_handoff_brakes_and_discards_pre_resume_frames():
+def test_live_dry_handoff_brakes_and_discards_pre_resume_frames(clock):
     card, client = open_card()
     card._on_message(frame())
     assert card.dispatch("config", {"dry_run": True})["ok"]
@@ -125,13 +153,11 @@ def test_live_dry_handoff_brakes_and_discards_pre_resume_frames():
     assert client.SetVelocity.call_args.args[0] == pytest.approx(0.4)
 
 
-def test_timer_checks_expiry_and_ignores_previous_subscription():
+def test_timer_checks_expiry_and_ignores_previous_subscription(clock):
     card, client = open_card()
     old_sink = card._sink
-    now = 1000
-    old_sink._clock = lambda: now
     card._on_message(frame(ttl_ms=200))
-    now += 201
+    clock.advance(201)
     card._tick()
     client.StopMove.assert_called_once()
     card.dispatch("stop", {})
@@ -208,14 +234,11 @@ def test_descriptor_uses_existing_r1_dimensions_and_angular_units():
     assert {"name": "loco_servo", "type": "actuator"} in manifest["cards"]
 
 
-def test_late_fsm_read_cannot_revive_command(monkeypatch):
+def test_late_fsm_read_cannot_revive_command(clock):
     card, client = open_card()
-    now = time.time()
-    monkeypatch.setattr(servo.time, "time", lambda: now)
 
     def stale_read():
-        nonlocal now
-        now += 0.6
+        clock.advance(600)
         return 0, 811
 
     client.GetFsmId.side_effect = stale_read
@@ -295,8 +318,9 @@ def rpc_module():
     return rpc
 
 
-def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch):
+def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch, clock):
     rpc = rpc_module()
+    monkeypatch.setattr(rpc, "time", clock)
     proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
     proxy._cmd_q, proxy._result_q = Queue(), Queue()
     proxy._seq, proxy._lock = 0, threading.Lock()
@@ -314,7 +338,7 @@ def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch):
     proxy._cmd_q.put({**command, "deadline": expired})
     proxy._cmd_q.put({**command, "seq": 3, "deadline": time.monotonic()+.01})
     proxy._cmd_q.put({**command, "seq": 4, "admit_by": expired})
-    proxy._cmd_q.put({**command, "seq": 2})
+    proxy._cmd_q.put({**command, "seq": 2, "admit_by": clock.monotonic() + rpc.SERVO_RPC_S})
     proxy._cmd_q.put(None)
     sdk = Mock()
     sdk.SetVelocity.return_value = 0
@@ -419,33 +443,97 @@ def test_rejected_config_cannot_persist_disabled_standing_check():
 
 
 @pytest.mark.parametrize("stop_code", [0, 9])
-def test_arriving_frame_checks_expiry_before_overwriting_lease(stop_code):
+def test_arriving_frame_checks_expiry_before_overwriting_lease(stop_code, clock):
     card, client = open_card()
-    now = 1000
-    card._sink._clock = lambda: now
     card._on_message(frame())
     client.StopMove.return_value = stop_code
-    now += 201
-    card._on_message(frame(2))
+    clock.advance(201)
+    next_frame = frame(2)
+    clock.advance(1)
+    card._on_message(next_frame)
     client.StopMove.assert_called_once()
     assert client.SetVelocity.call_count == (2 if stop_code == 0 else 1)
+    assert card.stop_fault is bool(stop_code)
     vx, vy, wz, duration = client.SetVelocity.call_args.args
     assert vx == pytest.approx(0.4)
     assert servo.MIN_SERVO_LEASE_S <= duration <= 0.2
 
 
+@pytest.mark.parametrize("generated,delay,braking,expected", [
+    (199, 0, 0, "continuing"),       # previous lease is still live
+    (199, 5, 0, "refused"),          # queued before the boundary
+    (200, 0, 0, "restarted"),        # deadline is inclusive
+    (201, 5, 0, "restarted"),
+    (201, 1, 49, "restarted"),       # exactly 150 ms left
+    (201, 1, 50, "refused"),         # 149 ms left after braking
+    (201, 1, 200, "refused"),
+])
+def test_expiry_checks_when_the_new_frame_was_sent_and_when_it_can_run(
+        clock, generated, delay, braking, expected):
+    card, client = open_card()
+    card._on_message(frame())
+    clock.advance(generated)
+    successor = frame(2)
+    clock.advance(delay)
+
+    def brake():
+        clock.advance(braking)
+        return 0
+
+    client.StopMove.side_effect = brake
+    card._on_message(successor)
+    outputs = [c[0] for c in client.method_calls if c[0] in ("SetVelocity", "StopMove")]
+    if expected == "refused":
+        assert outputs == ["SetVelocity", "StopMove"]
+        assert card._info()["last"]["verdict"] == "REFUSED"
+        return
+    if expected == "continuing":
+        assert outputs == ["SetVelocity", "SetVelocity"]
+        assert client.SetVelocity.call_args.args[0] == pytest.approx(.8)
+    else:
+        assert outputs == ["SetVelocity", "StopMove", "SetVelocity"]
+        assert client.SetVelocity.call_args.args[0] == pytest.approx(.4)
+    assert client.SetVelocity.call_args.args[3] == pytest.approx((200 - delay - braking) / 1000)
+
+
+def test_observation_expiry_can_precede_command_deadline(clock):
+    card, client = open_card()
+    card._on_message(frame(obs_stamp_ms=int(clock.time() * 1000) - 340))
+    clock.advance(161)
+    successor = frame(2)
+    clock.advance(4)
+    card._tick()
+    card._on_message(successor)
+    client.StopMove.assert_called_once()
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.4)
+
+
+def test_expired_timer_never_weakens_the_explicit_resume_boundary(clock):
+    card, client = open_card()
+    card._on_message(frame())
+    clock.advance(202)
+    queued = frame(2)
+    card.dispatch("pause", {})
+    card.dispatch("resume", {})
+    clock.advance(5)
+    card._tick()
+    card._on_message(queued)
+    assert client.SetVelocity.call_count == 1
+    card._on_message(frame(3))
+    assert client.SetVelocity.call_count == 2
+
+
 @pytest.mark.parametrize("dry", [True, False])
-def test_stale_timer_after_switch_or_resume_cannot_brake_idle_base(dry):
+def test_stale_timer_after_switch_or_resume_cannot_brake_idle_base(dry, clock):
     card, client = open_card(dry)
-    now = 1000
-    card._sink._clock = lambda: now
     card._on_message(frame())
     if dry:
         assert card.dispatch("config", {"dry_run": False})["ok"]
     else:
         card.dispatch("pause", {})
         card.dispatch("resume", {})
-    now += 201
+    clock.advance(201)
     card._tick()
     assert client.StopMove.call_count == (0 if dry else 1)
 
@@ -470,7 +558,7 @@ def test_same_topic_twice_is_still_two_connections():
 
 
 @pytest.mark.parametrize("short", [1, 8, 100, 149])
-def test_short_lease_never_rounds_up_and_brakes(short):
+def test_short_lease_never_rounds_up_and_brakes(short, clock):
     card, client = open_card()
     card._on_message(frame())
     card._on_message(frame(2, ttl_ms=short))
@@ -479,7 +567,7 @@ def test_short_lease_never_rounds_up_and_brakes(short):
     assert card._info()["last"]["verdict"] == "REFUSED"
 
 
-def test_observation_lease_also_has_a_floor():
+def test_observation_lease_also_has_a_floor(clock):
     card, client = open_card()
     card._on_message(frame(obs_stamp_ms=int(time.time()*1000)-400))
     client.SetVelocity.assert_not_called()
@@ -504,18 +592,16 @@ def test_dry_run_reflects_motion_gates_without_writes(busy):
 
 
 @pytest.mark.parametrize("stop_code", [0, 9])
-def test_navi_restart_needs_explicit_resume_and_new_frames(stop_code, monkeypatch):
+def test_navi_restart_needs_explicit_resume_and_new_frames(stop_code, clock):
     card, client = open_card()
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now)
     card._on_message(frame(3500))
-    now += .01
+    clock.advance(10)
     client.StopMove.return_value = stop_code
     reset_frame = frame(1, control_interface=card._interface())
     card._on_message(reset_frame)
     assert card._info()["restart_pending"] and card._info()["state"] == "paused"
     client.StopMove.assert_called_once()
-    now += .01
+    clock.advance(10)
     backlog = frame(3501)
     card._on_message(backlog)
     assert client.SetVelocity.call_count == 1
@@ -529,20 +615,18 @@ def test_navi_restart_needs_explicit_resume_and_new_frames(stop_code, monkeypatc
     card._on_message(reset_frame)
     card._on_message(backlog)
     assert client.SetVelocity.call_count == 1
-    now += .01
+    clock.advance(10)
     card._on_message(frame(2))
     assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.4)
 
 
-def test_replayed_or_malformed_low_seq_cannot_open_a_new_session(monkeypatch):
+def test_replayed_or_malformed_low_seq_cannot_open_a_new_session(clock):
     card, client = open_card()
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now)
     early = frame(1)
-    now += .01
+    clock.advance(10)
     card._on_message(frame(3500))
-    now += .01
+    clock.advance(10)
     for message in [early, frame(1, vx=100.), frame(1, stamp_ms=10**15),
                     frame(1, source="foreign")]:
         card._on_message(message)
@@ -582,14 +666,13 @@ def test_refusal_throttle_and_stop_failure_logged(capsys):
 
 
 @pytest.mark.parametrize("change", ["live", "resume", "restart"])
-def test_same_millisecond_packets_cannot_cross_handover(change, monkeypatch):
-    now = 1798300000.001
-    monkeypatch.setattr(time, "time", lambda: now)
-    card, client = open_card(change == "live")
+def test_same_millisecond_packets_cannot_cross_handover(change, clock):
+    clock.ms = 1
+    card, client = open_card(change == "live", advance=False)
     if change != "live":
         card._on_message(frame())
         client.SetVelocity.assert_not_called()
-        now += .01
+        clock.advance(10)
     queued = frame(2)
     card._on_message(frame(1))
     before = client.SetVelocity.call_count
@@ -604,7 +687,7 @@ def test_same_millisecond_packets_cannot_cross_handover(change, monkeypatch):
         card.dispatch("start", {"input_topic": TOPIC})
     card._on_message(queued)
     assert client.SetVelocity.call_count == before
-    now += .01
+    clock.advance(10)
     card._on_message(frame(3))
     assert client.SetVelocity.call_count == before + 1
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.4)
@@ -628,16 +711,14 @@ def test_conflicting_wire_metadata_brakes(fields):
 
 
 @pytest.mark.parametrize("reason", ["reject", "expire", "pause"])
-def test_dry_run_clears_a_stale_preview(reason):
+def test_dry_run_clears_a_stale_preview(reason, clock):
     card, client = open_card(True)
-    now = 1000
-    card._sink._clock = lambda: now
     card._on_message(frame())
     assert card._info()["last_twist"][0] == .4
     if reason == "reject":
         card._on_message(frame(2, vx=9.))
     elif reason == "expire":
-        now += 201
+        clock.advance(201)
         card._tick()
     else:
         card.dispatch("pause", {})
@@ -710,3 +791,60 @@ def test_stalled_worker_cannot_accumulate_commands(monkeypatch):
     assert proxy._cmd_q.qsize() == 2
     assert proxy.StopMoveForServo() == 3104
     assert proxy._cmd_q.qsize() == 2
+
+
+@pytest.mark.parametrize("recovery_ret", [0, 3104, False, None, TimeoutError()])
+def test_only_explicit_recovery_after_failed_streaming_stop_gets_ordinary_budget(recovery_ret):
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def StopMoveForServo(self):
+            self.calls.append("stream")
+            return 3104
+
+        def StopMove(self):
+            self.calls.append("recovery")
+            if isinstance(recovery_ret, Exception):
+                raise recovery_ret
+            return recovery_ret
+
+    card, _ = open_card()
+    card._client = client = Client()
+    assert card.dispatch("pause", {})["code"] == "STOP_UNCONFIRMED"
+    assert card.dispatch("resume", {})["code"] == "STOP_UNCONFIRMED"
+    assert client.calls == ["stream"]
+    result = card.dispatch("stop", {})
+    assert client.calls == ["stream", "recovery"]
+    if type(recovery_ret) is int and recovery_ret == 0:
+        assert result["state"] == "idle"
+        assert not card.stop_fault
+    else:
+        assert result["code"] == "STOP_UNCONFIRMED"
+        assert card.stop_fault
+        card.stop()
+        assert client.calls == ["stream", "recovery", "stream"]
+        assert card.stop_fault
+
+
+def test_ordinary_stop_budget_bounds_lock_wait_and_late_delivery(clock, monkeypatch):
+    rpc = rpc_module()
+    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
+    proxy._cmd_q, proxy._result_q = Queue(), Queue()
+    proxy._seq, proxy._lock = 0, threading.Lock()
+    with proxy._lock:
+        assert proxy._call("loco", "StopMove", timeout=.005) is None
+    assert proxy._cmd_q.empty()
+    monkeypatch.setattr(rpc, "time", clock)
+    proxy._result_q.put({"seq": 1, "result": 0})
+    assert proxy.StopMove() == 0
+    cmd = proxy._cmd_q.get_nowait()
+    assert cmd["servo"] is False
+    assert cmd["admit_by"] == clock.monotonic() + 15.
+    clock.advance(15001)
+    proxy._cmd_q.put(cmd)
+    proxy._cmd_q.put(None)
+    sdk = Mock()
+    rpc._serve(proxy._cmd_q, proxy._result_q, {"loco": sdk})
+    assert "expired" in proxy._result_q.get_nowait()["error"]
+    sdk.StopMove.assert_not_called()

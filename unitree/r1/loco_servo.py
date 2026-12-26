@@ -250,6 +250,12 @@ def _single_topic(args):
     return unique.pop() if len(unique) == 1 else ""
 
 
+def _lease_end_ms(command):
+    """Earlier Unix deadline on a packet already screened by ControlSink."""
+    return min(command["stamp_ms"] + command["ttl_ms"],
+               command["obs_stamp_ms"] + MAX_OBS_AGE_MS)
+
+
 def _wire_problem(command, source):
     """Check the configured producer and any explicit coordinate metadata."""
     if not isinstance(command, dict) or command.get("gripper") is not None:
@@ -298,6 +304,8 @@ class LocoServoPlugin:
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not 0 < self._expected_hz <= MAX_HZ:
             raise ValueError(f"loco_servo.expected_hz must be in (0, {MAX_HZ}]")
+        # r1_sz once showed applied=33, refused=0 on an unmoving dry run.
+        # Keep dry_run visible in both info and the downstream descriptor.
         self._default_dry = self._dry_run = config.get("dry_run", True)
         # Core's head stream also carries six twist values, often without an
         # interface echo. Bind one expected producer even on the first frame.
@@ -335,6 +343,7 @@ class LocoServoPlugin:
         self._stop_fault = False
         self._active = False
         self._since_ms = 0
+        self._lease_end_ms = 0
         self._epoch = 0
         self._source = ""
         self._last_seq = None
@@ -583,7 +592,7 @@ class LocoServoPlugin:
         self._running = self._paused = False
         self._sink = None
         self._epoch += 1
-        if must_brake and self._hold(force_live=self._stop_fault):
+        if must_brake and self._hold(recover_fault=self._stop_fault):
             self._stop_fault = False
         self._close(self._sub_node, self._ticker)
         self._sub_node = self._ticker = None
@@ -764,13 +773,19 @@ class LocoServoPlugin:
             finally:
                 node.destroy_node()
 
-    def _rearm(self, *, strict_after=False):
+    def _rearm(self, *, strict_after=False, expired_at_ms=None):
         self._epoch += 1
         # A packet queued just before a handover can share its Unix millisecond.
         # Never authorize it, even if the callback runs after the mode switch.
         now = int(time.time() * 1000)
-        floor = max(now, self._last_stamp) + 1 if strict_after else now
+        if expired_at_ms is not None:
+            # A fresh packet may itself trigger expiry. Brake first, but the
+            # end of the previous lease, not the end of StopMove, is the floor.
+            floor = expired_at_ms
+        else:
+            floor = max(now, self._last_stamp) + 1 if strict_after else now
         self._since_ms = max(self._since_ms, floor)
+        self._lease_end_ms = 0
         if not self._active and not self._stop_fault:
             self._last_twist = [0., 0., 0.]
         self._fsm_checked_at = float("-inf")
@@ -822,6 +837,8 @@ class LocoServoPlugin:
             if not outcome.applied or self._apply_error:
                 self._reject(self._apply_error or outcome.reason)
                 return
+            self._lease_end_ms = (_lease_end_ms(command) if any(command["values"])
+                                  else command["stamp_ms"] + WATCHDOG_MS)
             self._source = command["source"]
             self._last_command = {"verdict": outcome.verdict.name, "reason": outcome.reason,
                                   "at": time.time(), "seq": command["seq"]}
@@ -850,7 +867,7 @@ class LocoServoPlugin:
     def _watchdog(self, *_args):
         if self._active and not self._stop_fault:
             self._hold()
-        self._rearm()
+        self._rearm(expired_at_ms=self._lease_end_ms)
 
     def _apply(self, values, _gripper=None):
         if self._stop_fault or self._paused or self._shutdown:
@@ -876,8 +893,7 @@ class LocoServoPlugin:
         if self._command is not None:
             cmd = self._command
             now = time.time() * 1000
-            left = min(cmd["ttl_ms"] - (now - cmd["stamp_ms"]),
-                       MAX_OBS_AGE_MS - (now - cmd["obs_stamp_ms"]))
+            left = _lease_end_ms(cmd) - now
             if left < MIN_SERVO_LEASE_S * 1000 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
                 self._apply_error = "指令或观测剩余有效期不足，拒绝下发"
                 return
@@ -908,13 +924,17 @@ class LocoServoPlugin:
         self._last_twist = [vx, vy, wz]
         self._applied += 1
 
-    def _hold(self, *_args, force_live=False):
+    def _hold(self, *_args, recover_fault=False):
         self._holds += 1
-        if self._dry_run and not force_live:
+        if self._dry_run and not recover_fault:
             self._last_twist = [0., 0., 0.]
             return True
         try:
-            if hasattr(type(self._client), "StopMoveForServo"):
+            # Only an explicit stop after a latched fault gets the ordinary
+            # StopMove budget. Never retry a streaming brake or a shutdown.
+            if recover_fault and not self._shutdown:
+                ret = self._client.StopMove()
+            elif hasattr(type(self._client), "StopMoveForServo"):
                 ret = self._client.StopMoveForServo()
             else:
                 ret = self._client.StopMove()

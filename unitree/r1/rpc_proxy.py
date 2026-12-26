@@ -221,7 +221,12 @@ class RpcProxy:
               deadline: float | None = None, minimum=None, servo=False, **kwargs):
         channel = self._aux if self._aux is not None and client != "loco" else self
         t_want = time.monotonic()
-        if not channel._lock.acquire(timeout=SERVO_RPC_S if servo else -1):
+        # An explicit fault-recovery stop uses the regular SDK timeout, but
+        # queue/lock wait must fit in the same RPC budget as its response.
+        budget = SERVO_RPC_S if servo else None
+        if not servo and client == "loco" and method == "StopMove":
+            budget = timeout
+        if not channel._lock.acquire(timeout=budget if budget is not None else -1):
             return None
         try:
             if self._closed or (getattr(self, "_proc", None) and not self._proc.is_alive()):
@@ -230,7 +235,7 @@ class RpcProxy:
             if waited > 0.5:
                 print(f"[RpcProxy] {client}.{method} waited {waited:.2f}s for the RPC lock",
                       flush=True)
-            admit_by = t_want + SERVO_RPC_S if servo else float("inf")
+            admit_by = t_want + budget if budget is not None else float("inf")
             if time.monotonic() >= admit_by:
                 return None
             if deadline is not None and not 0 < minimum <= deadline - time.monotonic():
@@ -246,7 +251,7 @@ class RpcProxy:
             except Full:
                 return None
             t0 = time.monotonic()
-            if servo:
+            if budget is not None:
                 timeout = admit_by - t0
             while True:
                 remaining = timeout - (time.monotonic() - t0)
