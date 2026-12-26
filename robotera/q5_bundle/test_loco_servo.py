@@ -6,6 +6,8 @@ import socket
 from pathlib import Path
 import sys
 import time
+from concurrent.futures import Future
+from threading import Event, Thread
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -116,6 +118,16 @@ def test_manifest_mounted_missing_disabled_and_no_boot_action():
             assert "resume" not in bundle.get_all_tools()[0]["inputSchema"]["x-action-params"]
 
 
+@pytest.mark.parametrize("extra,allowed", [({}, False), ({"enabled": True}, True)])
+def test_default_visibility_does_not_create_deployment_permission(extra, allowed):
+    config = dict(allow_live=True, calibration=calibration(), **extra)
+    bundle = main.Q5Bundle({"plugins": {"loco_servo": config}}, "test", None, Mock())
+    assert len(bundle.get_all_tools()) == 1
+    assert bundle._plugins[0].allow_live is allowed
+    assert bundle._plugins[0].dry
+    assert bundle.get_all_tools()[0]["control_interface"]["footprint"]["source"] == "estimate"
+
+
 @pytest.mark.parametrize("args", [{}, {"input_topics": ["/one", "/two"]}, {"input_topic": "relative"},
                                   {"input_topic": "/one", "input_topics": ["/two"]},
                                   {"input_topic": "/a//b"}, {"input_topics": []}])
@@ -193,7 +205,9 @@ def test_duplicate_and_owner_protection(rig):
 def test_existing_manual_owner_and_pause_from_base_cancel(rig):
     p = rig.plugin
     rig.base._active_action = {"action_id": "manual"}
+    assert p.dispatch("config", {"dry_run": False})["ok"]
     assert not p.dispatch("start", {"input_topic": "/one"})["ok"]
+    assert p.dry
     rig.base._active_action = None
     start(rig)
     p._accept(message(rig.time))
@@ -346,6 +360,56 @@ def test_sdk_stale_service_and_retained_fsm():
     assert not client.servo_lifecycle_active()
     client._lifecycle_verified = time.monotonic()
     assert client.servo_lifecycle_active()
+
+
+@pytest.mark.parametrize("old_first", [True, False])
+def test_retired_lifecycle_reply_cannot_verify_or_retire_next_query(monkeypatch, old_first):
+    now = 1.
+    monkeypatch.setattr(q5_sdk_client.time, "monotonic", lambda: now)
+    client = q5_sdk_client.Q5SdkClient()
+    old, new = Future(), Future()
+    active = NS(current_state=NS(label="active"))
+
+    def begin(future):
+        client._node = Mock()
+        client._lifecycle_request_type = object
+        client._lifecycle_client = Mock()
+        client._lifecycle_client.call_async.return_value = future
+        client._refresh_lifecycle_state()
+
+    begin(old)
+    client.stop()
+    now = 5.
+    begin(new)
+    now = 5.2
+    if old_first:
+        old.set_result(active)
+        assert not client.servo_lifecycle_active()
+        client._refresh_lifecycle_state()
+        client._lifecycle_client.call_async.assert_called_once()
+    new.set_result(active)
+    if not old_first:
+        old.set_exception(RuntimeError("old connection failed"))
+    assert client.servo_lifecycle_active()
+    now = 7.
+    assert not client.servo_lifecycle_active()  # aged from 5.0, not 5.2
+    client.stop()
+    assert client.get_lifecycle_state() == "unknown"
+
+
+def test_lifecycle_query_error_clears_cached_active_and_allows_next_poll():
+    client = q5_sdk_client.Q5SdkClient()
+    svc = client._lifecycle_client = Mock()
+    client._lifecycle_request_type = object
+    done = Future()
+    done.set_result(NS(current_state=NS(label="active")))
+    svc.call_async.side_effect = [done, RuntimeError("unavailable"), done]
+    for expected in (True, False, True):
+        client._refresh_lifecycle_state()
+        assert client.servo_lifecycle_active() is expected
+    svc.service_is_ready.return_value = False
+    client._refresh_lifecycle_state()
+    assert not client.servo_lifecycle_active()
 
 
 def test_controller_needs_verified_reader_and_single_writer():
@@ -692,3 +756,98 @@ def test_single_source_and_utf8_packet_limit():
     channel.sendall.assert_not_called()
     servo_input._forward(channel, node, "/one", NS(data="x" * 65536))
     channel.sendall.assert_called_once_with(b"x" * 65536)
+
+
+@pytest.mark.parametrize("cause", ["conflict", "oversized", "invalid_utf8", "ros", "socket"])
+def test_callback_closes_once_and_ignores_all_later_messages(cause):
+    node, channel = Mock(), Mock()
+    node.count_publishers.return_value = 2 if cause == "conflict" else 1
+    if cause == "ros":
+        node.count_publishers.side_effect = RuntimeError("DDS error")
+    if cause == "socket":
+        channel.sendall.side_effect = socket.timeout()
+    forward = servo_input._Forwarder(channel, node, "/one")
+    packet = {"oversized": "x" * 65537, "invalid_utf8": "\ud800"}.get(cause, "{}")
+    forward(NS(data=packet))
+    for _ in range(10):
+        forward(NS(data="{}"))
+    assert forward.failed
+    node.count_publishers.assert_called_once_with("/one")
+    node.get_logger.return_value.error.assert_called_once()
+    channel.shutdown.assert_called_once_with(socket.SHUT_WR)
+    assert channel.sendall.call_count == int(cause == "socket")
+
+
+def test_reader_fault_brakes_before_retiring_outside_base_lock(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    channel = p.receiver
+    entered, release, inspected = Event(), Event(), Event()
+    channel.read.return_value = b"{bad JSON"
+
+    def close():
+        entered.set()
+        release.wait(3)
+
+    def inspect():
+        rig.base.dispatch("info", {})
+        inspected.set()
+
+    channel.close.side_effect = close
+    worker = Thread(target=p._read, args=(channel,))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+        assert p.state == "paused" and p.receiver is None
+        assert rig.base._driver.servo.call_count == 2
+        inspector = Thread(target=inspect)
+        inspector.start()
+        assert inspected.wait(1)
+        inspector.join(1)
+    finally:
+        release.set()
+        worker.join(1)
+    assert not worker.is_alive() and rig.base.servo_owner is p
+    channel.close.assert_called_once()
+    rig.odom._on_msg(odometry(rig.time))
+    assert not p.stop()["ok"]  # same wall timestamp as the brake
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    assert p.stop()["ok"] and rig.base.servo_owner is None
+
+
+def test_stop_during_handshake_fences_retired_start(rig, monkeypatch):
+    entered, release, stopped = Event(), Event(), Event()
+    old, current = Mock(), Mock()
+    p = rig.plugin
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    results = []
+
+    def delayed(topic):
+        entered.set()
+        release.wait(3)
+        return old
+
+    def replace():
+        p.stop()
+        stopped.set()
+
+    monkeypatch.setattr(servo, "Input", delayed)
+    pending = Thread(target=lambda: results.append(p.dispatch("start", {"input_topic": "/old"})))
+    pending.start()
+    try:
+        assert entered.wait(1)
+        stopper = Thread(target=replace)
+        stopper.start()
+        assert stopped.wait(1)
+        stopper.join(1)
+        monkeypatch.setattr(servo, "Input", lambda topic: current)
+        assert p.dispatch("start", {"input_topic": "/new"})["dry_run"]
+    finally:
+        release.set()
+        pending.join(1)
+    assert not pending.is_alive() and not results[0]["ok"]
+    old.close.assert_called_once()
+    assert p.receiver is current and p.topic == "/new" and not rig.writes
+    assert rig.base.servo_owner is None

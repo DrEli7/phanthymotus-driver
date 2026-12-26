@@ -54,6 +54,7 @@ class Plugin:
         self.state = "idle"
         self.topic = ""
         self.receiver = self.sink = None
+        self._opening = None
         self.moving = False
         self.motion_deadline_ms = None
         self.fault = ""
@@ -110,7 +111,7 @@ class Plugin:
             "force_torque": None, "dry_run": self.dry, "rotate_only": self.rotate,
         }
         if not self.calibration_error:
-            interface["footprint"] = {"shape": "box", "source": "operator-declared",
+            interface["footprint"] = {"shape": "box", "source": "estimate",
                                       "half_width": c["half_width_m"], "half_length": c["half_length_m"],
                                       "turn_radius_m": math.hypot(c["half_width_m"], c["half_length_m"])}
         return interface
@@ -152,6 +153,8 @@ class Plugin:
         return self.dispatch("stop", {})
 
     def dispatch(self, action, args):
+        if action in ("start", "resume"):
+            return self._start_input(action, args)
         with self.lock:
             if action == "info":
                 return {"state": self.state, "input": self.topic, "control_interface": self.interface(),
@@ -170,6 +173,8 @@ class Plugin:
             if self.fault:
                 return _error(self.fault)
             if action == "config":
+                if self._opening is not None:
+                    return _error("请先停止正在建立的伺服订阅")
                 config = args.get("config", args)
                 if (("config" in args and len(args) != 1) or not isinstance(config, dict)
                         or set(config) - {"dry_run", "rotate_only"}
@@ -188,30 +193,6 @@ class Plugin:
                 self.config_error = ""
                 return {"ok": True, "state": self.state, "dry_run": dry, "rotate_only": rotate,
                         "control_interface": self.interface()}
-            if action == "start":
-                if self.config_error:
-                    return _error(self.config_error)
-                try:
-                    if set(args) - {"input_topics", "input_topic", "instance_id"}:
-                        raise ValueError("start 只接受话题接线，参数请在停止后通过 config 设置")
-                    topic = _topic(args)
-                except ValueError as exc:
-                    if self.state == "idle":
-                        self.dry = True
-                    return _error(str(exc))
-                if self.state != "idle":
-                    return ({"state": self.state, "input": self.topic} if topic == self.topic
-                            else _error("先停止当前话题"))
-                result = self._open(topic)
-                if result["state"] == "error":
-                    self.dry = True
-                return result
-            if action == "resume":
-                if self.state != "paused":
-                    return _error("只有暂停状态可恢复")
-                if set(args) - {"instance_id"}:
-                    return _error("resume 不接受修改接线或配置")
-                return self._open(self.topic)
             return None
 
     def _invalid_config(self, reason):
@@ -238,22 +219,71 @@ class Plugin:
             self.braked_ms = None
         return problem
 
-    def _open(self, topic):
-        if self.base and self.base.busy():
-            return _error("base_drive 正在执行，请先显式取消并确认停稳")
-        if not self.dry and (self.blocker or self.braked_ms is not None):
-            return _error(self.blocker or "请先 stop 确认停稳")
+    def _start_input(self, action, args):
+        with self.lock:
+            if self.fault or self._opening is not None:
+                return _error(self.fault or "已有伺服订阅正在建立")
+            if action == "start":
+                if self.config_error:
+                    return _error(self.config_error)
+                try:
+                    if set(args) - {"input_topics", "input_topic", "instance_id"}:
+                        raise ValueError("start 只接受话题接线，参数请在停止后通过 config 设置")
+                    topic = _topic(args)
+                except ValueError as exc:
+                    if self.state == "idle":
+                        self.dry = True
+                    return _error(str(exc))
+                if self.state != "idle":
+                    return ({"state": self.state, "input": self.topic} if topic == self.topic
+                            else _error("先停止当前话题"))
+            else:
+                if self.state != "paused":
+                    return _error("只有暂停状态可恢复")
+                if set(args) - {"instance_id"}:
+                    return _error("resume 不接受修改接线或配置")
+                topic = self.topic
+            if self.base and self.base.busy():
+                if action == "start":
+                    self.dry = True
+                return _error("base_drive 正在执行，请先显式取消并确认停稳")
+            if not self.dry and (self.blocker or self.braked_ms is not None):
+                return _error(self.blocker or "请先 stop 确认停稳")
+            token = self._opening = object()
+
+        # Handshake and failed-start cleanup may block. Keep the base lock
+        # free and recheck cancellation and ownership after the handshake.
         channel = None
         try:
             channel = Input(topic)
-            if not self.dry:
-                problem = self._check()
-                if problem:
-                    channel.close()
-                    return _error(problem)
-                if not self.base.claim_servo(self):
-                    channel.close()
-                    return _error("无法取得底盘控制权")
+            with self.lock:
+                if self._opening is not token:
+                    return _error("伺服启动已取消")
+                result = self._open(topic, channel)
+                if result["state"] == "running":
+                    channel = None  # the reader now owns cleanup
+                return result
+        except Exception as exc:
+            return _error(f"无法建立伺服订阅，{exc}")
+        finally:
+            with self.lock:
+                if self._opening is token:
+                    self._opening = None
+                    if action == "start" and self.state == "idle":
+                        self.dry = True
+            if channel is not None:
+                channel.close()
+
+    def _open(self, topic, channel):
+        if self.base and self.base.busy():
+            return _error("base_drive 正在执行，请先显式取消并确认停稳")
+        if not self.dry:
+            problem = self._check()
+            if problem:
+                return _error(problem)
+            if not self.base.claim_servo(self):
+                return _error("无法取得底盘控制权")
+        try:
             if self.state == "paused" and self.sink is not None:
                 # A pause retires the receiver, not the source's sequence.
                 self.sink.rearm(min_stamp_ms=_wall() + 1)
@@ -270,19 +300,17 @@ class Plugin:
             self.receiver = channel
             self.state, self.topic, self.reason = "running", topic, ""
             threading.Thread(target=self._read, args=(channel,), name="q5_navi", daemon=True).start()
-        except Exception as exc:
-            if channel:
-                channel.close()
+        except Exception:
             if self.base and self.base.servo_owner is self:
                 self.base.release_servo(self)
             self.state, self.receiver = "idle", None
-            return _error(f"无法建立伺服订阅，{exc}")
+            raise
         return {"state": self.state, "input": topic, "dry_run": self.dry,
                 "control_interface": self.interface()}
 
     def _read(self, channel):
-        while True:
-            try:
+        try:
+            while True:
                 raw = channel.read()
                 with self.lock:
                     if channel is not self.receiver:
@@ -290,11 +318,16 @@ class Plugin:
                     self._tick()
                     if raw is not None and channel is self.receiver:
                         self._accept(json.loads(raw))
-            except Exception as exc:
-                with self.lock:
-                    if channel is self.receiver:
-                        self._reject(f"接收异常，{exc}", pause=True)
-                return
+                    if channel is not self.receiver:
+                        return
+        except Exception as exc:
+            with self.lock:
+                if channel is self.receiver:
+                    self._reject(f"接收异常，{exc}", pause=True)
+        finally:
+            # The detached reader exits on its next packet/20 ms timeout.
+            # Only this thread waits for its child, always outside motion_lock.
+            channel.close()
 
     def _brake(self):
         if self.sink:
@@ -318,11 +351,11 @@ class Plugin:
             self.last.update(stop_write="failed", verdict="stop_failed")
 
     def _close(self, stop, *, brake=True):
-        receiver, self.receiver = self.receiver, None
+        if self._opening is not None and self.state == "idle":
+            self.dry = True
+        self._opening = self.receiver = None
         if brake:
             self._brake()
-        if receiver:
-            receiver.close()
         if self.state != "idle":
             self.state = "paused"
         if self.fault:

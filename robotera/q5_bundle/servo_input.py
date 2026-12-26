@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -13,10 +14,33 @@ MAX_PACKET = 65536
 def _forward(channel, node, topic, msg):
     if node.count_publishers(topic) != 1:
         raise RuntimeError("Navi 速度话题来源冲突或不可用")
+    if len(msg.data) > MAX_PACKET:
+        raise ValueError("Navi 指令长度无效")
     data = msg.data.encode()
     if not 0 < len(data) <= MAX_PACKET:
         raise ValueError("Navi 指令长度无效")
     channel.sendall(data)
+
+
+class _Forwarder:
+    """Latch the first input failure and signal EOF before logging it."""
+
+    def __init__(self, channel, node, topic):
+        self.channel, self.node, self.topic = channel, node, topic
+        self.failed = False
+
+    def __call__(self, msg):
+        if self.failed:
+            return
+        try:
+            _forward(self.channel, self.node, self.topic, msg)
+        except Exception as exc:
+            self.failed = True
+            try:
+                self.channel.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            self.node.get_logger().error(f"停止转发 Navi 速度，{exc}")
 
 
 def _handshake(sock):
@@ -79,14 +103,16 @@ def receive(fd, topic):
         rclpy.init(args=[])
         node = rclpy.create_node("q5_navi_input")
         try:
-            def forward(msg):
-                _forward(channel, node, topic, msg)
-
+            forward = _Forwarder(channel, node, topic)
             node.create_subscription(String, topic, forward, QoSProfile(
                 depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
             channel.settimeout(.1)
             channel.sendall(b"ready")
-            rclpy.spin(node)
+            # Parent never sends data. Readability means it closed its end,
+            # including when it exited before the reader could reap us.
+            while rclpy.ok() and not forward.failed and not select.select([channel], [], [], 0)[0]:
+                rclpy.spin_once(node, timeout_sec=.1)
+            return int(forward.failed)
         except ExternalShutdownException:
             # Parent closed this subscription after stopping the output.
             pass
@@ -97,4 +123,4 @@ def receive(fd, topic):
 
 
 if __name__ == "__main__":
-    receive(int(sys.argv[1]), sys.argv[2])
+    sys.exit(receive(int(sys.argv[1]), sys.argv[2]))

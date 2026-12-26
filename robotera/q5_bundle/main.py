@@ -77,12 +77,17 @@ class Q5Bundle:
         pc = dict(cfg.get("plugins", {}) or {})
         # Load after the existing base owner, regardless of YAML insertion order.
         servo = pc.pop("loco_servo", {})
-        if isinstance(servo, dict) and servo.get("enabled", True) is True:
-            pc["loco_servo"] = {**servo, "enabled": True,
-                                "allow_live": servo.get("enabled") is True and servo.get("allow_live") is True}
+        pc["loco_servo"] = servo
         loaded = {}
         for card, conf in pc.items():
-            if not (isinstance(conf, dict) and conf.get("enabled")):
+            if not isinstance(conf, dict):
+                continue
+            if card == "loco_servo":
+                # Missing in older mounts means visible. Pass the original
+                # keys through so only Plugin can authorize live operation.
+                if conf.get("enabled", True) is not True:
+                    continue
+            elif not conf.get("enabled"):
                 continue
             try:
                 mod = importlib.import_module(card)

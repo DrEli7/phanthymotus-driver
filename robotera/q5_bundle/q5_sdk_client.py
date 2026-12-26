@@ -112,10 +112,10 @@ class Q5SdkClient:
         self._imu_streams = {}
         self._lifecycle_state = "unknown"
         self._lifecycle_source = "unavailable"
-        self._lifecycle_sent = self._lifecycle_verified = None
+        self._lifecycle_verified = None
         self._lifecycle_client = None
         self._lifecycle_request_type = None
-        self._lifecycle_request_pending = False
+        self._lifecycle_pending = None
         self._executor = None
         # ROS JointState and Q5 HybridJointCommand document radians. Keep the
         # configured source unit explicit so a vendor-specific deviation can
@@ -180,39 +180,47 @@ class Q5SdkClient:
 
     def _refresh_lifecycle_state(self):
         """Poll Q5 motion_manager lifecycle without invoking an initialization action."""
-        client = self._lifecycle_client
-        if client is None or self._lifecycle_request_pending:
-            return
-        if not client.service_is_ready():
-            with self._lock:
-                self._lifecycle_source = "service_unavailable"
-            return
+        with self._lock:
+            client = self._lifecycle_client
+            if client is None or self._lifecycle_pending is not None:
+                return
+            request_type = self._lifecycle_request_type
+            token = self._lifecycle_pending = object()
         try:
-            self._lifecycle_sent = time.monotonic()
-            future = client.call_async(self._lifecycle_request_type())
-            self._lifecycle_request_pending = True
-            future.add_done_callback(self._on_lifecycle_state)
+            if not client.service_is_ready():
+                self._finish_lifecycle(token, "service_unavailable")
+                return
+            sent = time.monotonic()
+            future = client.call_async(request_type())
+            # A stopped node can have an already queued callback. Never use
+            # the time of a later query or let this one retire its successor.
+            future.add_done_callback(lambda done: self._on_lifecycle_state(done, token, sent))
         except Exception as e:
-            with self._lock:
-                self._lifecycle_verified = None
-            self._node.get_logger().warn(f"lifecycle query failed: {e}")
+            self._finish_lifecycle(token, "query_failed")
+            node = self._node
+            if node is not None:
+                node.get_logger().warn(f"lifecycle query failed: {e}")
 
-    def _on_lifecycle_state(self, future):
+    def _finish_lifecycle(self, token, source, label="unknown", sent=None):
+        with self._lock:
+            if self._lifecycle_pending is not token:
+                return
+            self._lifecycle_pending = None
+            self._lifecycle_state = label
+            self._lifecycle_source = source
+            self._lifecycle_verified = sent
+
+    def _on_lifecycle_state(self, future, token, sent):
         try:
             response = future.result()
             state = getattr(response, "current_state", None)
             label = str(getattr(state, "label", "unknown") or "unknown")
-            with self._lock:
-                self._lifecycle_state = label
-                self._lifecycle_source = "/motion_manager/get_state"
-                self._lifecycle_verified = self._lifecycle_sent
+            self._finish_lifecycle(token, "/motion_manager/get_state", label, sent)
         except Exception as e:
-            with self._lock:
-                self._lifecycle_verified = None
-            if self._node is not None:
-                self._node.get_logger().warn(f"lifecycle response failed: {e}")
-        finally:
-            self._lifecycle_request_pending = False
+            self._finish_lifecycle(token, "response_failed")
+            node = self._node
+            if node is not None:
+                node.get_logger().warn(f"lifecycle response failed: {e}")
 
     def _on_joint_state(self, msg):
         """JointState 回调 → 更新 snapshot。"""
@@ -350,6 +358,10 @@ class Q5SdkClient:
 
     def stop(self):
         self._running = False
+        with self._lock:
+            self._lifecycle_client = self._lifecycle_request_type = None
+            self._lifecycle_pending = self._lifecycle_verified = None
+            self._lifecycle_state, self._lifecycle_source = "unknown", "unavailable"
         if self._node is not None:
             try:
                 if self._executor is not None:
@@ -360,9 +372,6 @@ class Q5SdkClient:
             finally:
                 self._node = None
                 self._executor = None
-                self._lifecycle_client = None
-                self._lifecycle_request_type = None
-                self._lifecycle_request_pending = False
 
     def snapshot(self) -> dict:
         with self._lock:
