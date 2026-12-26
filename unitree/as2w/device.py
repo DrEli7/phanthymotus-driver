@@ -849,8 +849,13 @@ class LocoPlugin:
     def _known_nonwalking(cls, state):
         return state in cls._STANDING or state in cls._DOWN or state in cls._BALANCE_REQUIRED
 
-    def _read_state(self):
-        result = self.proxy.GetState()
+    def _read_state(self, *, raw=False):
+        try:
+            result = self.proxy.GetState()
+        except Exception as exc:
+            return None, None, {"ret": 3104, "current_state": "UNKNOWN",
+                                "error": f"GetState RPC failed: {exc}",
+                                "suggested_actions": ["get_state"]}
         if not isinstance(result, tuple) or len(result) != 2:
             return None, None, {"ret": result if isinstance(result, int) else 3104,
                                  "current_state": "UNKNOWN",
@@ -866,7 +871,7 @@ class LocoPlugin:
                 "suggested_actions": ["get_state"]}
         raw_name = str(state.get("fsm_name", "")).strip().upper()
         name = raw_name
-        if (raw_name in {"AI_FREE_WALK", "FREE_WALK"} and
+        if (not raw and raw_name in {"AI_FREE_WALK", "FREE_WALK"} and
                 (self._state_hint == "BALANCE_STAND" or
                  (self._state_override == "BALANCE_STAND" and
                   time.monotonic() < self._state_override_until))):
@@ -1214,36 +1219,29 @@ class LocoPlugin:
 
     def _await_posture(self, action_id, action, expected_name):
         deadline = time.monotonic() + 20
-        left_old_state = False
+        expected_states = {expected_name.upper(), f"AI_{expected_name.upper()}"}
+        name, state = None, None
+        retried = False
         matches = 0
         while time.monotonic() < deadline:
             if self._chassis_action_id != action_id:
                 return
-            result = self.proxy.GetState()
-            if not isinstance(result, tuple) or len(result) != 2:
-                return ("error", {
-                    "unconfirmed": True, "ret": result if type(result) is int else 3104,
-                    "action": action,
-                    "error": "Unable to read robot locomotion state",
-                    "reason": "The controller did not return an FSM state while waiting for the transition",
-                    "suggested_actions": ["get_state", "retry"]})
-            code, state = result
-            if type(code) is not int or code != 0 or not isinstance(state, dict):
-                return ("error", {
-                    "unconfirmed": True, "ret": code,
-                    "current_state": "UNKNOWN",
-                    "action": action,
-                    "error": "Unable to read robot locomotion state",
-                    "reason": "The controller returned an invalid FSM state while waiting for the transition",
-                    "suggested_actions": ["get_state", "retry"]})
-            name = str(state.get("fsm_name", "")).upper()
-            if name and name != "DAMPING":
-                left_old_state = True
-            expected_states = {expected_name.upper(), f"AI_{expected_name.upper()}"}
-            if left_old_state and name in expected_states:
-                matches += 1
-            else:
+            name, state, error = self._read_state(raw=True)
+            if self._chassis_action_id != action_id:
+                return
+            now = time.monotonic()
+            if error:
+                # Retry only the read, once within the original poll budget.
+                # A sample taken before a gap cannot confirm the next one.
                 matches = 0
+                if retried or now + .25 >= deadline:
+                    return ("error", {**error, "action": action, "unconfirmed": True})
+                retried = True
+                time.sleep(.25)
+                continue
+            if now >= deadline:
+                break
+            matches = matches + 1 if name in expected_states else 0
             if matches >= 2:
                 return ("completed", {"action": action, "state": state})
             time.sleep(.25)
@@ -1251,8 +1249,9 @@ class LocoPlugin:
                     "current_state": name or "UNKNOWN",
                     "error": "controller state did not reach the expected posture within 20 seconds",
                     "reason": f"The controller did not enter {expected_name}",
-                    "suggested_actions": ["get_state", "stop_move", "recovery_stand"],
+                    "suggested_actions": ["get_state", "stop_move"],
                     "observed_state": state})
+
     def dispatch(self, action, args):
         with self.motion_lock:
             return self._dispatch(action, args)
@@ -1416,7 +1415,7 @@ class LocoPlugin:
             return result
         methods = {"stand_up": ("StandUp", "STAND_UP"), "stand_down": ("StandDown", "STAND_DOWN"), "balance_stand": ("BalanceStand", "BALANCE_STAND"), "recovery_stand": ("RecoveryStand", "RECOVERY_STAND")}
         if action in methods:
-            state_name, state, state_error = self._read_state()
+            state_name, state, state_error = self._read_state(raw=action == "stand_down")
             if state_error:
                 return {**state_error, "action": action}
             if not self._known_nonwalking(state_name) and not self._is_moving(state_name):
@@ -1629,9 +1628,18 @@ class LocoPlugin:
                     action, state_name, stop_ret, self._stop_error,
                     ["get_state", "stop_move"]))
         time.sleep(0.2)
+        # The inherited delay is not evidence that braking finished. Use a
+        # new controller reading, never the cached balance-stand override.
+        if self._chassis_action_id != action_id:
+            return
+        name, state, error = self._read_state(raw=True)
         with self.motion_lock:
             if self._chassis_action_id != action_id:
                 return
+            if error or name not in self._STANDING:
+                return ("error", {**(error or {}), "action": action, "unconfirmed": True,
+                                  "current_state": name or "UNKNOWN", "observed_state": state,
+                                  "reason": "停车后未确认站立，未发送 StandDown，请现场核实"})
             ret = self.proxy.StandDown()
             if type(ret) is not int or ret != 0:
                 return ("error", self._rpc_rejected(

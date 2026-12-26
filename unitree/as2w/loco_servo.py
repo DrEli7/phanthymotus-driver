@@ -137,6 +137,7 @@ class LocoServoPlugin:
         self._posture_error = ""
         self._window = None
         self._last_output = ZERO  # Slew reference only, never measured velocity.
+        self._brake_accepted = False  # Scope: this window, until the next Move attempt.
         self._stop_error = ""
         self._pending = None
         self._announce_restart = False
@@ -185,8 +186,8 @@ class LocoServoPlugin:
                     "config": {
                         # Agent Core turns these parameters into model tools.
                         # Never offer the model its own live-control confirmation.
-                        "params": [],
-                        "description": "读取当前伺服配置。安全开关由操作员设置。",
+                        "params": ["rotate_only"],
+                        "description": "读取配置或切换仅转向模式。空跑和姿态保护由操作员设置。",
                     },
                 },
                 "x-hooks": {
@@ -309,6 +310,7 @@ class LocoServoPlugin:
         self._window = object()
         self._announce_restart = False
         self._sink.rearm(min_stamp_ms=int(time.time() * 1000))
+        self._brake_accepted = False
         self._last_output = ZERO
         self._sink.rebase(ZERO)
 
@@ -471,15 +473,18 @@ class LocoServoPlugin:
                         "message": f"无法启用实时底盘控制：{posture}"}
         changed = {k: args[k] for k in ("dry_run", "rotate_only", "require_standing")
                    if k in args and args[k] != getattr(self, "_" + k)}
+        stop_requested = False
         if changed and self._running and not self._paused:
             if not self._dry_run:
-                self._hold()
+                stop_requested = self._hold()
                 if self._stop_error:
-                    return {"ok": False, "state": "error", "message": self._stop_error}
+                    return {"ok": False, "state": "error", "message": self._stop_error,
+                            "stop_requested": True}
             self._new_window()
         for name, value in changed.items():
             setattr(self, "_" + name, value)
         return {"ok": True, "state": self._state(),
+                "stop_requested": stop_requested,
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing}
@@ -577,6 +582,7 @@ class LocoServoPlugin:
             if any(self._last_output):
                 sink.tick()
                 if self._paused:
+                    self._dropped_while_paused += 1
                     return
             try:
                 command = json.loads(message.data)
@@ -602,11 +608,19 @@ class LocoServoPlugin:
                 values[5] or (not self._rotate_only and any(values[:2])))
         posture = self._read_posture() if check else ""
         with self._lock:
-            if not self._running or self._paused or sink is not self._sink or window is not self._window:
+            if not self._running or sink is not self._sink:
+                return
+            if self._paused:
+                self._dropped_while_paused += 1
+                return
+            if window is not self._window:
                 return
             if any(self._last_output):
                 sink.tick()
-                if self._paused or window is not self._window:
+                if self._paused:
+                    self._dropped_while_paused += 1
+                    return
+                if window is not self._window:
                     return
             if check:
                 self._posture_error = posture
@@ -688,9 +702,11 @@ class LocoServoPlugin:
                 elif not self._stop_error:
                     self._refused += 1
                 return
-            if self._loco is not None and self._loco.is_moving():
+            busy = self._loco is not None and self._loco.is_moving()
+            if busy:
                 problem = self._loco.busy_reason()
             elif self._other_owner():
+                busy = True
                 problem = "其他控制器正在占用底盘"
             if not problem:
                 # GetState is synchronous; a valid packet can expire mid-RPC.
@@ -703,12 +719,16 @@ class LocoServoPlugin:
                 self._refused += 1
                 self._last_command = {"verdict": "REFUSED", "reason": problem,
                                       "at": time.time()}
-                self._hold()
+                # Keep checking every frame. Coalesce only after an accepted
+                # brake. An ownership change must still pause this stream.
+                if busy or not self._brake_accepted:
+                    self._hold()
                 return
             if self._dry_run:
                 self._last_output = (vx, vy, 0., 0., 0., wz)
                 self._applied += 1
                 return
+            self._brake_accepted = False
             try:
                 ret = self._proxy.Move(vx, vy, wz)
             except Exception as exc:
@@ -768,6 +788,7 @@ class LocoServoPlugin:
                                           "at": time.time()}
                     return False
                 self._stop_error = ""
+                self._brake_accepted = True
             self._last_output = ZERO
             if self._sink is not None and self._pending is None:
                 self._sink.rebase(ZERO)
