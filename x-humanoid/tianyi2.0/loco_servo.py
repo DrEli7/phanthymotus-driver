@@ -32,6 +32,12 @@ CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx", "min_wz",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
 
 
+def _next_stamp_ms():
+    # Core publishes integer Unix milliseconds. ControlSink's minimum is
+    # inclusive, so exclude the entire millisecond of a lifecycle change.
+    return int(time.time() * 1000) + 1
+
+
 def _validated_input_topic(args):
     """Core sends both the first topic and the full list for multiple wires."""
     topic = args.get("input_topic")
@@ -315,7 +321,6 @@ class LocoServoPlugin:
         self._yielded = False
         self._generation = 0
         self._input_topic = ""
-        self._barrier_ms = 0
         self._last_output = [0.0] * 6
         self._last_output_at = None
         self._last_valid_at = None
@@ -481,7 +486,7 @@ class LocoServoPlugin:
                     except Exception as exc:
                         self._paused = True
                         return {"state": "error", "error": str(exc)}
-                self._barrier_ms = int(time.time() * 1000)
+                self._sink.rearm(min_stamp_ms=_next_stamp_ms())
                 self._inbox.activate(self._generation, not self._paused)
                 self._controller_wake.set()
                 return self._info()
@@ -516,10 +521,10 @@ class LocoServoPlugin:
         generation = self._generation
         self._yielded = False
         self._input_topic = topic
-        self._barrier_ms = int(time.time() * 1000)
         # A producer's TTL is admission-only. Preserve 1 s frames supported by
         # this adapter, but never promise to accept beyond action cancellation.
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
+                                 min_stamp_ms=_next_stamp_ms(),
                                  require_observation=True, max_ttl_ms=CANCEL_AFTER_MS,
                                  require_live_lease=True, future_tolerance_ms=100,
                                  reject_raw_bounds=True,
@@ -673,10 +678,6 @@ class LocoServoPlugin:
                     self._counts["rejected"] += 1
                     self._record("REJECTED", problem)
                     return
-                if command["stamp_ms"] <= self._barrier_ms:
-                    self._counts["dropped"] += 1
-                    self._record("DROPPED", "command predates start/resume/config")
-                    return
                 # Limit SDK apply STARTS, not time since its last reply. At
                 # 10Hz a 70ms SDK call leaves only 30ms after acknowledgement;
                 # treating that as a >20Hz stream drops every other command.
@@ -804,19 +805,27 @@ class LocoServoPlugin:
                 self._record("ERROR", str(exc))
 
     def _record_refusal(self, outcome):
-        self._counts["dropped" if outcome.verdict.name == "DROPPED" else "rejected"] += 1
+        verdict = outcome.verdict.name
         reason = outcome.reason
+        # Preserve Tianyi's public counters and last.verdict for old-session
+        # traffic. The shared sink has already refused this frame. Its reason
+        # only selects diagnostics and can never grant admission.
+        if verdict == "REJECTED" and reason == "command predates the current start/resume":
+            verdict, reason = "DROPPED", "command predates start/resume/config"
+        self._counts["dropped" if verdict == "DROPPED" else "rejected"] += 1
         # Preserve the axis index in existing diagnostics alongside the sink's
         # named velocity and limits. No limit decisions depend on this text.
         name = reason.partition(" at ")[0]
         axes = self._descriptor["joint_names"]
         if name in axes:
             reason = f"axis {axes.index(name)}: {reason}"
-        self._record(outcome.verdict.name, reason)
+        self._record(verdict, reason)
 
     def _velocity_stream_problem(self, command):
-        # Navi's head stream can also be a six-axis, pure-yaw twist, including
-        # on a custom topic and on frames without a descriptor echo.
+        # Navi._step_head uses the same six-axis twist as the chassis. On a
+        # renamed topic between descriptor echoes, only the current producer
+        # ID identifies its pure yaw. Keep this guard until the wire contract
+        # distinguishes head and chassis on every frame.
         if command["source"] == "mcp__actucore__navi_head":
             return "Navi head_cmd cannot drive the chassis"
         echo = command.get("control_interface", {})
@@ -827,6 +836,11 @@ class LocoServoPlugin:
         for key in ("control_interface", "mode", "dof", "joint_names"):
             if key in echo and echo[key] != self._descriptor[key]:
                 return f"control_interface.{key} conflicts with chassis twist"
+        groups = echo.get("groups", [])
+        if not isinstance(groups, list) or any(
+                not isinstance(group, dict) or group.get("resource", "base") != "base"
+                for group in groups):
+            return "control_interface.groups must target the base"
         for prefix, fields in (("control_interface.", echo), ("", command)):
             units = fields.get("units", {})
             if not isinstance(units, dict):
@@ -1085,6 +1099,7 @@ class LocoServoPlugin:
                         return {"state": "error", "error": str(exc), "dry_run": self._settings["dry_run"]}
             if self._sink is not None:
                 self._sink.reconfigure(parsed_descriptor)
+                self._sink.rearm(min_stamp_ms=_next_stamp_ms())
             self._settings.update(updates)
             self._speed_preset = speed_preset
             self._vx_limit = vx_limit
@@ -1095,7 +1110,6 @@ class LocoServoPlugin:
             self._min_wz = min_wz
             self._descriptor = descriptor
             self._parsed_descriptor = parsed_descriptor
-            self._barrier_ms = int(time.time() * 1000)
             self._inbox.activate(self._generation,
                                  self._running and not self._paused and not self._yielded)
         return {"ok": True, **self._info()}

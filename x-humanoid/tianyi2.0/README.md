@@ -190,15 +190,15 @@ can be used as a precision target. This follows the upstream
 ### 在画布连接天轶 2.0 与 Navi
 
 1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。多路、话题冲突和头部 `/head_cmd` 接线会在创建控制进程或更改原会话前被拒绝。更换话题前先停止。
-2. 部署参数在 `plugins.loco_servo`，重启生效。有 ROS 接收端才注册。随包 `enabled: true`，默认 `dry_run: true`。明确启用的挂载保留现场参数，启动前先核实空跑状态。画布齿轮保存的参数在 `config` 时生效，`start` 只更新显式传入的参数。容器启动不订阅速度、不连接底盘 SDK。更改速度档后重启 Navi 以重新读取上限。
-3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号。
+2. 部署参数在 `plugins.loco_servo`，有 ROS 接收端才注册。容器启动不订阅速度、不连接底盘 SDK。**随包已经设置 `enabled: true`，默认 `dry_run: true`。** 随包配置及明确启用的挂载允许通过画布 `config` 或显式 `start` 参数关闭空跑，无需重启容器。已保存的参数在 `config` 时生效，`start` 只更新显式传入的参数。启动前核实实际挂载中的 `dry_run` 设置。更改速度档后重启 Navi 以重新读取上限。
+3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。首次纯空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号，系统时钟回拨不会降低当前会话的最早可接受时间。
 4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
 
-**旧挂载仅空跑。** 缺整个配置段或缺 `enabled` 时，卡片可见且 `dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。需要实动时须先获得授权，在部署配置显式设定 `enabled: true` 并重启，重启前先检查原有 `dry_run` 设置。显式 `enabled: false` 隐藏卡片，非布尔值会告警并跳过注册。
+**缺少开关的旧挂载只允许空跑。** 缺整个配置段或缺 `enabled` 时，卡片可见且 `dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片，非布尔值会告警并跳过注册。
 
-Navi 的 `head_cmd`（端口 2）可能只含偏航，卡片会拒绝来源 `mcp__actucore__navi_head`，改用自定义话题也会拒绝。普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
+Navi 的 `head_cmd`（端口 2）可能只含偏航，卡片会拒绝来源 `mcp__actucore__navi_head`，改用自定义话题也会拒绝。回显分组显式指定的 `resource` 必须为 `base`。如果同时更改头部话题和来源标识，缺少回显的纯偏航帧无法仅靠六轴数值辨别，升级生产端时需复核两端接线和标识。普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
-共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。要求 `obs_stamp_ms` 和有效期，过期、观测已满 600 毫秒或 `ttl_ms` 超过 1000 毫秒的帧不会触发动作或续期。
+共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。若 `counts.accepted` 不增长，先查 `last.reason`。切换前的帧或已满 600 毫秒的观测均记为 `DROPPED`，缺少 `obs_stamp_ms` 或 `ttl_ms` 超过 1000 毫秒会被拒绝。无效帧不会触发动作或续期。
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
@@ -261,15 +261,31 @@ linear/angular servo control.
 
 Bundle startup is inert. MCP/canvas `start` requires exactly one explicit
 velocity topic. If supplied together, `input_topic` and the sole entry in
-`input_topics` must agree. There is no fallback topic. `start`
-also accepts the settings advertised by `config`, including `dry_run: false`;
-they are checked and applied before the SDK connection opens. Omitted settings
+`input_topics` must agree. There is no fallback topic. Connect only Navi's
+chassis `cmd` port. The head port can send a pure yaw with the same six axes.
+The card refuses `/head_cmd` topics, the current `mcp__actucore__navi_head`
+source, and echoed groups that explicitly target a different resource.
+If both the head topic and source change, a yaw frame without a descriptor
+echo can be indistinguishable from a chassis command.
+
+**The shipped configuration already sets `enabled: true` and `dry_run: true`.**
+Once authorized for hardware testing, an enabled installation can switch to
+`dry_run: false` with `config` or explicit `start` settings without restarting
+the container. Settings are checked before opening the SDK. Omitted settings
 retain deployment or previously configured values. Form defaults reflect those
 current settings, and a successful start preserves them for a later stop/start.
 An SDK connection failure is returned as an error, without silently succeeding
 in dry-run. Starting an already paused/yielded session does not resume it.
 
-**New cards default to dry-run.** Dry-run does not launch/connect the SDK worker or
+**Legacy mounts missing `plugins.loco_servo` or its `enabled` key are dry-run
+only.** With a ROS receiver, the card remains visible and `info.dry_run_only`
+is true. A mounted `dry_run: false` triggers a warning and has no effect.
+Both `config` and `start` reject requests to disable dry-run. To change this
+deployment setting, first obtain authorization, set `enabled: true`, review
+the saved `dry_run` value and restart the container. Explicit `enabled: false`
+hides the card. A non-boolean enable flag triggers a warning and skips registration.
+
+Starting in dry-run does not launch or connect the SDK worker or
 create a chassis action. Turning dry-run off while running first requires a
 successful read-only SDK connection. Connection alone creates no motion action.
 An incompatible SDK/firmware, a disconnected SDK endpoint, or a failed SDK action
@@ -573,7 +589,8 @@ not establish that another controller took over; inspect the recorded details.
 1. Keep **空跑 = Yes**, start the canvas and issue a navi goal. `received`,
    `accepted` and `dry_run_commands` should increase; `published` stays zero.
    Navi's blocked detector can fire because dry-run intentionally causes no motion.
-2. In a controlled hardware test, turning dry-run off must report
+2. For an authorized hardware test, verify `dry_run_only: false` first.
+   After starting with dry-run off, check for
    `backend.type = slamware_sdk`, `connected = true`, and no backend error.
    Check odometry against small vx-only, wz-only and combined commands.
 3. Test zero, pause, stop, input loss, worker loss, and transfer to/from nav/home

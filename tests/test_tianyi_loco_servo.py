@@ -436,6 +436,75 @@ def test_navi_resume_preserves_seq_and_drops_older_timestamps(setup):
     assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
 
 
+@pytest.mark.parametrize("boundary", ["start", "resume", "config"])
+def test_navi_same_ms_drops_and_next_ms_accepts_without_consuming_seq(setup, boundary):
+    servo = setup.create()
+    topic = {"input_topic": "/navi/cmd"}
+    assert servo.dispatch("start", topic)["state"] == "running"
+    if boundary != "start":
+        setup.clock.advance()
+        if boundary == "resume":
+            assert servo.dispatch("pause", {})["state"] == "paused"
+            assert servo.dispatch("resume", {})["state"] == "running"
+        else:
+            assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    messages = list(servo._backend.messages)
+    old = command(setup, seq=7, priority=99)
+    send(servo, old)
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["rejected"] == 0
+    assert servo._backend.messages == messages and servo._sink.stats()["holder"] is None
+    fresh = command(setup, seq=7, stamp_ms=old["stamp_ms"] + 1)
+    setup.clock.advance(.002)
+    send(servo, fresh)
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
+    setup.clock.advance()
+    send(servo, command(setup, seq=8, ttl_ms=1001))
+    assert servo._last["verdict"] == "REJECTED"
+    assert servo._counts["rejected"] == 1 and servo._counts["dropped"] == 1
+
+
+@pytest.mark.parametrize("boundary", ["resume", "config"])
+def test_navi_wall_clock_rollback_cannot_lower_a_session_barrier(setup, monkeypatch, boundary):
+    servo = start(setup)
+    send(servo, command(setup, seq=10))
+    setup.clock.advance()
+    if boundary == "resume":
+        assert servo.dispatch("pause", {})["state"] == "paused"
+    else:
+        assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    wall = setup.clock.time
+    monkeypatch.setattr(setup.clock, "time", lambda: wall() - .09)
+    if boundary == "resume":
+        assert servo.dispatch("resume", {})["state"] == "running"
+    else:
+        assert servo.dispatch("config", {"rotate_only": False})["ok"]
+    writes = list(servo._backend.messages)
+    setup.clock.advance(.01)
+    send(servo, command(setup, seq=11))
+    assert servo._last["verdict"] == "DROPPED" and "predates" in servo._last["reason"]
+    assert servo._backend.messages == writes
+    setup.clock.advance(.1)
+    send(servo, command(setup, seq=10))
+    assert servo._last["verdict"] == "DROPPED" and "seq" in servo._last["reason"]
+    assert servo._backend.messages == writes
+    send(servo, command(setup, seq=11))
+    assert servo._counts["accepted"] == 2
+    assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+def test_navi_head_resource_cannot_masquerade_as_base_with_a_different_source(setup):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    head = {"groups": [{"name": "head", "offset": 0, "count": 6,
+                        "unit": "rad/s", "resource": "head"}]}
+    send(servo, command(setup, yaw, source="renamed_stream", control_interface=head))
+    assert servo._last["verdict"] == "REJECTED" and not servo._backend.messages
+    assert servo._sink.stats()["holder"] is None
+    send(servo, command(setup, yaw, source="mcp__actucore__navi", control_interface=servo._descriptor))
+    assert servo._backend.messages == [yaw]
+
+
 def test_navi_enabled_mount_separates_config_start_and_drops_same_ms_motion(setup, monkeypatch):
     monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
     section = {"enabled": True, "dry_run": False, "wz_limit": .1}
