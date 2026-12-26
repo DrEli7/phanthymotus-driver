@@ -422,6 +422,17 @@ class ControlSink:
                 ))
         return None
 
+    def rearm(self, *, min_stamp_ms: float) -> None:
+        """Advance the inclusive start/resume timestamp without resetting the sink.
+
+        A wall-clock rollback must not admit earlier commands. Source, sequence,
+        slew baseline, watchdog, lease and abort state all stay intact.
+        """
+        if not _finite_number(min_stamp_ms) or min_stamp_ms < 0:
+            raise ValueError("min_stamp_ms must be a finite non-negative timestamp")
+        if self._min_stamp_ms is None or min_stamp_ms > self._min_stamp_ms:
+            self._min_stamp_ms = min_stamp_ms
+
     def rebase(self, actual_values) -> None:
         """Synchronise the slew baseline after a driver's confirmed output.
 

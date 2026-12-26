@@ -2236,6 +2236,11 @@ class TestDriverContracts(unittest.TestCase):
         self.assertAlmostEqual(.721, 2 * d["footprint"]["half_length"])
         self.assertEqual([], info["topic_in"])
         self.assertNotIn("confirm", s.get_tool()["inputSchema"]["x-action-params"]["config"]["params"])
+        properties = s.get_tool()["configSchema"]["properties"]
+        self.assertNotIn("confirm", properties)
+        for key in ("dry_run", "require_standing"):
+            self.assertEqual([True], properties[key]["enum"])
+            self.assertIs(True, properties[key]["default"])
         with patch.object(s, "_open") as opened:
             for args in ({"input_topics": "/a"}, {"input_topics": [None]},
                          {"input_topics": ["/a", "/b"]},
@@ -2468,8 +2473,14 @@ class TestDriverContracts(unittest.TestCase):
             s.dispatch("resume", {})
             s._on_message(self._velocity_message(5, stamp_ms=stamp))
             self.assertEqual(4, len(proxy.moves))
+            self.assertEqual("REJECTED", s._last_command["verdict"])
+            self.assertIn("predates", s._last_command["reason"])
+            self.assertEqual(5, s._last_command["seq"])
+            self.assertEqual(1, s._sink.stats()["counters"]["rejected"])
             s._on_message(self._velocity_message(4))
             self.assertEqual(4, len(proxy.moves))
+            self.assertEqual("DROPPED", s._last_command["verdict"])
+            self.assertIn("seq", s._last_command["reason"])
             s._on_message(self._velocity_message(6))
             self.assertEqual((.03, -.02, .05), proxy.moves[-1])
         s.dispatch("stop", {})
@@ -2916,6 +2927,38 @@ class TestDriverContracts(unittest.TestCase):
                 start.call_args.args[0].run()
             self.assertEqual((result["action_id"], "error"), notify.call_args.args[:2])
             self.assertEqual(0, p.balance_stands)
+
+    def test_navi_explicit_pause_log_distinguishes_stop_refusal_and_dry_run(self):
+        for mode, text, stops in (("owned", "未发出伺服停车请求", 0),
+                                  ("dry", "空跑，未发送停车请求", 0),
+                                  ("live", "StopMove 请求已受理", 1),
+                                  ("failed", "StopMove 返回 3104", 1)):
+            with self.subTest(mode=mode):
+                s, proxy = self._started_servo()
+                if mode == "owned":
+                    s.attach_special_motion(types.SimpleNamespace(is_running=lambda: True))
+                if mode == "dry":
+                    s.dispatch("config", {"dry_run": True})
+                with patch.object(proxy, "StopMove", return_value=3104 if mode == "failed" else 0) as stop:
+                    with patch("builtins.print") as log:
+                        held = s.pause_for_explicit_command("test")
+                self.assertEqual(mode in ("dry", "live"), held)
+                self.assertEqual(stops, stop.call_count)
+                self.assertIn(text, log.call_args.args[0])
+
+    def test_navi_missing_terminal_result_reports_error_and_blocks_motion(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        loco._chassis_action_id = "pending"
+        with patch.object(self.device, "_acp_notify") as notify:
+            loco._run_chassis_action("pending", "stand_down", lambda *_: None, ())
+        notify.assert_called_once()
+        self.assertEqual(("pending", "error"), notify.call_args.args[:2])
+        self.assertTrue(notify.call_args.args[2]["unconfirmed"])
+        self.assertIsNone(loco._chassis_action_id)
+        self.assertTrue(loco.is_moving())
+        self.assertIn("终态未确认", loco._stop_error)
+        self.assertEqual([], proxy.moves)
 
     def test_navi_loco_stop_error_explains_start_and_resume_refusal(self):
         proxy = _Proxy()

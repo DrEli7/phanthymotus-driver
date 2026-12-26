@@ -2002,6 +2002,13 @@ nor applies a command. A successful check must still be followed by
 If the caller discards failures immediately, `record_rejection=True` counts
 them in the sink. Do not submit a counted failure a second time.
 
+When reusing a sink across a pause, call `sink.rearm(min_stamp_ms=now_ms)`
+with Unix milliseconds under the same lock as `submit`. Both `validate` and
+`submit` reject stamps earlier than this threshold. The threshold can only
+advance. Sequence and priority checks, the previous output, the abort latch
+and the original watchdog and lease deadlines survive a resume. Use
+`rebase` separately if the driver has confirmed a new output baseline.
+
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody
 wired something up wrong, and has to be visible. Do not collapse the two.

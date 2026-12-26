@@ -1186,6 +1186,9 @@ class LocoPlugin:
                 outcome = ("cancelled", {"action": action, "reason": "Stopped by operator"})
             else:
                 self._chassis_action_id = None
+                if outcome is None:
+                    outcome = ("error", {"action": action, "unconfirmed": True,
+                                         "error": "动作未返回终态"})
                 status, detail = outcome
                 if status == "error" and not self._stop_error:
                     if action == "stop_move" or detail.get("unconfirmed"):

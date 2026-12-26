@@ -134,7 +134,6 @@ class LocoServoPlugin:
         self._last_ret = 0
         self._last_command = None
         self._posture_error = ""
-        self._accept_from_ms = 0
         self._window = None
         self._last_output = ZERO  # Slew reference only, never measured velocity.
         self._stop_error = ""
@@ -199,12 +198,14 @@ class LocoServoPlugin:
             "configSchema": {
                 "type": "object",
                 "properties": {
-                    "dry_run": {"type": "boolean", "default": True,
-                                "description": "空跑校验，不发送底盘指令。此窗口不能关闭空跑。"},
+                    # Core drops unadvertised keys during reconnect. Preserve
+                    # saved protections without offering a persistent bypass.
+                    "dry_run": {"type": "boolean", "enum": [True], "default": True,
+                                "description": "仅可开启空跑校验，不发送底盘指令。"},
                     "rotate_only": {"type": "boolean", "default": False,
                                     "description": "仅保留转向，禁止前后和横向速度。"},
-                    "require_standing": {"type": "boolean", "default": True,
-                                         "description": "校验站立或行走状态。此窗口不能关闭保护。"},
+                    "require_standing": {"type": "boolean", "enum": [True], "default": True,
+                                         "description": "仅可开启站立或行走状态校验。"},
                 },
             },
             "topic_in": [{
@@ -303,10 +304,10 @@ class LocoServoPlugin:
                 "control_interface": self._interface()}
 
     def _new_window(self):
-        """Discard queued commands without resetting source arbitration or seq."""
+        """Keep stop faults, source arbitration, sequence and watchdog deadlines."""
         self._window = object()
         self._announce_restart = False
-        self._accept_from_ms = int(time.time() * 1000)
+        self._sink.rearm(min_stamp_ms=int(time.time() * 1000))
         self._last_output = ZERO
         self._sink.rebase(ZERO)
 
@@ -381,7 +382,11 @@ class LocoServoPlugin:
                 return False
             self._paused = True
             held = self._hold()
-        print(f"[loco_servo] paused by explicit command: {reason}", flush=True)
+            if not held:
+                result = self._last_command["reason"]
+            else:
+                result = "空跑，未发送停车请求" if self._dry_run else "StopMove 请求已受理"
+        print(f"[loco_servo] 显式指令暂停伺服 ({reason})，{result}", flush=True)
         return held
 
     def pause_for_posture(self, action):
@@ -561,11 +566,6 @@ class LocoServoPlugin:
             if isinstance(command, dict):
                 if command.get("gripper") is not None:
                     self._last_command = {"verdict": "REJECTED", "reason": "底盘不接受 gripper",
-                                          "at": time.time()}
-                    return
-                stamp = command.get("stamp_ms")
-                if type(stamp) in (float, int) and stamp < self._accept_from_ms:
-                    self._last_command = {"verdict": "DROPPED", "reason": "指令早于本次启动或恢复",
                                           "at": time.time()}
                     return
             error = sink.validate(command, record_rejection=True)

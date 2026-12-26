@@ -81,6 +81,7 @@ approximately 0 to 0.4 m, where 0 means lying down and 0.4 means standing.
    原先省略伺服配置的部署会在画布和工具列表中看到这张卡，仍需明确接线启动。
    画布配置中的 `rotate_only` 只保留转向。运行时更改配置后读回 `info` 确认是否生效。
    画布的 `config` 动作只读。工具配置窗口会保存设置并在重连时重放，故不保存一次性确认。
+   窗口中 `dry_run` 与 `require_standing` 只声明 `true`，方便重连时恢复已开启的保护。
    这两个界面均不能解除空跑或姿态保护。已获现场授权的操作员只能通过受控的直接 MCP
    `tools/call` 在同一次 `config` 请求中明确传入布尔值 `confirm=true` 才能在运行时解除保护。
    缺少确认会返回 `CONFIRM_REQUIRED`，实际开关不变。不要把确认字段交给模型或存入画布。
