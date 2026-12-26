@@ -1198,6 +1198,17 @@ class KuavoBundle:
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
+        if not isinstance(plugins_cfg, dict):
+            raise ValueError('plugins must be a YAML mapping')
+        # Validate before both legacy profile upgrade and tool registration.
+        # Do not turn a malformed allowlist (e.g. enabled: "false") into consent.
+        drive_key = 'loco' if 'loco' in plugins_cfg and 'base_drive' not in plugins_cfg else 'base_drive'
+        for name in (drive_key, 'loco_state'):
+            section = plugins_cfg.get(name, {})
+            if not isinstance(section, dict):
+                raise ValueError(f'plugins.{name} must be a YAML mapping')
+            if type(section.get('enabled', True)) is not bool:
+                raise ValueError(f'plugins.{name}.enabled must be a YAML boolean')
         servo_config = plugins_cfg.get('base_servo', {})
         if not isinstance(servo_config, dict) or type(servo_config.get('enabled', True)) is not bool:
             raise ValueError('plugins.base_servo.enabled must be a YAML boolean')

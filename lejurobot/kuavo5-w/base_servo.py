@@ -145,7 +145,7 @@ class BaseServo:
         self._thread = None
         self._closed = threading.Event()
         self._latest = None
-        self._pending_zero = None
+        self._pending_zeros = []
         self._paused = True
         self._topic = ''
         self._sink = None
@@ -391,7 +391,7 @@ class BaseServo:
                     self._rearm = (int(time.time() * 1000) + 1, descriptor)
                     self._lease = None
                     self._latest = None
-                    self._pending_zero = None
+                    self._pending_zeros.clear()
                     self._paused, self._error = False, None
                     self._epoch = self.bundle._stop_epoch
                     return self.info()
@@ -400,6 +400,8 @@ class BaseServo:
             return {'state': 'error', 'error': str(exc).encode('unicode_escape').decode('ascii')[:400]}
 
     def _receive(self, message, generation=None):
+        # Advisory snapshot before parsing. Only the locked recheck of session,
+        # pause state and subscription generation can admit a frame.
         session = self._session
         if self._paused:
             return
@@ -415,9 +417,14 @@ class BaseServo:
         with self._lock:
             if (not self._paused and self._subscription is not None and session == self._session
                     and (generation is None or generation == self._subscription_generation)):
+                # A stale or misrouted zero must not mask a later valid stop.
+                # On saturation keep the last zero as the latest frame: either
+                # it stops the base or its rejection triggers the same hold.
+                if len(self._pending_zeros) >= INPUT_DEPTH:
+                    return
                 self._latest = command, received_ms
-                if self._pending_zero is None and command.get('values') == [0.] * 6:
-                    self._pending_zero = self._latest
+                if command.get('values') == [0.] * 6:
+                    self._pending_zeros.append(self._latest)
 
     @staticmethod
     def _raw_error(command, received_ms, descriptor):
@@ -492,7 +499,7 @@ class BaseServo:
                     if self._epoch != self.bundle._stop_epoch:
                         raise InterruptedError('base servo superseded by stop')
                     pending, self._latest = self._latest, None
-                    stop, self._pending_zero = self._pending_zero, None
+                    stops, self._pending_zeros = self._pending_zeros, []
                     if not self._dry_run and self._lease is None:
                         startup = self.bundle.spatial.startup_status()
                         if startup['state'] == 'loading':
@@ -510,11 +517,14 @@ class BaseServo:
                     # An older stop wins over a newer command only if its
                     # contract and lifetime still hold. validate() consumes
                     # neither sequence nor priority. submit() arbitrates once.
-                    if stop is not None and stop is not pending:
+                    for stop in stops:
+                        if stop is pending:
+                            break  # submit checks the latest frame itself
                         command, received = stop
                         if (self._raw_error(command, received, sink.descriptor) is None
                                 and sink.validate(command) is None):
                             pending = stop
+                            break
                 if pending:
                     self._submit(pending, sink, session)
                 with self._lock:
@@ -610,7 +620,7 @@ class BaseServo:
         # Called by bundle.pause while holding tracker.lock; no IO here.
         self._paused = True
         self._latest = None
-        self._pending_zero = None
+        self._pending_zeros.clear()
         self._session += 1
 
     def preempt(self, *, expected_subscription=None):

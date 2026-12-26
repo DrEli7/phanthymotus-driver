@@ -2,6 +2,8 @@
 import json
 import sys
 import math
+import os
+from pathlib import Path
 import time
 import threading
 import tempfile
@@ -10,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import test_driver as fixtures
 from test_driver import driver, wait_until
-from base_servo import BaseServo, build_descriptor
+from base_servo import BaseServo, INPUT_DEPTH, build_descriptor
 from common.control import parse_descriptor
 
 
@@ -296,6 +298,42 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(len(self.nonzero()), 1)
         self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
 
+    def test_invalid_zero_then_valid_zero_still_wins_over_motion_in_same_tick(self):
+        self.stable_wall_clock()
+        self.start()
+        for invalid in ({'stamp_ms':1}, {'source':'mcp__actucore__navi_head'}, {'frame':'map'}):
+            with self.subTest(invalid=invalid):
+                count = self.servo._applied
+                self.send()
+                self.assertTrue(wait_until(lambda: self.servo._applied == count + 1))
+                emitted = len(self.nonzero())
+                with self.servo._lock:
+                    self.send(values=[0.]*6, **invalid)
+                    self.send(values=[0.]*6)
+                    self.send()
+                self.assertTrue(wait_until(lambda: self.servo._applied == count + 2))
+                self.assertEqual(len(self.nonzero()), emitted)
+                self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+                self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+
+    def test_stop_burst_is_bounded_and_never_overflows_into_motion(self):
+        self.stable_wall_clock()
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        with self.servo._lock:
+            for _ in range(INPUT_DEPTH):
+                self.send(values=[0.]*6, stamp_ms=1)
+            self.send(values=[0.]*6)
+            self.send()
+            self.assertEqual(len(self.servo._pending_zeros), INPUT_DEPTH)
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.send()
+        self.assertTrue(wait_until(lambda: len(self.nonzero()) == 2))
+        self.assertAlmostEqual(self.nonzero()[-1][2]['linear']['x'], .05)
+
     def test_first_and_resumed_commands_rebase_and_stop_survives_newer_rejected_frame(self):
         self.start()
         for rejected in ({'values': [1.,0.,0.,0.,0.,0.]}, {'frame': 'map'}, {'seq': 0},
@@ -482,6 +520,68 @@ class BaseServoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             driver.KuavoBundle({'plugins': {'base_servo': {'enabled': 'false'}}},
                                'legacy', fixtures.FakeRos1(), fixtures.FakeNode())
+
+    def test_malformed_navigation_mount_names_bad_section_before_ros_setup(self):
+        import test_main
+        import yaml
+
+        def reject(plugins, path):
+            config.write_text(yaml.safe_dump({'plugins': plugins}), encoding='utf-8')
+            ros = fixtures.FakeRos1()
+            with self.assertRaises(ValueError) as error:
+                driver.KuavoBundle(test_main.main._load_config(), 'legacy', ros, fixtures.FakeNode())
+            self.assertIn(path, str(error.exception))
+            self.assertFalse(ros.advertised or ros.subscriptions or ros.published or ros.sent_services)
+
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / 'config.yaml'
+            with patch.dict(os.environ, {'CONFIG_PATH': str(config)}):
+                reject(None, 'plugins')
+                for name in ('base_drive', 'loco_state'):
+                    for bad in (None, False, 'disabled', [], {'enabled':'false'}, {'enabled':1}):
+                        with self.subTest(name=name, bad=bad):
+                            plugins = {'base_drive': {}, 'loco_state': {}, name: bad}
+                            reject(plugins, 'plugins.' + name)
+                            reject({**plugins, 'base_servo': {'enabled': False}}, 'plugins.' + name)
+                reject({'loco': None, 'loco_state': {}}, 'plugins.loco')
+                bundle = driver.KuavoBundle({'plugins': {'loco': None, 'base_drive': {'enabled': False}}},
+                                            'legacy', fixtures.FakeRos1(), fixtures.FakeNode())
+                try:
+                    self.assertFalse(bundle.get_all_tools())
+                finally:
+                    bundle.close()
+
+    def test_callback_parsed_across_pause_resume_is_not_queued(self):
+        self.stable_wall_clock()
+        self.start()
+        entered, release = threading.Event(), threading.Event()
+        stamp = int(time.time()*1000)
+        frame = json.dumps({'schema':'motus.control/1', 'mode':'twist', 'dof':6, 'source':'test_navi',
+                            'seq':1, 'stamp_ms':stamp, 'obs_stamp_ms':stamp, 'ttl_ms':300,
+                            'priority':50, 'values':[0.]*6})
+        class Delayed:
+            @property
+            def data(self):
+                entered.set()
+                release.wait(2)
+                return frame
+        worker = threading.Thread(target=self.servo._subscription, args=(Delayed(),))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(self.call('base_servo', 'pause')['state'], 'paused')
+            self.assertEqual(self.call('base_servo', 'resume')['state'], 'running')
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        with self.servo._lock:
+            self.assertIsNone(self.servo._latest)
+            self.assertIsNone(self.servo._last)
+            self.assertFalse(self.servo._pending_zeros)
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
 
     def test_single_control_input_only_before_chassis_work(self):
         with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}), \
