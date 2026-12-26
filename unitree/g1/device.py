@@ -1874,22 +1874,29 @@ class LocoPlugin:
                 threading.Thread(target=self._acp_wait_move, args=(action_id,), daemon=True).start()
             return result
         elif action == "stop_move":
-            self._pause_loco_servo()
+            # A failed pause must never suppress the independent stop. Report
+            # both outcomes without clearing the servo's latched stop fault.
+            pause_error = self._pause_loco_servo()
             if self._smart_motion:
-                return self._smart_motion.stop()
-            # Send the movement stop before waiting for navigation RPCs.
-            if self._fallback_motion:
+                result = self._smart_motion.stop()
+            elif self._fallback_motion:
                 result = self._fallback_motion.stop()
             else:
                 ret = self._client.StopMove()
-                result = {"ret": ret, "state": "idle" if ret == 0 else "stop_failed"}
-                if ret != 0:
+                confirmed = type(ret) is int and ret == 0
+                result = {"ret": ret, "state": "idle" if confirmed else "stop_failed"}
+                if not confirmed:
                     result["error"] = f"StopMove failed or unconfirmed: code={ret}"
-            if self._slam_client:
+            # Send the movement stop before waiting for navigation RPCs.
+            if not self._smart_motion and self._slam_client:
                 try:
                     self._slam_client.PauseNav()
                 except Exception:
                     pass
+            if pause_error:
+                if not isinstance(result, dict):
+                    result = {"state": "stop_failed", "error": "底盘停车回执缺失或无效"}
+                return {**result, "servo_pause_error": pause_error}
             return result
         elif action in ("switch_mode", "lie2standup", "standup2lie", "standup2squat",
                         "squat2standup", "emergency_stop", "get_current_mode"):

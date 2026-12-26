@@ -166,6 +166,8 @@ def _single_topic(args):
         return ""
     unique = {name.strip() for name in names}
     topic = unique.pop() if len(unique) == 1 else ""
+    # Compatibility fallback for Core starts without input_format. Navi's
+    # second velocity stream defaults to <prefix>/head_cmd.
     return "" if topic.rsplit("/", 1)[-1] == "head_cmd" else topic
 
 
@@ -176,9 +178,9 @@ def _wire_problem(command, source, descriptor):
     sender = command.get("source")
     if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
         return "来源缺失或变化，请停止后重新接线"
-    # The source suffix also appears between descriptor echoes. Navi uses
-    # the same six-axis twist layout on the head and chassis ports. These
-    # hints cannot distinguish a renamed, unmarked same-shaped stream.
+    # Compatibility fallback for unmarked Navi frames. The current producer
+    # uses mcp__actucore__navi_head, even between descriptor echoes. Neither
+    # this suffix nor the topic can identify a renamed, unmarked twist.
     if sender.strip().casefold().rsplit("_", 1)[-1] == "head":
         return "头部速度不能接到底盘"
     contract = command.get("control_interface", {})
@@ -237,6 +239,9 @@ class G1LocoServoPlugin:
         self._cmd_duration_s = float(cfg.get("cmd_duration_s", DEFAULT_CMD_DURATION_S))
         if not (MIN_CMD_DURATION_MS / 1000 <= self._cmd_duration_s <= 1.0):
             raise ValueError("loco_servo.cmd_duration_s must be in [0.15, 1.0]")
+        # Preserve legacy mounts, including the old 0.5 s setting. The
+        # watchdog and each frame's remaining lease can only shorten it.
+        self._cmd_duration_cap_s = min(self._cmd_duration_s, WATCHDOG_MS / 1000)
 
         self._min_vx = float(cfg.get("min_vx", DEFAULT_MIN_VX))
         self._min_wz = float(cfg.get("min_wz", DEFAULT_MIN_WZ))
@@ -488,6 +493,7 @@ class G1LocoServoPlugin:
             return {
                 "state": state,
                 "input": self._input_topic,
+                "cmd_duration_cap_s": self._cmd_duration_cap_s,
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing,
@@ -728,14 +734,17 @@ class G1LocoServoPlugin:
             if any(command["values"]) and _remaining_ms(command) < MIN_CMD_DURATION_MS:
                 self._refuse(f"指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms")
                 return
-            self._apply_error = ""
+            with self._lock:
+                self._apply_error = ""
             self._command = command
             try:
                 outcome = sink.submit(command)
             finally:
                 self._command = None
-            if not outcome.applied or self._apply_error:
-                self._refuse(self._apply_error or outcome.reason)
+            with self._lock:
+                apply_error = self._apply_error
+            if not outcome.applied or apply_error:
+                self._refuse(apply_error or outcome.reason)
                 return
             with self._lock:
                 self._source = command["source"]
@@ -746,7 +755,8 @@ class G1LocoServoPlugin:
         with self._lock:
             self._refused += 1
             self._last_command = {"verdict": "REFUSED", "reason": reason, "at": time.time()}
-        if self._active_motion and not self._stop_fault:
+            need_brake = self._active_motion and not self._stop_fault
+        if need_brake:
             self._hold()
         # submit commits its baseline after apply returns, even when the
         # posture changed or the SDK rejected the command.
@@ -819,7 +829,7 @@ class G1LocoServoPlugin:
             epoch = self._epoch
             dry_run = self._dry_run
             rotate_only = self._rotate_only
-            duration_s = self._cmd_duration_s
+            duration_s = self._cmd_duration_cap_s
 
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
         if rotate_only and (vx or vy):
@@ -835,7 +845,8 @@ class G1LocoServoPlugin:
 
         problem = self._posture_problem()
         if problem:
-            self._apply_error = problem
+            with self._lock:
+                self._apply_error = problem
             return
 
         with self._sdk_lock:
@@ -859,7 +870,8 @@ class G1LocoServoPlugin:
             # Recheck after any wait or recovery log, immediately before RPC.
             left_ms = _remaining_ms(self._command) if self._command is not None else 0.
             if left_ms < MIN_CMD_DURATION_MS:
-                self._apply_error = f"等待 SDK 后指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms"
+                with self._lock:
+                    self._apply_error = f"等待 SDK 后指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms"
                 return
             duration_s = min(duration_s, left_ms / 1000)
             try:

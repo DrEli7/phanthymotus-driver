@@ -280,7 +280,7 @@ def test_unconfirmed_pause_reply_cannot_handoff_to_either_owner(monkeypatch, rep
     assert all(call.args == ("pause", {}) for call in card.dispatch.call_args_list)
 
 
-def check_blocked_handoff(monkeypatch, card, client):
+def attached_loco(monkeypatch, card, client):
     src = (BASE / "device.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
@@ -290,8 +290,15 @@ def check_blocked_handoff(monkeypatch, card, client):
     exec(compile(tree, "device.py", "exec"), env)
     loco = env["LocoPlugin"].__new__(env["LocoPlugin"])
     loco._smart_motion = Mock()
+    loco._smart_motion.stop.return_value = {"ret": 0, "state": "idle"}
+    loco._fallback_motion = loco._slam_client = None
     loco._client = client
     loco.set_loco_servo(card)
+    return loco
+
+
+def check_blocked_handoff(monkeypatch, card, client):
+    loco = attached_loco(monkeypatch, card, client)
     assert "error" in loco.dispatch("move", {"vx": .2})
     loco._smart_motion.move.assert_not_called()
     assert "error" in loco.dispatch("switch_mode_expert", {"fsm_id": 500})
@@ -309,6 +316,58 @@ def check_blocked_handoff(monkeypatch, card, client):
     loco._smart_motion.stop.assert_called_once()
     loco.dispatch("emergency_stop", {})
     client.Damp.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["smart", "fallback", "direct"])
+@pytest.mark.parametrize("ret", [0, 7])
+def test_stop_move_reports_unconfirmed_servo_and_still_stops_backend(monkeypatch, backend, ret):
+    card, sdk = open_card()
+    card._on_message(frame())
+    sdk.StopMove.return_value = 9
+    client = Mock()
+    loco = attached_loco(monkeypatch, card, client)
+    reply = {"ret": ret, "state": "idle" if ret == 0 else "stop_failed"}
+    if ret:
+        reply["error"] = "backend stop failed"
+    if backend == "smart":
+        stop = loco._smart_motion.stop
+        stop.return_value = dict(reply)
+    else:
+        loco._smart_motion = None
+        if backend == "fallback":
+            loco._fallback_motion = Mock()
+            stop = loco._fallback_motion.stop
+            stop.return_value = dict(reply)
+        else:
+            stop = client.StopMove
+            stop.return_value = ret
+    result = loco.dispatch("stop_move", {})
+    sdk.StopMove.assert_called_once()
+    stop.assert_called_once()
+    assert result["ret"] == ret and result["state"] == reply["state"]
+    if ret:
+        if backend == "direct":
+            assert "code=7" in result["error"]
+        else:
+            assert result["error"] == reply["error"]
+    assert result["servo_pause_error"]["servo"]["code"] == "STOP_UNCONFIRMED"
+    assert card.dispatch("resume", {})["code"] == "STOP_UNCONFIRMED"
+    card._on_message(frame(2))
+    sdk.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("ret", [False, None])
+def test_direct_stop_requires_integer_zero_after_confirmed_pause(monkeypatch, ret):
+    card, _ = open_card()
+    client = Mock()
+    client.StopMove.return_value = ret
+    loco = attached_loco(monkeypatch, card, client)
+    loco._smart_motion = None
+    result = loco.dispatch("stop_move", {})
+    client.StopMove.assert_called_once()
+    assert result["state"] == "stop_failed"
+    assert result["ret"] is ret and "error" in result
+    assert "servo_pause_error" not in result
 
 
 @pytest.mark.parametrize("dry", [False, True])
@@ -599,3 +658,71 @@ def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):
     card._on_message(frame(2))
     assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+def test_navi_unmarked_head_port_fallback_and_chassis_names():
+    # Pin the wire names produced by Core f8079402 when the payload and start
+    # request do not carry port formats. Both ports publish six-axis twist.
+    card, client = open_card()
+    assert card.dispatch("start", {"input_topic": "/actucore/navi/head_cmd"})["state"] == "error"
+    for source in ("mcp__actucore__navi_head", "navi_head"):
+        card._on_message(frame(1, vx=0., wz=.25, source=source))
+        assert card._info()["last"]["verdict"] == "REFUSED"
+        assert card._info()["source"] == ""
+    client.SetVelocity.assert_not_called()
+    card._on_message(frame(1, vx=0., wz=.25, source="mcp__actucore__navi"))
+    client.SetVelocity.assert_called_once()
+    assert client.SetVelocity.call_args.args[:3] == (0., 0., .25)
+
+
+@pytest.mark.parametrize("wrong", [
+    {"schema": "motus.control/2"},
+    {"control_interface": {"control_interface": "motus.control/2"}},
+])
+def test_wrong_protocol_neither_binds_source_nor_consumes_sequence(wrong):
+    card, client = open_card()
+    card._on_message(frame(100, source="other", **wrong))
+    assert card._info()["source"] == ""
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_not_called()
+    card._on_message(frame(1))
+    card._on_message(frame(2, **wrong))
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    card._on_message(frame(2))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == .15
+
+
+@pytest.mark.parametrize("configured", [.15, .3, .5, 1.])
+def test_legacy_duration_stays_visible_alongside_the_actual_cap(wall, configured):
+    client = Mock()
+    client.SetVelocity.return_value = 0
+    card = servo.G1LocoServoPlugin({"dry_run": False, "cmd_duration_s": configured},
+                                  "g1", Mock(), client, lambda: {"ts": time.time(), "fsm_id": 500})
+    card._open = Mock()
+    start = card.dispatch("start", {"input_topic": TOPIC})
+    for reply in (start, card.dispatch("info", {})):
+        assert reply["cmd_duration_s"] == configured
+        assert reply["cmd_duration_cap_s"] == min(configured, .3)
+    card._on_message(frame(1, ttl_ms=300))
+    assert client.SetVelocity.call_args.args[3] == min(configured, .3)
+    card._on_message(frame(2, ttl_ms=200))
+    assert client.SetVelocity.call_args.args[3] == min(configured, .2)
+
+
+def test_velocity_and_brake_timeouts_remain_latched_until_confirmed_stop():
+    card, client = open_card()
+    client.SetVelocity.side_effect = TimeoutError()
+    client.StopMove.side_effect = [TimeoutError(), 0]
+    card._on_message(frame())
+    info = card._info()
+    assert info["sdk_errors"] == 2 and info["stop_fault"] and info["state"] == "paused"
+    assert info["last"]["verdict"] == "REFUSED" and "StopMove" in info["last"]["reason"]
+    assert card.dispatch("resume", {})["code"] == "STOP_UNCONFIRMED"
+    card._tick()
+    card._on_message(frame(2))
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not card._info()["stop_fault"]
