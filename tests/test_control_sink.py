@@ -134,6 +134,21 @@ def test_validate_is_read_only_and_submit_rechecks_without_consuming_seq():
     assert sink.submit(message(clock, [.1, .1])).applied
 
 
+def test_validate_aborted_sink_is_read_only_unless_rejection_is_counted():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, descriptor_dict(force_torque=[1, 1]))
+    sink.force_torque([2, 0])
+    assert sink.aborted
+    before = sink.stats()
+    frame = message(clock, [.1, .1])
+    assert sink.validate(frame).verdict is Verdict.ABORTED
+    assert sink.stats() == before
+    assert sink.validate(frame, record_rejection=True).verdict is Verdict.ABORTED
+    key = Verdict.ABORTED.value
+    assert sink.stats()["counters"][key] == before["counters"].get(key, 0) + 1
+    assert sink.aborted and not apply.calls
+
+
 def test_strict_raw_bounds_are_opt_in_and_rejections_count_once():
     clock, apply = FakeClock(), Recorder()
     legacy = make_sink(clock, apply)

@@ -570,6 +570,11 @@ class TestDriverContracts(unittest.TestCase):
                 self.assertIsNone(timing["stop_latency_upper_bound_ms"])
                 self.assertEqual(1, s.dispatch("info", {})["dropped_window_changes"])
                 self.assertEqual(3104, proxy.open_servo_reader().call("Move", 1, 0, 0))
+                # A fresh frame with the read worker still unavailable must
+                # not fall back to the motion channel or send another Move.
+                proxy._servo_state._pending_read = 999
+                s._on_message(self._velocity_message(3))
+                self.assertEqual("REFUSED", s.dispatch("info", {})["last"]["verdict"])
                 self.assertEqual(5, len(calls))
             finally:
                 release.set()
@@ -3206,6 +3211,37 @@ class TestDriverContracts(unittest.TestCase):
             loco._release_move(event, stop=True)
             stop.assert_called_once()
         self.assertTrue(loco._stop_error)
+
+    def test_navi_existing_loco_fault_requires_loco_brake_even_with_live_servo(self):
+        for action in ("stop", "stop_move"):
+            for ret in (0, 3104):
+                with self.subTest(action=action, ret=ret):
+                    proxy = _Proxy()
+                    loco = self.device.LocoPlugin({}, "test", None, proxy)
+                    s, _ = self._started_servo(proxy, loco)
+                    s._on_message(self._velocity_message())
+                    loco._stop_error = "prior unconfirmed stop"
+                    with patch.object(proxy, "StopMove", return_value=ret) as stop, \
+                            patch.object(loco, "_request_stop", wraps=loco._request_stop) as retry, \
+                            patch.object(threading.Thread, "start", autospec=True) as start, \
+                            patch.object(self.device, "_acp_notify") as notify:
+                        result = loco.dispatch(action, {})
+                        self.assertEqual("paused", s.dispatch("info", {})["state"])
+                        if action == "stop_move":
+                            self.assertEqual("prior unconfirmed stop", loco._stop_error)
+                            stop.assert_not_called()
+                            self.assertEqual("error", s.dispatch("resume", {})["state"])
+                            start.call_args.args[0].run()
+                            self.assertEqual((result["action_id"], "error" if ret else "completed"),
+                                             notify.call_args.args[:2])
+                        else:
+                            self.assertEqual(ret, result["ret"])
+                        retry.assert_called_once()
+                        stop.assert_called_once()
+                    self.assertFalse(s._stop_error)
+                    self.assertEqual(bool(ret), bool(loco._stop_error))
+                    self.assertEqual("error" if ret else "running", s.dispatch("resume", {})["state"])
+                    self.assertEqual(1, len(proxy.moves))
 
     def test_navi_shared_stop_uses_one_vendor_call_and_preserves_failure(self):
         for action in ("stop", "stop_move"):

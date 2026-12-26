@@ -1131,7 +1131,11 @@ class LocoPlugin:
     def _prepare_stop(self, action):
         """Cancel writers under motion_lock. Share only this call's brake result."""
         self._chassis_action_id = None
-        paused, ret = self._servo.pause_for_stop(action) if self._servo is not None else (False, None)
+        paused, ret = False, None
+        if self._servo is not None:
+            # Only our own retry can clear an existing loco fault. Do not
+            # share a brake result in this case, even if the servo is live.
+            paused, ret = self._servo.pause_for_stop(action, loco_retry=bool(self._stop_error))
         self._cancel_transition()
         self._stop_continuous()
         # Even a failed brake must revoke the old worker's right to stop a

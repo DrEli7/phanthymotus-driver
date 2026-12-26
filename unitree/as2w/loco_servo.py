@@ -397,11 +397,17 @@ class LocoServoPlugin:
         print(f"[loco_servo] 显式指令暂停伺服 ({reason})，{result}", flush=True)
         return held
 
-    def pause_for_stop(self, action):
+    def pause_for_stop(self, action, *, loco_retry=False):
         """Return (paused, SDK result). None means no brake was attempted."""
         with self._lock:
             if not self._running or self._paused:
                 return False, None
+            if loco_retry:
+                # Quiesce the stream under the shared lock. The caller owns
+                # this stop, including failures and thread-start fallback.
+                self._paused = True
+                self._window = object()
+                return True, None
             held = self.pause_for_explicit_command(f"loco.{action}")
             if self._dry_run or (not held and not self._stop_error):
                 return self._paused, None

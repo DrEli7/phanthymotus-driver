@@ -141,6 +141,8 @@ approximately 0 to 0.4 m, where 0 means lying down and 0.4 means standing.
 `loco.info.stop_error`。错误未解除时保留状态查询和主动停车入口，拒绝新动作接管。
 当同一次 `loco.stop` 或 `loco.stop_move` 在暂停伺服时已请求厂商停车，手动卡复用这一次的
 回执，不重复调用。空跑暂停不能替代手动卡的停车请求。两张卡分别记录停车错误。
+若手动卡已有停车故障，主动重试时只暂停伺服并作废在途帧，停车请求由手动卡自己发出。
+手动卡收到自己的成功回执才解除原故障。异步停止还需核对同一动作编号的最终确认。
 暂停期间丢弃的帧累计在 `info.dropped_while_paused`，`last` 保留最后的处理结果或停车错误。
 现场确认安全并获准主动停车后，按报错来源分别核实
 `loco.stop` 和 `loco_servo.stop` 的结果。一张卡停车成功不会清除另一张卡的错误。
