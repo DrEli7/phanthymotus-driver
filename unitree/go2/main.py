@@ -209,6 +209,12 @@ class Go2DeviceBundle:
     def _base_busy(self):
         return any(p.motion_busy() for p in self._plugins if hasattr(p, "motion_busy"))
 
+    @staticmethod
+    def _uses_base(plugin, tools):
+        if hasattr(plugin, "USES_BASE"):
+            return plugin.USES_BASE
+        return any(t["type"] == "actuator" for t in tools)
+
     def dispatch(self, tool_name: str, args: dict) -> dict | None:
         if tool_name == "model":
             urdf_path = Path(__file__).parent / "resource" / "go2_model.urdf"
@@ -224,7 +230,7 @@ class Go2DeviceBundle:
                     # An actuator plugin owns the base by default. Check all
                     # aliases because they share the same dispatch function.
                     if (self._servo is not None and p is not self._servo
-                            and getattr(p, "USES_BASE", any(t["type"] == "actuator" for t in plugin_tools))
+                            and self._uses_base(p, plugin_tools)
                             and action not in getattr(p, "BASE_SAFE_ACTIONS", ())):
                         emergency = hasattr(p, "base_interrupt") and p.base_interrupt(action, args)
                         result = self._servo.call_other(action, lambda: p.dispatch(action, args),

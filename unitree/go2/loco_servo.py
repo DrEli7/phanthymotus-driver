@@ -22,9 +22,13 @@ class _Cancelled(Exception):
     """An interrupt superseded an in-flight read-only status check."""
 
 
-def descriptor(settings):
+class _BrakeFailed(Exception):
+    """The brake already latched the fault. Do not send a second stop here."""
+
+
+def _motion_descriptor():
     # #982's Go2 observations and vendor dimensions, without a planner margin.
-    # The floor is advisory. Never amplify a slow command to the measured floor.
+    # No measured deadband. min_magnitude would raise Navi's own speed caps.
     vx = .6
     return {
         "control_interface": "motus.control/1", "frame": "base_link",
@@ -32,12 +36,19 @@ def descriptor(settings):
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "footprint": {"source": "vendor-spec", "half_width": .155, "half_length": .35},
         "limits": {"lower": [-vx, 0, 0, 0, 0, -1.], "upper": [vx, 0, 0, 0, 0, 1.],
-                   "zero_immediate": True, "min_magnitude": [.25, 0, 0, 0, 0, 0],
+                   "zero_immediate": True,
                    "max_delta_per_step": [.25, 1e-6, 1e-6, 1e-6, 1e-6, .2]},
         "rate": {"expected_hz": 10, "max_hz": 20, "watchdog_ms": LEASE_MS,
                  "max_command_ttl_ms": LEASE_MS, "max_obs_age_ms": LEASE_MS},
-        **settings, "force_torque": None,
+        "force_torque": None,
     }
+
+
+def descriptor(settings):
+    # NaviPlugin._degradations reads precisely these two flags from the
+    # negotiated descriptor. Never forward arbitrary instance configuration.
+    return {**_motion_descriptor(), "dry_run": settings["dry_run"],
+            "rotate_only": settings["rotate_only"]}
 
 
 def _settings(current, args):
@@ -300,7 +311,7 @@ class LocoServo:
     def _subscribe(self, topic, settings):
         from rclpy.node import Node
         from std_msgs.msg import String
-        limits = parse_descriptor(descriptor(settings))
+        limits = parse_descriptor(_motion_descriptor())
         sink = ControlSink(limits, self._accept, on_watchdog=self._brake,
                            hold_on_command_expiry=True, require_observation=True,
                            future_tolerance_ms=0, require_live_lease=True, max_ttl_ms=LEASE_MS,
@@ -500,6 +511,9 @@ class LocoServo:
             except _Cancelled as exc:
                 self._refused += 1
                 self._last = {"verdict": "DROPPED", "reason": str(exc)}
+            except _BrakeFailed as exc:
+                self._refused += 1
+                self._last = {"verdict": "ERROR", "reason": str(exc)}
             except Exception as exc:
                 self._refused += 1
                 if self._state != "error":
@@ -560,13 +574,13 @@ class LocoServo:
             self._simulated += 1
         elif not any(values):
             if not self._brake():
-                raise RuntimeError(self._fault)
+                raise _BrakeFailed(self._fault)
         else:
             self._check_feedback(self._control_generation)
             # The previous lease may expire between tick() and apply().
             if self._expires_ms is not None and time.monotonic() * 1000 >= self._expires_ms:
                 if not self._brake():
-                    raise RuntimeError(self._fault)
+                    raise _BrakeFailed(self._fault)
                 raise _Cancelled("运控检查期间上一帧已过期，先停车")
             if self._remaining_ms(self._frame) < SDK_TIMEOUT_MS:
                 raise _Cancelled("运控检查后剩余时间不足一次 SDK 超时窗口")

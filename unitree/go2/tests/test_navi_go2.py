@@ -51,7 +51,7 @@ def bundle(m, **overrides):
 
 
 @pytest.fixture()
-def rig(monkeypatch):
+def rig(monkeypatch, request):
     monkeypatch.syspath_prepend(str(ROOT))
     for module in ("rclpy", "rclpy.executors", "rclpy.node", "rclpy.qos", "std_msgs",
                    "std_msgs.msg", "audio_msgs", "audio_msgs.msg", "unitree_sdk2py",
@@ -82,10 +82,11 @@ def rig(monkeypatch):
     mode.CheckMode.return_value = (0, {"form": "0", "name": "mcf"})
     monkeypatch.setattr(servo, "_clients", Mock(return_value=(sdk, mode)))
     watch = servo.LocoServo._watch
-    monkeypatch.setattr(servo.LocoServo, "_watch", lambda *args: None)
     app = bundle(main)
     app._rpc_proxy.StopMove.return_value = app._rpc_proxy.Move.return_value = 0
     card = app._servo
+    if getattr(request, "param", None) != "watchdog":
+        monkeypatch.setattr(card, "_watch", lambda *args: None)
     nodes = {p._node.name: p._node for p in app._plugins if isinstance(getattr(p, "_node", None), Node)}
     r = NS(clock=clock, main=main, device=device, proxy=proxy, module=servo, app=app, card=card,
            sdk=sdk, mode=mode, nodes=nodes, seq=0, stamp=0, watch=watch)
@@ -1204,3 +1205,130 @@ def test_only_a_new_session_can_recover_from_takeover(rig):
     live(r, instance_id="two")
     send(r)
     assert r.info()["instance_id"] == "two" and r.sdk.Move.call_count == 2
+
+
+@pytest.fixture()
+def vision(rig, monkeypatch, tmp_path):
+    # Exercise the camera plugin's own dispatch. No camera or encoder opens.
+    sys.modules["rclpy.qos"].qos_profile_sensor_data = 1
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", NS(CompressedImage=object))
+    spec = importlib.util.spec_from_file_location("go2_vision", ROOT / "vision_capture.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    camera = module.VisionCapturePlugin({"output_dir": str(tmp_path)}, "go2", Mock())
+    rig.app._plugins.append(camera)
+    return camera
+
+
+def test_vision_capture_can_run_during_live_servo(rig, vision):
+    r = rig
+    live(r)
+    send(r)
+    def camera(action, **kwargs):
+        return r.app.dispatch("vision_capture", {"action": action, **kwargs})
+    assert camera("start")["state"] == "ready"
+    assert camera("list_cameras")["cameras"][0]["topic"] == "/go2/camera/front"
+    assert camera("record_video", duration_s=0)["code"] == "INVALID_DURATION"
+    assert camera("stop")["state"] == "idle"
+    assert r.info()["state"] == "running" and r.sdk.mock_calls == [call.Move(.25, 0., 0.)]
+
+
+def test_camera_waiting_for_a_photo_does_not_reserve_base(rig, vision):
+    r = rig
+    entered, release = threading.Event(), threading.Event()
+    def blocked_frame(*args):
+        entered.set()
+        assert release.wait(2)
+        raise RuntimeError("simulated camera timeout")
+    vision._frame = blocked_frame
+    photo = []
+    worker = threading.Thread(target=lambda: photo.append(
+        r.app.dispatch("vision_capture", {"action": "capture_photo"})))
+    worker.start()
+    assert entered.wait(1)
+    try:
+        live(r)
+        assert r.dispatch("pause")["state"] == "paused"
+        assert r.dispatch("resume")["state"] == "running"
+    finally:
+        release.set()
+        worker.join(1)
+    assert photo[0]["code"] == "CAPTURE_FAILED" and not r.sdk.mock_calls
+
+
+def test_no_unmeasured_velocity_deadband(rig):
+    r = rig
+    live(r)
+    limits = r.info()["control_interface"]["limits"]
+    assert "min_magnitude" not in limits and "min_magnitude_moving" not in limits
+    assert limits["max_delta_per_step"][0] == .25
+    send(r, vx=.05)
+    assert r.sdk.mock_calls == [call.Move(.05, 0., 0.)]
+
+
+def test_descriptor_exposes_only_core_diagnostics_from_settings(rig):
+    r = rig
+    flags = {"dry_run": True, "rotate_only": True}
+    contract = r.module._motion_descriptor()
+    assert not (set(flags) & set(contract))
+    public = r.module.descriptor({**flags, "instance_id": "camera_2", "unrelated": "internal"})
+    assert public == {**contract, **flags}
+    assert r.dispatch("start", input_topic=TOPIC, **flags)["control_interface"] == public
+    send(r, vx=.3, wz=.15, control_interface=public)
+    assert r.info()["dry_run_commands"] == 1 and r.info()["last_output"] == [0., 0., 0., 0., 0., .15]
+    assert not r.sdk.mock_calls
+
+
+@pytest.mark.parametrize("failure", [3104, 3105, RuntimeError("stop failed")])
+def test_zero_frame_failed_stop_never_reenters_brake(rig, failure):
+    r = rig
+    live(r)
+    send(r)
+    r.sdk.StopMove.side_effect = [failure, 0]
+    send(r, vx=0.)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    assert r.info()["stop_pending"] and r.info()["last_command"]["verdict"] == "ERROR"
+    assert r.info()["stop_retries"] == 0
+    send(r, vx=0.)
+    send(r)
+    assert r.sdk.Move.call_count == r.sdk.StopMove.call_count == 1
+    assert r.dispatch("stop")["state"] == "idle" and r.sdk.StopMove.call_count == 2
+
+
+@pytest.mark.parametrize("rig", ["watchdog"], indirect=True)
+@pytest.mark.parametrize("elapsed, retry", [(60, True), (110, False)])
+def test_real_watchdog_thread_period_retry_window_and_exit(rig, elapsed, retry):
+    r = rig
+    assert r.card._watch.__func__ is r.module.LocoServo._watch
+    live(r)
+    done = r.card._done
+    wait = done.wait
+    intervals, calls = [], []
+    first, next_window = threading.Event(), threading.Event()
+    def observe(period):
+        intervals.append(period)
+        return wait(period)
+    done.wait = observe
+    def stop():
+        calls.append(threading.current_thread())
+        if len(calls) == 1:
+            first.set()
+            return 3104
+        next_window.set()
+        return 0
+    r.sdk.StopMove.side_effect = stop
+    send(r, ttl_ms=200)
+    r.clock.t += 200
+    assert first.wait(1) and r.info()["stop_pending"]
+    with r.card._lock:
+        r.clock.t += 49
+        sample(r, velocity=[.2, 0., 0.])
+    assert not next_window.wait(.08) and len(calls) == 1
+    assert intervals and set(intervals) == {.02}
+    r.clock.t += elapsed - 49
+    assert next_window.wait(.5 if retry else .1) is retry
+    assert r.info()["state"] == "error" and r.info()["stop_retries"] == int(retry)
+    assert calls[0].name == "go2_navi_watchdog" and all(c is calls[0] for c in calls)
+    assert r.dispatch("stop")["state"] == "idle"
+    calls[0].join(1)
+    assert done.is_set() and not calls[0].is_alive()
