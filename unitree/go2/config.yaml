@@ -11,6 +11,11 @@ plugins:
     enabled: true
   loco:
     enabled: true
+  # Navi 底盘速度流。要求启用 loco、state、motion_switcher，且不启用 controlled_spatial。
+  loco_servo:
+    enabled: true
+    dry_run: true
+    rotate_only: false
   obstacles_avoid:
     enabled: true
   camera:

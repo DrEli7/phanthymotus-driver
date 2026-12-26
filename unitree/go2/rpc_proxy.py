@@ -93,6 +93,8 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
         method = cmd.get("method")
         args = cmd.get("args", [])
         kwargs = cmd.get("kwargs", {})
+        def reply(**fields):
+            result_queue.put({"request": cmd["request"], **fields})
 
         try:
             # Special handling for audiohub commands
@@ -115,21 +117,21 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                             "total_block_number": total,
                         })
                         time.sleep(0.01)
-                    result_queue.put({"result": 0})
+                    reply(result=0)
                 else:
                     _audiohub_send(api_id, param)
-                    result_queue.put({"result": 0})
+                    reply(result=0)
                 continue
 
             client = clients.get(client_name)
             if client is None:
-                result_queue.put({"error": f"unknown client: {client_name}"})
+                reply(error=f"unknown client: {client_name}")
                 continue
             fn = getattr(client, method)
             result = fn(*args, **kwargs)
-            result_queue.put({"result": result})
+            reply(result=result)
         except Exception as e:
-            result_queue.put({"error": str(e)})
+            reply(error=str(e))
 
 
 class RpcProxy:
@@ -146,12 +148,24 @@ class RpcProxy:
         )
         self._proc.start()
         self._lock = threading.Lock()
+        self._serial = 0
 
     def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
         with self._lock:
-            self._cmd_q.put({"client": client, "method": method, "args": args, "kwargs": kwargs})
+            # A delayed success from an older Move cannot confirm StopMove or
+            # the release of OA control when handing the chassis to Navi.
+            self._serial += 1
+            self._cmd_q.put({"request": self._serial, "client": client, "method": method,
+                             "args": args, "kwargs": kwargs})
+            deadline = time.monotonic() + timeout
             try:
-                r = self._result_q.get(timeout=timeout)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    r = self._result_q.get(timeout=remaining)
+                    if r["request"] == self._serial:
+                        break
             except Exception:
                 return None
             if "error" in r:

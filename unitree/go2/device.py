@@ -453,6 +453,7 @@ class _LocoStateNode(Node):
     """Subscribes to DDS rt/sportmodestate and republishes at 10Hz to ROS2."""
 
     _THROTTLE_INTERVAL = 0.1  # 10Hz
+    servo_feedback = None
 
     def __init__(self, topic: str):
         super().__init__("go2_loco_state")
@@ -471,6 +472,8 @@ class _LocoStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        if self.servo_feedback is not None:
+            self.servo_feedback.sport(msg, now)
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now
@@ -550,8 +553,26 @@ class LocoPlugin:
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
-        self._continuous_move_lock = threading.Lock()
-        self._continuous_move_stop: threading.Event | None = None
+        self._move_lock = threading.Lock()
+        self._move_token: threading.Event | None = None
+        self._unconfirmed_move = False
+        self.stop_failed = False
+        self.servo_feedback = None
+
+    def motion_busy(self):
+        with self._move_lock:
+            return self._move_token is not None or self._unconfirmed_move
+
+    def _stop_locked(self, *, damp=False):
+        if self._move_token is not None:
+            self._move_token.set()
+            self._move_token = None
+        self.stop_failed = self._unconfirmed_move = True
+        if not damp and self.servo_feedback is not None and self.servo_feedback.locked:
+            return -1  # StopMove can itself release a stand lock.
+        ret = self._proxy.Damp() if damp else self._proxy.StopMove()
+        self.stop_failed = self._unconfirmed_move = type(ret) is not int or ret != 0
+        return ret if type(ret) is int else -1
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -701,42 +722,34 @@ class LocoPlugin:
         pass
 
     def stop(self) -> None:
-        self._stop_continuous_move()
-        self._proxy.StopMove()
+        with self._move_lock:
+            if self.servo_feedback is None or self._move_token is not None or self._unconfirmed_move:
+                self._stop_locked()
 
-    def _stop_continuous_move(self) -> bool:
-        with self._continuous_move_lock:
-            stop_event = self._continuous_move_stop
-            self._continuous_move_stop = None
-        if stop_event is None:
-            return False
-        stop_event.set()
-        return True
-
-    def _start_continuous_move(self, vx: float, vy: float, vyaw_rps: float,
-                               vyaw_dps: float) -> dict:
-        self._stop_continuous_move()
-        stop_event = threading.Event()
-        with self._continuous_move_lock:
-            self._continuous_move_stop = stop_event
-
-        def run() -> None:
-            failed = False
-            try:
-                while not stop_event.is_set():
-                    if self._proxy.Move(vx, vy, vyaw_rps) != 0:
-                        failed = True
-                        break
-                    stop_event.wait(0.1)
-            finally:
-                if failed:
-                    self._proxy.StopMove()
-                with self._continuous_move_lock:
-                    if self._continuous_move_stop is stop_event:
-                        self._continuous_move_stop = None
-
-        threading.Thread(target=run, daemon=True, name="go2_loco_continuous_move").start()
-        return {"ret": 0, "status": "running", "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": -1}
+    def _repeat_move(self, token, velocity, duration):
+        # Serialize the ownership check and send with cancellation. Sleep outside
+        # the lock so a stop can interrupt either timed or continuous motion.
+        deadline = None
+        while True:
+            with self._move_lock:
+                if self._move_token is not token:
+                    return -1
+                if deadline is not None and time.monotonic() >= deadline:
+                    return self._stop_locked()
+                self._unconfirmed_move = True
+                try:
+                    ret = self._proxy.Move(*velocity)
+                except Exception:
+                    self._stop_locked()
+                    raise
+                if type(ret) is not int or ret != 0:
+                    stop_ret = self._stop_locked()
+                    return stop_ret or (ret if type(ret) is int else -1)
+                if deadline is None and duration > 0:
+                    deadline = time.monotonic() + duration
+            delay = .1 if deadline is None else max(0., min(.1, deadline - time.monotonic()))
+            if token.wait(delay):
+                return -1
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
@@ -745,49 +758,48 @@ class LocoPlugin:
             return {"state": "idle"}
 
         # ── loco tool actions ──
+        if action not in ("move", "stop_move", "damp", "info", "auto_recovery_get") and self.stop_failed:
+            return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
         if action == "move":
             vx   = max(-2.5, min(3.8, float(args.get("vx",   0))))
             vy   = max(-1.0, min(1.0, float(args.get("vy",   0))))
             vyaw_dps = max(-180.0, min(180.0, float(args.get("vyaw", 0))))
             vyaw_rps = math.radians(vyaw_dps)
             duration = args.get("duration")
-            if duration is None:
-                if self._stop_continuous_move():
-                    self._proxy.StopMove()
-                ret = self._proxy.Move(vx, vy, vyaw_rps)
-                return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps}
-
-            duration = float(duration)
-            if duration == 0:
-                self._stop_continuous_move()
-                ret = self._proxy.StopMove()
-                return {"ret": ret, "status": "stopped", "duration": 0}
-            if duration < -1:
-                return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
+            if duration is not None:
+                duration = float(duration)
+                if not math.isfinite(duration) or (duration < 0 and duration != -1):
+                    return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
+            response = {"vx": vx, "vy": vy, "vyaw": vyaw_dps}
+            velocity = (vx, vy, vyaw_rps)
+            with self._move_lock:
+                if duration == 0:
+                    ret = self._stop_locked()
+                    return {"ret": ret, "status": "stopped" if ret == 0 else "error", "duration": 0}
+                if self.stop_failed:
+                    return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
+                if self._move_token is not None:
+                    ret = self._stop_locked()
+                    if ret != 0:
+                        return {"ret": ret, "message": "上一段移动停车未确认"}
+                if duration is None:
+                    self._unconfirmed_move = True
+                    return {"ret": self._proxy.Move(*velocity), **response}
+                token = self._move_token = threading.Event()
             if duration == -1:
-                return self._start_continuous_move(vx, vy, vyaw_rps, vyaw_dps)
-
-            if self._stop_continuous_move():
-                self._proxy.StopMove()
-            ret = self._proxy.Move(vx, vy, vyaw_rps)
-            if ret != 0:
-                return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
-
-            try:
-                deadline = time.monotonic() + duration
-                while time.monotonic() < deadline:
-                    time.sleep(min(0.1, deadline - time.monotonic()))
-                    if time.monotonic() < deadline:
-                        ret = self._proxy.Move(vx, vy, vyaw_rps)
-                        if ret != 0:
-                            return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
-            finally:
-                self._proxy.StopMove()
-            return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
+                try:
+                    threading.Thread(target=self._repeat_move, args=(token, velocity, duration),
+                                     daemon=True, name="go2_loco_continuous_move").start()
+                except Exception:
+                    with self._move_lock:
+                        if self._move_token is token:
+                            self._move_token = None
+                    raise
+                return {"ret": 0, "status": "running", **response, "duration": -1}
+            return {"ret": self._repeat_move(token, velocity, duration), **response, "duration": duration}
         elif action == "stop_move":
-            self._stop_continuous_move()
-            ret = self._proxy.StopMove()
-            return {"ret": ret}
+            with self._move_lock:
+                return {"ret": self._stop_locked()}
         elif action == "balance_stand":
             ret = self._proxy.BalanceStand()
             return {"ret": ret}
@@ -801,8 +813,8 @@ class LocoPlugin:
             ret = self._proxy.RecoveryStand()
             return {"ret": ret}
         elif action == "damp":
-            ret = self._proxy.Damp()
-            return {"ret": ret}
+            with self._move_lock:
+                return {"ret": self._stop_locked(damp=True)}
         elif action == "euler":
             roll = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("roll", 0))))
             pitch = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("pitch", 0))))
@@ -1248,6 +1260,7 @@ class _LowStateNode(Node):
     _IMU_INTERVAL    = 0.05    # 20 Hz
     _BMS_INTERVAL    = 1.0     # 1 Hz
     _REMOTE_INTERVAL = 0.1     # 10 Hz
+    servo_feedback = None
 
     def __init__(
         self, imu_topic: str, battery_topic: str, joints_topic: str, remote_topic: str,
@@ -1276,6 +1289,8 @@ class _LowStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        if self.servo_feedback is not None:
+            self.servo_feedback.low(msg, now, _parse_wireless_remote)
 
         # IMU: throttle to 20 Hz
         if now - self._last_imu_time >= self._IMU_INTERVAL:

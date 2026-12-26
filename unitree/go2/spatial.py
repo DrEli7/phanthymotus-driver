@@ -1293,6 +1293,8 @@ class SpatialPlugin:
         from path_planner import PathPlanner
         self._planner = PathPlanner()
         self._nav_executing = False
+        self._nav_workers = 0
+        self._nav_lock = threading.Lock()
         self._nav_waypoints: list[tuple] = []
         self._nav_target_yaw: float = 0.0
 
@@ -2013,7 +2015,16 @@ class SpatialPlugin:
             self._node.set_nav_target(tag_name)
 
         # 后台执行移动
-        threading.Thread(target=self._execute_waypoints, daemon=True).start()
+        worker = threading.Thread(target=self._execute_waypoints, daemon=True)
+        with self._nav_lock:
+            self._nav_workers += 1
+        try:
+            worker.start()
+        except Exception:
+            with self._nav_lock:
+                self._nav_workers -= 1
+            self._nav_executing = False
+            raise
 
         return {
             "status": "navigating",
@@ -2082,6 +2093,12 @@ class SpatialPlugin:
         proj_x = ax + t * abx
         proj_y = ay + t * aby
         return math.sqrt((px - proj_x) ** 2 + (py - proj_y) ** 2)
+
+    def navigation_busy(self):
+        # _nav_executing alone is cleared before an interrupted worker has
+        # stopped sending Move and released OA control.
+        with self._nav_lock:
+            return bool(self._nav_workers)
 
     def _execute_waypoints(self):
         """后台线程：平滑导航 + 动态重规划。
@@ -2359,8 +2376,11 @@ class SpatialPlugin:
                     self._rpc_proxy.OA_Move(0, 0, vyaw)
                     time.sleep(0.1)
 
-            self._rpc_proxy.OA_Move(0, 0, 0)
-            self._rpc_proxy.OA_UseRemoteCommandFromApi(False)
+            zero = self._rpc_proxy.OA_Move(0, 0, 0)
+            released = self._rpc_proxy.OA_UseRemoteCommandFromApi(False)
+            if type(zero) is int and type(released) is int and zero == released == 0:
+                with self._nav_lock:
+                    self._nav_workers -= 1
 
             if self._nav_executing:
                 self._nav_executing = False

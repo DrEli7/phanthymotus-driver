@@ -31,6 +31,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -72,6 +73,7 @@ class Go2DeviceBundle:
     def __init__(self, cfg: dict, namespace: str, executor, rpc_proxy: RpcProxy, network_iface: str = "eth0"):
         self._plugins: list = []
         self._rpc_proxy = rpc_proxy
+        self._servo = None
         plugins_cfg = cfg.get("plugins", {})
 
         if plugins_cfg.get("mic", {}).get("enabled", False):
@@ -91,8 +93,9 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("loco", {}).get("enabled", False):
             from device import LocoStatePlugin, LocoPlugin
-            self._plugins.append(LocoStatePlugin(plugins_cfg["loco"], namespace, executor))
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy))
+            loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
+            loco = LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy)
+            self._plugins.extend((loco_state, loco))
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
@@ -107,13 +110,26 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
-            self._plugins.append(StatePlugin(plugins_cfg["state"], namespace, executor))
+            state = StatePlugin(plugins_cfg["state"], namespace, executor)
+            self._plugins.append(state)
             print("[bundle] StatePlugin loaded")
 
         if plugins_cfg.get("motion_switcher", {}).get("enabled", False):
             from device import MotionSwitcherPlugin
             self._plugins.append(MotionSwitcherPlugin(plugins_cfg["motion_switcher"], namespace, executor, rpc_proxy))
             print("[bundle] MotionSwitcherPlugin loaded")
+
+        servo_cfg = plugins_cfg.get("loco_servo", {})
+        if (isinstance(servo_cfg, dict) and servo_cfg.get("enabled", True) is True
+                and all(plugins_cfg.get(k, {}).get("enabled") is True
+                        for k in ("loco", "state", "motion_switcher"))
+                and not plugins_cfg.get("controlled_spatial", {}).get("enabled", False)):
+            from loco_servo import LocoServo
+            self._servo = LocoServo(servo_cfg, executor, loco)
+            for consumer in (loco_state._node, state._node, loco):
+                consumer.servo_feedback = self._servo.feedback
+            self._plugins.insert(0, self._servo)
+            print("[bundle] Go2 Navi 底盘伺服已注册")
 
         if plugins_cfg.get("lidar", {}).get("enabled", False):
             from lidar import LidarPlugin
@@ -131,7 +147,10 @@ class Go2DeviceBundle:
             from spatial import SpatialPlugin
             spatial_cfg = dict(plugins_cfg["spatial"])
             spatial_cfg["network_iface"] = network_iface
-            self._plugins.append(SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy))
+            spatial = SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy)
+            self._plugins.append(spatial)
+            if self._servo is not None:
+                self._servo.spatial = spatial
             print("[bundle] SpatialPlugin loaded")
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
@@ -201,7 +220,10 @@ class Go2DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name
-                    result = p.dispatch(action, args)
+                    if self._servo is not None and p is not self._servo:
+                        result = self._servo.call_other(tool_name, action, lambda: p.dispatch(action, args), args)
+                    else:
+                        result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
@@ -411,7 +433,15 @@ def main():
 
     def _spin():
         while rclpy.ok():
-            executor.spin_once(timeout_sec=0.1)
+            try:
+                executor.spin_once(timeout_sec=0.1)
+            except Exception as exc:
+                if not rclpy.ok():
+                    break
+                if _bundle._servo is not None:
+                    _bundle._servo.receive_fault(exc)
+                print(f"[bundle] ROS spin failed: {exc}", flush=True)
+                time.sleep(.1)
 
     spin_thread = threading.Thread(target=_spin, daemon=True, name="bundle_spin")
     spin_thread.start()
