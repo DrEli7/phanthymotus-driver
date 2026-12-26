@@ -1384,6 +1384,8 @@ class LocoPlugin:
         # is a fact only this plugin knows — and loco_servo has to ask it before
         # it starts writing to the same RpcProxy.
         self._moving = False
+        self._moving_until = 0.
+        self.base_lock = threading.RLock()
         # Set by LocoServoPlugin at construction. `loco` is built first, so the
         # link cannot be a constructor argument in this direction.
         self._servo = None
@@ -1393,7 +1395,7 @@ class LocoPlugin:
         self._servo = servo
 
     def is_moving(self) -> bool:
-        return self._moving
+        return self._moving or time.monotonic() < self._moving_until or self._fsm_busy.locked()
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit `loco` action outranks a streaming policy.
@@ -1544,6 +1546,13 @@ class LocoPlugin:
         self._moving = False
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        # Serialize handoff, RPC and lease publication with servo resume.
+        if action in ("move", "stop_move", "switch_mode"):
+            with self.base_lock:
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
@@ -1562,13 +1571,16 @@ class LocoPlugin:
             # Before touching the chassis, not after: otherwise this command and
             # the policy's next one race, and which one the robot ends up obeying
             # depends on timing nobody controls.
+            if self._servo is not None and self._servo.stop_fault:
+                return {"error": "loco_servo 停车未确认，先检查现场并手动停止伺服"}
             preempted = self._preempt_servo(f"loco.move({vx}, {vy}, {vyaw})")
 
             if duration > 0:
                 ret = self._client.SetVelocity(vx, vy, vyaw, duration)
-                # SetVelocity stops by itself, so it leaves no standing claim on
-                # the chassis for loco_servo to trip over.
-                self._moving = False
+                # A successful timed move still owns the base until its lease
+                # expires. An uncertain result requires a confirmed stop.
+                self._moving = type(ret) is not int or ret != 0
+                self._moving_until = time.monotonic() + duration
             else:
                 ret = self._client.Move(vx, vy, vyaw, True)
                 # Persists until StopMove. Zero velocity is still a claim: the
@@ -1583,7 +1595,9 @@ class LocoPlugin:
         elif action == "stop_move":
             preempted = self._preempt_servo("loco.stop_move")
             ret = self._client.StopMove()
-            self._moving = False
+            self._moving = type(ret) is not int or ret != 0
+            if not self._moving:
+                self._moving_until = 0.
             out = {"ret": ret}
             if preempted:
                 out["preempted_loco_servo"] = True
@@ -1601,6 +1615,7 @@ class LocoPlugin:
                                  f"Refusing to switch posture."}
 
             if mode == "emergency_stop":
+                self._preempt_servo("loco.emergency_stop")
                 print("[fsm] emergency_stop: Damp() regardless of state", flush=True)
                 ret = self._client.Damp()
                 print(f"[fsm] emergency_stop: Damp() -> ret={ret}", flush=True)
@@ -1757,6 +1772,7 @@ class LocoPlugin:
         print(f"[fsm] {action_id}: dispatching async, mode={mode} "
               f"steps={[s[2] for s in steps]} stop_first={stop_first}", flush=True)
         try:
+            self._preempt_servo(f"loco.switch_mode({mode})")
             threading.Thread(
                 target=self._acp_fsm_sequence,
                 args=(action_id, mode, steps, stop_first),

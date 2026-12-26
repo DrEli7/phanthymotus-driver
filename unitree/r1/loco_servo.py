@@ -160,10 +160,9 @@ MAX_OBS_AGE_MS = 500
 # controller itself the backstop: the stream renews it every command, and
 # silence stops the robot within this window even if no stop ever arrives.
 #
-# 1 s is the SDK's own non-continuous `Move` duration, and the path `loco`'s
-# timed `move` already uses on R1. It sits well past the watchdog (so the
-# watchdog stays the normal way a stream stops) and well past an RPC round trip
-# (so a slow call does not stutter a live stream).
+# The SDK's non-continuous Move duration is an absolute ceiling. For a Navi
+# frame, the earlier command or observation expiry caps it again just before
+# sending, including time spent queued at RpcProxy.
 COMMAND_LEASE_S = 1.0
 
 # FSM 811 — loco_mode. Anything else and the robot is on the ground, lying down,
@@ -185,6 +184,7 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
         "joint_names": list(AXIS_NAMES),
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {
+            "zero_immediate": True,
             "lower": [-VX_LIMIT, -VY_LIMIT, 0.0, 0.0, 0.0, -WZ_LIMIT],
             "upper": [VX_LIMIT, VY_LIMIT, 0.0, 0.0, 0.0, WZ_LIMIT],
             # Acceleration, not velocity — see the module docstring. Never finer
@@ -205,8 +205,10 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
             # no max_velocity: it would be jerk here, and a declared limit
             # nobody can interpret is worse than an absent one.
         },
-        "groups": [{"name": "base", "offset": 0, "count": DOF,
-                    "unit": "m/s", "resource": "base"}],
+        "groups": [
+            {"name": "base_linear", "offset": 0, "count": 3, "unit": "m/s", "resource": "base"},
+            {"name": "base_angular", "offset": 3, "count": 3, "unit": "rad/s", "resource": "base"},
+        ],
         "frame": "base_link",
         "rate": {
             "max_hz": MAX_HZ,
@@ -221,6 +223,7 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
         "footprint": {
             "shape": "box",
             "half_width": FOOTPRINT_HALF_WIDTH,
+            "half_length": max(FOOTPRINT_FRONT, FOOTPRINT_REAR),
             "front": FOOTPRINT_FRONT,
             "rear": FOOTPRINT_REAR,
             "height": FOOTPRINT_HEIGHT,
@@ -231,6 +234,45 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
             "arms": "at-rest",
         },
     }
+
+
+def _single_topic(args):
+    topics = args.get("input_topics", [])
+    if not isinstance(topics, list) or len(topics) > 1:
+        return ""
+    names = ([args["input_topic"]] if "input_topic" in args else []) + topics
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        return ""
+    unique = {name.strip() for name in names}
+    return unique.pop() if len(unique) == 1 else ""
+
+
+def _wire_problem(command, descriptor, source, since_ms):
+    """Check the *requested* twist before the sink applies slew limiting."""
+    if not isinstance(command, dict) or command.get("gripper") is not None:
+        return "只接受底盘 twist 对象"
+    sender = command.get("source")
+    if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
+        return "来源缺失或变化，请停止后重新接线"
+    if sender in ("navi_head", "mcp__actucore__navi_head"):
+        return "Navi 头部速度不能接到底盘"
+    contract = command.get("control_interface", {})
+    if (not isinstance(contract, dict) or command.get("frame", "base_link") != "base_link"
+            or contract.get("frame", "base_link") != "base_link"
+            or contract.get("joint_names", AXIS_NAMES) != AXIS_NAMES):
+        return "底盘只接受 base_link 坐标系的标准 twist 轴序"
+    seq = command.get("seq")
+    if type(seq) is not int or seq < 0 or seq.bit_length() > 1023:
+        return "无效序号"
+    stamp = command.get("stamp_ms")
+    if type(stamp) in (int, float) and stamp < since_ms:
+        return "指令早于当前启动或恢复时间"
+    values = command.get("values")
+    if isinstance(values, list):
+        for name, value, lo, hi in zip(descriptor.joint_names, values, descriptor.lower, descriptor.upper):
+            if type(value) not in (int, float) or not lo <= value <= hi:
+                return f"{name} 无效或超出 [{lo}, {hi}]"
+    return ""
 
 
 class LocoServoPlugin:
@@ -245,26 +287,16 @@ class LocoServoPlugin:
         self._client = loco_client
         self._loco = loco_plugin
         config = plugin_config or {}
+        for key in self._TOGGLES:
+            if key in config and not isinstance(config[key], bool):
+                raise ValueError(f"loco_servo.{key} 必须是布尔值")
 
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not 0 < self._expected_hz <= MAX_HZ:
             raise ValueError(f"loco_servo.expected_hz must be in (0, {MAX_HZ}]")
-        # **Defaults to off. A deployed chassis should be able to move.**
-        #
-        # It used to default on, on the argument that a card should not drive a
-        # chassis the first time it is connected. That argument is wrong about
-        # this card: `start()` is inert, and it acts only on a command stream
-        # somebody wired up, started a policy on, and gave a target to. Three
-        # deliberate acts, each with its own gate.
-        #
-        # What the old default actually bought was a **silently dead** chassis
-        # on every freshly deployed robot: commands arrive, pass every check,
-        # report APPLIED, and nothing moves. Indistinguishable from a broken
-        # robot from outside — it cost an afternoon on r1_sz immediately after a
-        # deploy, with `applied: 33, refused: 0, sdk_errors: 0` on the screen the
-        # whole time. A safety default whose normal case is a silent failure
-        # only teaches people to switch it off without reading why it is there.
-        self._dry_run = bool(config.get("dry_run", False))
+        # Retain R1's explicit deployment setting. The bundle selects dry run
+        # for legacy mounts, including the value shown in the canvas.
+        self._default_dry = self._dry_run = config.get("dry_run", False)
         # Whether a command requires the robot to be standing. Checked per
         # command rather than at start — see `_posture_problem`. Configurable
         # only because a bench with no chassis attached cannot reach FSM 811.
@@ -289,7 +321,18 @@ class LocoServoPlugin:
         self._descriptor_raw = build_descriptor(self._expected_hz)
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
-        self._lock = threading.RLock()
+        # One writer for an explicit chassis command and a servo RPC. The
+        # stateful sink also requires serialization of submit/tick/rebase.
+        self._lock = getattr(loco_plugin, "base_lock", None) or threading.RLock()
+        self._shutdown = False
+        self._stop_fault = False
+        self._active = False
+        self._since_ms = 0
+        self._epoch = 0
+        self._source = ""
+        self._command = None
+        self._apply_error = ""
+        self._last_twist = None
         self._sink = None
         self._sub_node = None
         self._ticker = None
@@ -361,18 +404,12 @@ class LocoServoPlugin:
             # and it has to be reachable in the second before that happens, not
             # after a redeploy.
             #
-            # **Defaults leave the robot movable.** `dry_run` stays off, as it
-            # has been since the comment in `__init__` explained what the old
-            # `True` default actually bought: a silently dead chassis on every
-            # freshly deployed robot, indistinguishable from a broken one. A
-            # safety default whose normal case is a silent failure only teaches
-            # people to switch it off without reading why it is there.
             "configSchema": {
                 "type": "object",
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "default": False,
+                        "default": self._default_dry,
                         "description": "空跑：照常接收、检查、计数，但不调用 SDK —— "
                                        "机器人不会动。第一次在真机上试一个新策略时"
                                        "先打开它，看它想发什么",
@@ -394,6 +431,10 @@ class LocoServoPlugin:
         }
 
     def dispatch(self, action: str, args: dict):
+        with self._lock:
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action: str, args: dict):
         if action == "config":
             return self._config(args)
         if action == "start":
@@ -414,155 +455,119 @@ class LocoServoPlugin:
     # `input_topic` or `action` become an attribute.
     _TOGGLES = ("dry_run", "rotate_only", "require_standing")
 
-    def _config(self, args: dict) -> dict:
-        """Apply the operator's switches, **including while streaming**.
+    @property
+    def stop_fault(self):
+        return self._stop_fault
 
-        Taking effect only at the next `start` is the tempting implementation
-        and the wrong one. `dry_run` is reached for when a robot is doing
-        something the operator wants stopped *now*; a toggle that flips in the
-        UI, reports success, and changes nothing until a restart is the exact
-        shape of failure this bundle keeps running into — a setting that looks
-        applied and is not.
+    def _fault_reply(self):
+        return {"ok": False, "state": "error", "code": "STOP_UNCONFIRMED",
+                "message": "停车未确认，禁止恢复。请检查现场并手动执行 stop。",
+                "last_stop_ret": self._last_stop_ret}
 
-        The reverse direction is live too, and is the one to be careful about:
-        clearing `dry_run` on a card that is already subscribed hands a running
-        command stream to the motors without any further deliberate act. That is
-        the operator's decision to make, so it is honoured — and logged, because
-        the alternative is a robot that starts moving with nothing in the log
-        saying why.
+    def _toggle_error(self, args):
+        for name in self._TOGGLES:
+            if name in args and not isinstance(args[name], bool):
+                return {"ok": False, "state": "error", "message": f"{name} 必须是布尔值"}
+        if self._stop_fault:
+            return self._fault_reply()
+        return None
 
-        Only keys that are actually present are applied. A form that renders an
-        unchecked box for a field the caller never set would otherwise send
-        `require_standing: false` and silently drop a posture check.
-        """
-        changed = {}
-        with self._lock:
-            for key in self._TOGGLES:
-                if key not in args:
-                    continue
-                new = bool(args[key])
-                attr = f"_{key}"
-                if getattr(self, attr) != new:
-                    changed[key] = new
-                setattr(self, attr, new)
-            state = ("running" if self._running and not self._paused else
-                     "paused" if self._running else "idle")
+    def _config(self, args):
+        error = self._toggle_error(args)
+        if error:
+            return error
+        changed = {k: args[k] for k in self._TOGGLES
+                   if k in args and args[k] != getattr(self, "_" + k)}
         if changed:
-            print(f"[loco_servo] config changed while {state}: "
-                  + ", ".join(f"{k}={v}" for k, v in changed.items()), flush=True)
-        return {"ok": True, "state": state,
+            if self._running and not self._paused and not self._dry_run:
+                if not self._hold():
+                    return self._fault_reply()
+            for key, value in changed.items():
+                setattr(self, "_" + key, value)
+            self._rearm()
+            print(f"[loco_servo] config changed: {changed}", flush=True)
+        if self._stop_fault:
+            return self._fault_reply()
+        return {"ok": True, "state": self._info()["state"],
                 **{key: getattr(self, f"_{key}") for key in self._TOGGLES}}
 
-    # ── lifecycle ────────────────────────────────────────────────────────────
-
     def start(self):
-        """Bundle lifecycle. Deliberately inert.
-
-        A card that moves a chassis must not start moving because a container
-        restarted. It subscribes when someone starts the project, and that is a
-        person's action.
-        """
+        """Wiring the project is what activates the subscription."""
+        pass
 
     def stop(self):
-        self._stop()
+        with self._lock:
+            self._shutdown = True
+            self._stop()
 
-    # ── actions ──────────────────────────────────────────────────────────────
-
-    def _start(self, args: dict):
-        topic = (args.get("input_topic") or "").strip()
+    def _start(self, args):
+        topic = _single_topic(args)
         if not topic:
-            topic = ((args.get("input_topics") or [""])[0] or "").strip()
-        if not topic:
-            return {"state": "error",
-                    "message": "缺少 input_topic —— 请在画布上把一路 control/velocity "
-                               "源连到这张卡片"}
-        # The two gates about the *robot* come before the one about this
-        # process. An operator whose robot is lying down, told "没有 ROS 上下文",
-        # goes looking in the wrong place entirely — and both of these are
-        # reasons to refuse regardless of whether the plumbing would have worked.
+            return {"state": "error", "message": "请在画布上仅连接一路 control/velocity"}
+        if self._shutdown:
+            return {"state": "error", "message": "驱动正在关闭"}
+        if self._stop_fault:
+            return self._fault_reply()
         conflict = self._chassis_conflict()
         if conflict:
             return {"state": "error", "message": conflict}
-
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
-
-        sink = ControlSink(self._descriptor, self._apply,
-                           on_watchdog=self._hold, on_abort=self._hold)
-        # Register before starting, so a concurrent stop can find and cancel it.
-        with self._lock:
-            if self._running:
-                return {"state": "error",
-                        "message": f"已经在运行（{self._input_topic}）"}
-            self._sink = sink
-            self._input_topic = topic
-            self._running = True
-            self._paused = False
-            self._applied = 0
-            self._holds = 0
-            self._stop_failures = 0
-            self._last_stop_ret = 0
-
+        if self._running:
+            return {"state": "error", "message": f"已经在运行（{self._input_topic}）"}
+        error = self._toggle_error(args)
+        if error:
+            return error
+        self._sink = ControlSink(
+            self._descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
+            require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
+            max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=0,
+        )
         try:
             self._open(topic)
-        except Exception as exc:                              # noqa: BLE001
-            with self._lock:
-                self._running = False
-                self._sink = None
+        except Exception as exc:
+            self._sink = None
             return {"state": "error", "message": f"启动失败: {exc}"}
-
-        print(f"[loco_servo] streaming from {topic} "
-              f"(dry_run={self._dry_run})", flush=True)
+        self._config(args)
+        self._input_topic = topic
+        self._source = ""
+        self._rearm()
+        self._running = True
+        self._paused = False
+        self._applied = self._holds = 0
         return {"state": "running", "input": topic, "dry_run": self._dry_run,
-                "rotate_only": self._rotate_only,
-                "control_interface": self._interface()}
+                "rotate_only": self._rotate_only, "control_interface": self._interface()}
 
-    def _halt(self, halted: bool):
-        """`pause` / `resume`. Stops the chassis but keeps the subscription.
-
-        Unlike an arm — which holds its last joint targets, so "stop sending" is
-        itself the hold — a chassis given a velocity keeps travelling. So a pause
-        here has to command zero, and it does that through the same `StopMove`
-        the watchdog uses.
-        """
-        with self._lock:
-            if not self._running:
-                return {"state": "idle", "message": "卡片未在运行"}
-            self._paused = bool(halted)
-        if halted:
-            self._hold()
-        return {"state": "paused" if halted else "running",
-                "input": self._input_topic}
+    def _halt(self, halted):
+        if self._stop_fault:
+            return self._fault_reply()
+        if not self._running:
+            return {"state": "idle", "message": "卡片未在运行"}
+        if not halted:
+            conflict = self._chassis_conflict()
+            if conflict:
+                return {"state": "error", "message": conflict}
+        if self._paused != halted:
+            self._paused = halted
+            if halted and not self._hold():
+                return self._fault_reply()
+            self._rearm()
+        return {"state": "paused" if halted else "running", "input": self._input_topic}
 
     def _stop(self):
-        with self._lock:
-            if not self._running:
-                return {"state": "idle"}
-            self._running = False
-            self._paused = False
-            sink, node, ticker = self._sink, self._sub_node, self._ticker
-            self._sink = None
-            self._sub_node = None
-            self._ticker = None
-
-        # Stop the chassis *before* tearing down, not after: between removing the
-        # subscription and the SDK call the robot is still travelling at whatever
-        # it was last told.
-        self._hold()
-
-        if ticker is not None and node is not None:
-            try:
-                node.destroy_timer(ticker)
-            except Exception:                                 # noqa: BLE001
-                pass
-        if node is not None:
-            try:
-                self._executor.remove_node(node)
-                node.destroy_node()
-            except Exception:                                 # noqa: BLE001
-                pass
-        del sink
-        return {"state": "stopped"}
+        if not self._running and not self._stop_fault:
+            return {"state": "idle"}
+        must_brake = self._stop_fault or not self._paused
+        self._running = self._paused = False
+        self._sink = None
+        self._epoch += 1
+        if must_brake and self._hold(force_live=self._stop_fault):
+            self._stop_fault = False
+        self._close(self._sub_node, self._ticker)
+        self._sub_node = self._ticker = None
+        if self._stop_fault:
+            return self._fault_reply()
+        return {"state": "idle"}
 
     def _info(self):
         with self._lock:
@@ -589,6 +594,9 @@ class LocoServoPlugin:
                 "sdk_errors": self._sdk_errors,
                 "last_ret": self._last_ret,
                 "stop_failures": self._stop_failures,
+                "stop_fault": self._stop_fault,
+                "source": self._source,
+                "last_twist": self._last_twist,
                 "last_stop_ret": self._last_stop_ret,
                 "command_lease_s": COMMAND_LEASE_S,
                 # Empty when the posture is fine. A card that is subscribed and
@@ -623,12 +631,14 @@ class LocoServoPlugin:
         Starting anyway produces two sources writing velocities at different rates,
         which reads on the robot as a stutter and in the logs as nothing at all.
         """
-        if self._loco is None or not getattr(self._loco, "is_moving", None):
+        if self._loco is None:
             return ""
-        if self._loco.is_moving():
-            return ("loco 卡片正在驱动底盘（move 未 stop_move）—— 两张卡片同时"
-                    "写同一个底盘会互相打架。请先调用 loco 的 stop_move。")
-        return ""
+        try:
+            if self._loco.is_moving() is False:
+                return ""
+        except Exception:
+            return "底盘控制权不可读"
+        return "显式运动或姿态切换占用底盘，请等待结束或先调用 loco.stop_move"
 
     def _posture_problem(self) -> str:
         """Why this chassis must not be driven right now, or "".
@@ -648,6 +658,7 @@ class LocoServoPlugin:
         commands, which is far inside the driver's own reaction time.
         """
         if not self._require_standing:
+            self._fsm_problem = ""
             return ""
 
         now = time.monotonic()
@@ -660,11 +671,11 @@ class LocoServoPlugin:
         except Exception as exc:                              # noqa: BLE001
             self._fsm_problem = f"读不到 FSM 状态（{exc}）"
         else:
-            if code != 0:
+            if type(code) is not int or code != 0:
                 # Acting on a failed read is how a "safe" call becomes a fall —
                 # the same rule `switch_mode` already follows.
                 self._fsm_problem = f"读不到 FSM 状态（code={code}）"
-            elif fsm != STANDING_FSM:
+            elif type(fsm) is not int or fsm != STANDING_FSM:
                 self._fsm_problem = (
                     f"机器人当前 FSM={fsm}，不是 loco_mode({STANDING_FSM})，"
                     "不执行速度指令。请先用 switch_mode 的 lie2standup 让它站起来")
@@ -682,6 +693,8 @@ class LocoServoPlugin:
             if not self._running or self._paused:
                 return False
             self._paused = True
+            self._active = False
+            self._rearm()
         print(f"[loco_servo] paused by an explicit loco command{': ' + reason if reason else ''}",
               flush=True)
         return True
@@ -693,124 +706,158 @@ class LocoServoPlugin:
         from std_msgs.msg import String
 
         node = Node(f"r1_loco_servo_{abs(hash(topic)) % 100000}")
-        node.create_subscription(String, topic, self._on_message, 1)
-        # The watchdog only fires from `tick`, so it needs a clock of its own —
-        # the whole point is to notice that messages have *stopped* arriving.
-        self._ticker = node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
-        self._executor.add_node(node)
-        with self._lock:
-            self._sub_node = node
+        owner = self._sink
+        ticker = None
+        try:
+            node.create_subscription(String, topic, lambda m: self._on_message(m, owner), 1)
+            ticker = node.create_timer(0.02, lambda: self._tick(owner))
+            self._executor.add_node(node)
+        except Exception:
+            self._close(node, ticker)
+            raise
+        self._sub_node, self._ticker = node, ticker
 
-    def _on_message(self, message):
-        sink = self._sink
-        if sink is None or self._paused:
+    def _close(self, node, ticker):
+        if node is None:
             return
         try:
-            command = json.loads(message.data)
-        except Exception:                                     # noqa: BLE001
-            return          # one bad frame must not take the stream down
-        outcome = sink.submit(command)
-        if outcome is not None and getattr(outcome, "verdict", None) is not None:
-            self._last_command = {
-                "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
-                "reason": getattr(outcome, "reason", ""),
-                "at": time.time(),
-            }
+            if ticker is not None:
+                node.destroy_timer(ticker)
+        finally:
+            try:
+                self._executor.remove_node(node)
+            finally:
+                node.destroy_node()
 
-    def _tick(self):
-        sink = self._sink
-        if sink is not None and not self._paused:
+    def _rearm(self):
+        self._epoch += 1
+        self._since_ms = int(time.time() * 1000)
+        self._fsm_checked_at = float("-inf")
+        if self._sink is not None:
+            self._sink.rebase((0.,) * DOF)
+
+    def _on_message(self, message, owner=None):
+        epoch = self._epoch
+        with self._lock:
+            sink = self._sink
+            if (not self._running or self._paused or sink is None or self._stop_fault
+                    or self._epoch != epoch or (owner is not None and owner is not sink)):
+                return
+            try:
+                command = json.loads(message.data)
+            except (ValueError, TypeError, RecursionError):
+                command = None
+            problem = _wire_problem(command, self._descriptor, self._source, self._since_ms)
+            if problem:
+                self._reject(problem)
+                return
+            # A new frame can win the race with the 20 ms timer. Retire the
+            # previous lease before submit can overwrite its deadline.
             sink.tick()
+            if self._paused or self._stop_fault:
+                return
+            self._apply_error = ""
+            self._command = command
+            try:
+                outcome = sink.submit(command)
+            finally:
+                self._command = None
+            if not outcome.applied or self._apply_error:
+                self._reject(self._apply_error or outcome.reason)
+                return
+            self._source = command["source"]
+            self._last_command = {"verdict": outcome.verdict.name, "reason": outcome.reason,
+                                  "at": time.time(), "seq": command["seq"]}
+
+    def _reject(self, reason):
+        self._refused += 1
+        self._last_command = {"verdict": "REFUSED", "reason": reason, "at": time.time()}
+        if self._active and not self._stop_fault:
+            self._hold()
+        self._sink.rebase((0.,) * DOF)
+
+    def _tick(self, owner=None):
+        with self._lock:
+            sink = self._sink
+            if (self._running and not self._paused and sink is not None
+                    and (owner is None or owner is sink)):
+                sink.tick()
+
+    def _watchdog(self, *_args):
+        if self._active and not self._stop_fault:
+            self._hold()
+        self._rearm()
 
     def _apply(self, values, _gripper=None):
-        vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
-
+        if self._stop_fault or self._paused or self._shutdown:
+            self._apply_error = "底盘已暂停或停车未确认"
+            return
+        vx, vy, wz = values[0], values[1], values[5]
         if self._rotate_only and (vx or vy):
-            if self._suppressed == 0:
-                print(f"[loco_servo] rotate_only: 抑制平移 vx={vx:+.3f} "
-                      f"vy={vy:+.3f}，只执行 vyaw={wz:+.3f}", flush=True)
             self._suppressed += 1
-            vx = vy = 0.0
-
-        # The posture gate lives here, on the command, not on `start`.
-        posture = self._posture_problem()
-        if posture:
-            self._refused += 1
-            # Announced on the transition only. At `expected_hz` a line per
-            # refused command would bury every other log the robot produces,
-            # and the first one already says everything the rest would.
-            if self._refused == 1 or self._refused % 100 == 0:
-                print(f"[loco_servo] 拒绝执行（第 {self._refused} 条）：{posture}",
-                      flush=True)
-            self._last_command = {"verdict": "REFUSED", "reason": posture,
-                                  "at": time.time()}
-            return
-
-        self._refused = 0
-        self._applied += 1
+            vx = vy = 0.
         if self._dry_run:
-            print(f"[loco_servo] DRY RUN SetVelocity(vx={vx:+.3f}, vy={vy:+.3f}, "
-                  f"vyaw={wz:+.3f})", flush=True)
+            self._applied += 1
+            self._last_twist = [vx, vy, wz]
+            return
+        if not (vx or vy or wz):
+            self._hold()
+            return
+        problem = self._chassis_conflict() or self._posture_problem()
+        if problem:
+            if self._command is None:
+                self._refused += 1
+            self._apply_error = problem
             return
 
-        # **Keep the return code.** Discard it and an SDK rejecting every
-        # command looks identical from outside to one working perfectly:
-        # `applied` climbs, nothing is logged, the robot stands still. That is
-        # what it took a while to think of looking at on the robot — `loco`'s
-        # own `move` has always reported `ret`, and this card missed it when it
-        # copied the pattern.
-        # A bounded duration, never `Move(..., True)` — see COMMAND_LEASE_S.
-        ret = self._client.SetVelocity(vx, vy, wz, COMMAND_LEASE_S)
-        if ret != 0:
+        # Reading FSM and waiting on the shared RPC queue both cost time. Carry
+        # the remaining command/observation lease through to the SDK process.
+        deadline = None
+        if self._command is not None:
+            cmd = self._command
+            now = time.time() * 1000
+            left = min(cmd["ttl_ms"] - (now - cmd["stamp_ms"]),
+                       MAX_OBS_AGE_MS - (now - cmd["obs_stamp_ms"]))
+            if left <= 0 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
+                self._apply_error = "等待姿态反馈期间指令或观测过期"
+                return
+            deadline = time.monotonic() + left / 1000
+        duration = COMMAND_LEASE_S if deadline is None else min(COMMAND_LEASE_S, left / 1000)
+        args = (vx, vy, wz, duration)
+        try:
+            if deadline is not None and hasattr(type(self._client), "SetVelocityBefore"):
+                ret = self._client.SetVelocityBefore(*args, deadline=deadline)
+            else:
+                ret = self._client.SetVelocity(*args)
+        except Exception:
+            ret = None
+        self._last_ret = ret
+        if type(ret) is not int or ret != 0:
             self._sdk_errors += 1
-            self._last_ret = ret
-            # Logged on the transition and every hundredth after: at 10 Hz a
-            # line per command buries every other log the robot produces, and
-            # the first one already says everything the rest would.
-            if self._sdk_errors == 1 or self._sdk_errors % 100 == 0:
-                print(f"[loco_servo] SDK 拒绝了指令（第 {self._sdk_errors} 条）："
-                      f"SetVelocity(vx={vx:+.3f}, vy={vy:+.3f}, vyaw={wz:+.3f}, "
-                      f"duration={COMMAND_LEASE_S:g}) "
-                      f"-> ret={ret}", flush=True)
-        else:
-            if self._sdk_errors:
-                print(f"[loco_servo] SDK 恢复接受指令（此前拒绝 "
-                      f"{self._sdk_errors} 条）", flush=True)
-            self._sdk_errors = 0
-            self._last_ret = 0
-
-    def _hold(self, *_args):
-        """Watchdog, abort, pause and teardown all land here.
-
-        A chassis holds by being told to stop, not by being left alone — which is
-        the one way this differs from every arm card in the repo.
-
-        **The return code is checked.** Discarding it made a stop the robot
-        never took indistinguishable from one it did. A failed stop is reported,
-        not raised and not retried: every caller (watchdog, abort, pause,
-        teardown) has already decided the chassis must stop, a lost RPC here is
-        usually `RpcProxy`'s 15 s timeout — a retry would hold this thread for
-        another 15 — and the backstop is COMMAND_LEASE_S: the last velocity
-        expires on the controller by itself.
-
-        Commands that arrive after a failed stop are still applied. Each one
-        carries its own short lease, so obeying it is no less safe than the
-        motion already in progress, and refusing it would not stop the robot.
-        """
-        self._holds += 1
-        if self._dry_run:
-            print("[loco_servo] DRY RUN StopMove()", flush=True)
+            self._apply_error = f"SetVelocity 未确认，ret={ret}"
+            self._hold()
             return
+        self._sdk_errors = self._refused = 0
+        self._active = True
+        self._last_twist = [vx, vy, wz]
+        self._applied += 1
+
+    def _hold(self, *_args, force_live=False):
+        self._holds += 1
+        if self._dry_run and not force_live:
+            self._last_twist = [0., 0., 0.]
+            return True
         try:
             ret = self._client.StopMove()
-        except Exception as exc:                              # noqa: BLE001
-            print(f"[loco_servo] StopMove raised: {exc}", flush=True)
+        except Exception:
             ret = None
-        if ret == 0:
-            self._last_stop_ret = 0
-            return
-        self._stop_failures += 1
         self._last_stop_ret = ret
-        print(f"[loco_servo] StopMove 未被确认（第 {self._stop_failures} 次）："
-              f"ret={ret}；底盘将在最后一条指令的 {COMMAND_LEASE_S:g}s 有效期"
-              f"后自行停下", flush=True)
+        if type(ret) is int and ret == 0:
+            self._last_twist = [0., 0., 0.]
+            self._active = False
+            return True
+        self._stop_failures += 1
+        self._stop_fault = True
+        self._paused = self._running
+        self._apply_error = f"StopMove 未确认，ret={ret}"
+        return False

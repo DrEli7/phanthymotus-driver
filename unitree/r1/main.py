@@ -109,10 +109,13 @@ class R1DeviceBundle:
             # chassis — and it must exist before SmartMotionPlugin below, which
             # looks it up by PREFIX and would otherwise interrupt only half the
             # ways this robot can be moving.
-            if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            servo_cfg = plugins_cfg.get("loco_servo", {})
+            if servo_cfg.get("enabled", True) is True:
+                if "enabled" not in servo_cfg or "dry_run" not in servo_cfg:
+                    servo_cfg = {**servo_cfg, "dry_run": True}
                 from loco_servo import LocoServoPlugin
                 self._plugins.append(LocoServoPlugin(
-                    plugins_cfg["loco_servo"], namespace, executor, loco_client,
+                    servo_cfg, namespace, executor, loco_client,
                     loco_plugin=loco,
                 ))
                 print("[bundle] LocoServoPlugin loaded")

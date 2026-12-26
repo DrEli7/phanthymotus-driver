@@ -142,6 +142,14 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                         "elapsed_s": round(time.monotonic() - t_seq, 2)}})
                 continue  # next cmd
 
+            deadline = cmd.get("deadline")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    result_queue.put({"seq": seq, "error": "servo command expired in RPC queue"})
+                    continue
+                if client_name == "loco" and method == "SetVelocity":
+                    args = (*args[:3], min(args[3], remaining))
             fn = getattr(client, method)
             result = fn(*args, **kwargs)
             result_queue.put({"seq": seq, "result": result})
@@ -167,7 +175,8 @@ class RpcProxy:
         self._lock = threading.Lock()
         self._seq = 0
 
-    def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
+    def _call(self, client: str, method: str, *args, timeout: float = 15.0,
+              deadline: float | None = None, **kwargs):
         # One lock over one command/result queue pair, shared by loco + arm + audio.
         # A long call (RunFsmSequence holds it for the whole sequence) blocks every
         # other plugin, so log the wait when it is long enough to matter.
@@ -177,10 +186,12 @@ class RpcProxy:
             if waited > 0.5:
                 print(f"[RpcProxy] {client}.{method} waited {waited:.2f}s for the RPC lock",
                       flush=True)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             self._seq += 1
             seq = self._seq
             self._cmd_q.put({"client": client, "method": method, "args": args,
-                             "kwargs": kwargs, "seq": seq})
+                             "kwargs": kwargs, "seq": seq, "deadline": deadline})
             t0 = time.monotonic()
             while True:
                 remaining = timeout - (time.monotonic() - t0)
@@ -250,6 +261,10 @@ class RpcProxy:
 
     def SetVelocity(self, vx: float, vy: float, omega: float, duration: float = 1.0):
         return self._call_code("loco", "SetVelocity", vx, vy, omega, duration)
+
+    def SetVelocityBefore(self, vx, vy, omega, duration, *, deadline):
+        """Keep a Navi frame's monotonic expiry across the process boundary."""
+        return self._call_code("loco", "SetVelocity", vx, vy, omega, duration, deadline=deadline)
 
     def Damp(self):
         return self._call_code("loco", "Damp")
