@@ -390,6 +390,27 @@ class BaseServoTests(unittest.TestCase):
             chassis.assert_not_called()
             native.assert_not_called()
 
+    def test_combined_chassis_age_pauses_a_lease_until_explicit_recovery(self):
+        self.stable_wall_clock()
+        self.heartbeat.stop()
+        bridge = self.bundle.upper_bridge
+        bridge._record_chassis_feedback({'age_s': .01, 'error': None}, time.monotonic())
+        self.assertEqual(self.start()['state'], 'ready')
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        # Both the sample age and round trip are under 300 ms, but their sum
+        # exceeds the budget. Even with no next frame the lease must stop.
+        bridge._record_chassis_feedback({'age_s': .2, 'error': None}, time.monotonic() - .15)
+        self.assertTrue(wait_until(lambda: self.servo._paused))
+        self.assertIn('chassis feedback missing or stale', self.servo._error)
+        self.assertTrue(wait_until(lambda: any(
+            p[0] == '/cmd_vel' and p[2]['linear']['x'] == 0. for p in self.ros.published[2:])))
+        bridge._record_chassis_feedback({'age_s': .01, 'error': None}, time.monotonic())
+        self.send()
+        self.assertTrue(self.servo._paused)
+        self.assertIsNone(self.servo._latest)
+        self.assertEqual(len(self.nonzero()), 1)
+
     def test_servo_rejects_missing_stale_wrong_frame_and_moving_odometry(self):
         self.odometry.stop()
         self.assertEqual(self.start()['state'], 'error')
@@ -599,6 +620,45 @@ class BaseServoTests(unittest.TestCase):
         self.assertFalse(self.callbacks)  # stream sessions have no pending ACP
         self.send()
         self.assertTrue(wait_until(lambda:self.servo._applied == 2))
+        self.assertAlmostEqual(self.nonzero()[-1][2]['linear']['x'], .05)
+
+    def test_retired_watchdog_and_abort_cannot_hold_or_rebase_a_new_lease(self):
+        self.stable_wall_clock()
+        self.assertEqual(self.start()['state'], 'ready')
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._applied == 1))
+        retired = self.servo._sink
+        self.assertEqual(self.call('base_servo', 'stop')['state'], 'idle')
+        self.assertEqual(self.start()['state'], 'ready')
+        self.assertIsNot(retired, self.servo._sink)
+        for count in (2, 3):
+            self.send(values=[.2,0.,0.,0.,0.,0.])
+            self.assertTrue(wait_until(lambda: self.servo._applied == count))
+        with self.servo._lock:
+            lease, published = self.servo._lease, len(self.ros.published)
+            self.assertIsNotNone(lease)
+            # Force an old sink's expiry and escalation after a full restart.
+            for step in range(1, 7):
+                with patch.object(retired, '_clock', return_value=retired._last_apply_ms + step * 301):
+                    retired.tick()
+            self.assertTrue(retired._stood_down)
+            self.assertIs(self.servo._lease, lease)
+            self.assertEqual(len(self.ros.published), published)
+        self.send(values=[.2,0.,0.,0.,0.,0.])
+        self.assertTrue(wait_until(lambda: self.servo._applied == 4))
+        self.assertAlmostEqual(self.nonzero()[-1][2]['linear']['x'], .15)
+
+    def test_final_freshness_check_fails_closed_without_observation(self):
+        self.assertEqual(self.start(dry_run=True)['state'], 'ready')
+        self.send()
+        self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
+        with self.servo._lock:
+            self.assertTrue(self.servo._fresh())
+            command = dict(self.servo._command)
+            del command['obs_stamp_ms']
+            with patch.object(self.servo, '_command', command):
+                self.assertFalse(self.servo._fresh())
+        self.assertFalse(self.ros.sent_services or self.ros.published)
 
     def test_stop_confirms_idle_without_replaying_a_historical_stream_error(self):
         self.start()

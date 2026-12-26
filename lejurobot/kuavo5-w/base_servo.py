@@ -192,17 +192,23 @@ class BaseServo:
         return tool
 
     def _new_sink(self):
+        def watchdog():
+            self._watchdog(sink)
+
         sink = ControlSink(self._descriptor(), self._apply,
                            reject_raw_bounds=True,
                            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
                            future_tolerance_ms=0, min_stamp_ms=int(time.time() * 1000),
-                           on_watchdog=self._watchdog, on_abort=self._watchdog)
+                           on_watchdog=watchdog, on_abort=watchdog)
         sink.rebase([0.] * 6)
         return sink
 
-    def _watchdog(self):
-        self._hold()
-        self._sink.rebase([0.] * 6)
+    def _watchdog(self, sink):
+        with self._lock:
+            if self._sink is not sink or self._paused:
+                return
+            self._hold()
+            sink.rebase([0.] * 6)
 
     def _descriptor(self):
         return build_descriptor(
@@ -214,6 +220,8 @@ class BaseServo:
 
     def _configure(self, args, topic=None, expected_subscription=None):
         """A live change must fence queued/in-flight frames and confirm the hold."""
+        # Canvas can set dry_run; the Agent's x-action-params intentionally
+        # exposes only speed_preset so it cannot opt into live output.
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError('driver is shutting down')
@@ -456,7 +464,7 @@ class BaseServo:
             error = self._raw_error(command, received_ms, sink.descriptor)
             if error:
                 self._last = {'verdict': 'rejected', 'reason': error}
-                self._watchdog()
+                self._watchdog(sink)
                 return
             self._command = command
             self._command_session = session
@@ -467,7 +475,7 @@ class BaseServo:
                 return
             self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
             if not outcome.applied:
-                self._watchdog()
+                self._watchdog(sink)
                 return
             if self._executed is None:
                 self._last = {'verdict': 'dropped', 'reason': 'expired before output'}
@@ -510,7 +518,7 @@ class BaseServo:
                 if pending:
                     self._submit(pending, sink, session)
                 with self._lock:
-                    if self._sink is sink and not self._paused:
+                    if self._session == session and self._sink is sink and not self._paused:
                         sink.tick()
                         if self._lease is not None:
                             self._require_ready()
@@ -545,9 +553,12 @@ class BaseServo:
     def _fresh(self):
         self._current()
         command = self._command
+        observation = command.get('obs_stamp_ms')
+        if type(observation) not in (int, float):
+            return False
         now = time.time()*1000
         return (0 <= now-command['stamp_ms'] < min(command['ttl_ms'], WATCHDOG_MS)
-                and 0 <= now-command['obs_stamp_ms'] < MAX_OBS_AGE_MS)
+                and 0 <= now-observation < MAX_OBS_AGE_MS)
 
     def _apply(self, values, _gripper=None):
         with self._lock:

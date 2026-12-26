@@ -8,6 +8,10 @@ import time
 from bootstrap import load_secrets
 
 REMOTE_BRIDGE_SCRIPT = '/opt/phanthy-motus/kuavo5w-speaker/upper_velocity_bridge.py'
+# Conservative estimate from host/upper_velocity_bridge.py:bridge_values
+# (300 ms maximum chassis sample age), not a measured transport latency.
+# The driver charges sample age plus the entire round trip to this budget.
+SERVO_FEEDBACK_BUDGET_S = .3
 
 
 class BridgeStream:
@@ -98,14 +102,14 @@ class UpperVelocityBridge:
         if not isinstance(feedback, dict) or 'error' not in feedback:
             return
         age = feedback.get('age_s')
-        if type(age) in (int, float) and 0 <= age <= .3:
+        if type(age) in (int, float) and 0 <= age <= SERVO_FEEDBACK_BUDGET_S:
             # Charge the entire round trip to the lease, without assuming
             # synchronized monotonic clocks on the two ROS masters.
             self._chassis_feedback = (sent_at - age, feedback['error'])
 
     def require_servo_ready(self):
         sample = self._chassis_feedback
-        if sample is None or not 0 <= time.monotonic() - sample[0] <= .3:
+        if sample is None or not 0 <= time.monotonic() - sample[0] <= SERVO_FEEDBACK_BUDGET_S:
             raise RuntimeError('base servo chassis feedback missing or stale')
         if sample[1] is not None:
             raise RuntimeError(f'base servo chassis fault or unknown state: {sample[1]}')
