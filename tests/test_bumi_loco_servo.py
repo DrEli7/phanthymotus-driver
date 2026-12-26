@@ -1473,3 +1473,49 @@ def test_bumi_watchdog_start_failure_does_not_orphan_mode_worker(monkeypatch):
     readers[0].join(1)
     assert not readers[0].is_alive() and card._mode_thread is None
     assert card._sink is card._sub_node is card._repeat_thread is None and not card._loco.published
+
+
+@pytest.mark.parametrize("bad", ["stamp_ms", "obs_stamp_ms"])
+@pytest.mark.parametrize("invalid", [
+    "absent", None, "bad", True, float("nan"), pytest.param(10**400, id="overflow"),
+])
+def test_bumi_future_stamp_still_reported_when_peer_invalid(navi_stream, bad, invalid):
+    card, clock = navi_stream
+    other = "stamp_ms" if bad == "obs_stamp_ms" else "obs_stamp_ms"
+    msg = _command([.2, 0, 0, 0, 0, 0])
+    if invalid == "absent":
+        del msg[bad]
+    else:
+        msg[bad] = invalid
+    for lead in (0, 1):
+        msg[other] = clock[0] + lead
+        card._on_message(SimpleNamespace(data=json.dumps(msg)), card._sub_node)
+        info = card._info()
+        assert info["last"]["verdict"] == "REJECTED" and bad in info["last"]["reason"]
+        assert info["clock_rejections"] == lead
+        assert card._sink.counters["rejected"] == lead + 1
+        assert not card._loco.published and not card._high_ctrl.mode_reads
+    assert info["last_clock_rejection"] == {"driver_ms": clock[0], "lead_ms": {other: 1}}
+    assert info["activity"]["event"] == "clock_skew"
+
+
+@pytest.mark.parametrize("failed_stop", [False, True])
+def test_bumi_pause_reports_latched_fault_even_when_zero_succeeds(navi_stream, monkeypatch, failed_stop):
+    card, _ = navi_stream
+
+    def fail(*target):
+        raise RuntimeError("link lost")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(card._loco, "publish_velocity", fail)
+        assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "REJECTED"
+        if failed_stop:
+            assert card.dispatch("stop", {})["state"] == "error"
+    result = card.dispatch("pause", {})
+    info = card.dispatch("info", {})
+    assert result["state"] == info["state"] == "error"
+    assert result["message"] == info["output_fault"] and "link lost" in result["message"]
+    assert card._loco.published == ([] if failed_stop else [(0, 0, 0)])
+    assert card.dispatch("resume", {})["state"] == "error"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not card._info()["output_fault"] and card._loco.published[-1] == (0, 0, 0)

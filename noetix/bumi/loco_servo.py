@@ -151,6 +151,10 @@ PROTECTION_MODE = 26
 FULL_SCALE = 1.0
 
 
+class ServoSwitchError(ValueError):
+    """A malformed on/off setting should disable only the streaming card."""
+
+
 class CalibrationError(ValueError):
     """A velocity calibration that would silently misdrive the chassis."""
 
@@ -362,7 +366,7 @@ class LocoServoPlugin:
         # Flip it off at runtime once directions and magnitudes are verified.
         for key in self._TOGGLES:
             if key in config and type(config[key]) is not bool:
-                raise ValueError(f"loco_servo.{key} must be a boolean")
+                raise ServoSwitchError(f"loco_servo.{key} must be a boolean")
         self._dry_run = config.get("dry_run", True)
         # Whether a command requires the robot to be walking. Checked per
         # command rather than at start — see `_posture_problem`. Configurable
@@ -677,6 +681,7 @@ class LocoServoPlugin:
                         "message": f"已经在运行（{self._input_topic}）"}
             if self._output_fault:
                 return {"state": "error", "message": self._output_fault}
+            # Ownership may have changed since the early check before ROS setup.
             conflict = self._chassis_conflict()
             if conflict:
                 return {"state": "error", "message": conflict}
@@ -748,7 +753,7 @@ class LocoServoPlugin:
         pause here has to command zero, and keep commanding it.
         """
         with self._lock:
-            if not halted and self._output_fault:
+            if self._output_fault and (not halted or not self._running):
                 return {"state": "error", "message": self._output_fault}
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
@@ -768,7 +773,8 @@ class LocoServoPlugin:
             self._invalidate_mode_cache()
             if halted:
                 self._set_activity("paused", "paused", "operator paused the stream")
-                if not self._hold():
+                # Brake even on a latched fault. Only a successful stop clears it.
+                if not self._hold() or self._output_fault:
                     return {"state": "error", "message": self._output_fault}
             else:
                 self._set_activity("waiting", "resume_armed",
@@ -996,9 +1002,9 @@ class LocoServoPlugin:
             stamp = command.get(key)
             try:
                 if type(stamp) not in (int, float) or not math.isfinite(stamp):
-                    return
+                    continue
             except OverflowError:
-                return
+                continue
             if stamp > self._validation_ms + FUTURE_TOLERANCE_MS:
                 leads[key] = stamp - self._validation_ms
         if not leads:

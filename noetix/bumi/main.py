@@ -149,23 +149,27 @@ class BumiDeviceBundle:
             print("[bundle] LocoPlugin loaded")
 
         servo_cfg = plugins_cfg.get("loco_servo", {})
-        servo_enabled = servo_cfg.get("enabled", True)
-        if type(servo_enabled) is not bool:
+        if not isinstance(servo_cfg, dict):
+            print("[bundle] loco_servo 配置必须为对象，已禁用该卡片")
+        elif type(servo_cfg.get("enabled", True)) is not bool:
             print("[bundle] loco_servo.enabled 必须为布尔值，已禁用该卡片")
-        elif servo_enabled and high_ctrl is not None:
-            from loco_servo import LocoServoPlugin
+        elif servo_cfg.get("enabled", True) and high_ctrl is not None:
+            from loco_servo import LocoServoPlugin, ServoSwitchError
             if "enabled" not in servo_cfg:
                 # Legacy mounts without enabled never registered this card.
                 # Deliberately override even explicit false values on first
                 # registration, so migration cannot silently enable motion.
                 servo_cfg = {**servo_cfg, "dry_run": True, "require_standing": True}
-            self._plugins.append(LocoServoPlugin(
-                servo_cfg, namespace, executor, high_ctrl,
-                # When the call-shaped card is enabled, both paths share its
-                # lock/rate limiter and explicit actions preempt the stream.
-                loco_plugin=loco_plugin,
-            ))
-            print("[bundle] LocoServoPlugin loaded")
+                print("[bundle] 缺少 loco_servo.enabled，使用 dry_run=true、require_standing=true")
+            try:
+                # Both paths share the loco lock/rate limiter when enabled.
+                servo = LocoServoPlugin(servo_cfg, namespace, executor, high_ctrl,
+                                        loco_plugin=loco_plugin)
+            except ServoSwitchError as exc:
+                print(f"[bundle] {exc}，已禁用该卡片")
+            else:
+                self._plugins.append(servo)
+                print("[bundle] LocoServoPlugin loaded")
 
         if plugins_cfg.get("mic", {}).get("enabled", False) and media_ctrl is not None:
             from device import MicPlugin

@@ -367,8 +367,10 @@ position to report, which is a different statement from a position that drifts.
    只接一路，不能接头部端口。启动返回的 `topic_in` 应与 `info` 一致。卡片会拒绝
    头部速度端口和 `_head` 来源。帧或回显接口的 `frame`、`frame_id` 必须为 `base_link`，
    模式、轴序及线速度、角速度、时间单位须与本卡一致。容器有 HighController 时默认注册，旧挂载缺
-   `plugins.loco_servo.enabled` 时以空跑、姿态保护开启注册。显式 `enabled: false`
-   继续关闭。`enabled` 只接受布尔值，字符串或数字会告警并禁用。注册和启动容器不会执行移动。
+   `plugins.loco_servo.enabled` 时强制使用 `dry_run=true` 和 `require_standing=true`，
+   启动日志会显示这项覆盖。显式 `enabled: false` 继续关闭。开关只接受布尔值。
+   配置段格式或生效的开关类型有误时会告警并禁用本卡，其他卡片继续加载。
+   注册和启动容器不会执行移动。
 2. 先保持卡片配置 `dry_run=true`。启动后查看 `info` 的 `topic_in`、`control_interface`
    和 `last`。车身半宽 0.21 m，半长沿用原有前后各 0.12 m 的包络，手臂自然下垂。
    空跑时合法帧增加 `applied`，`published` 应为 0。运行时改开关立即清除旧目标，
@@ -382,6 +384,7 @@ position to report, which is a different statement from a position that drifts.
    本机型尚无实测时钟偏差上限，允许未来时间戳会延长速度指令的有效期，因此
    `future_tolerance_ms` 保持为 0。看 `info.clock_rejections` 和 `last_clock_rejection`
    中的 `driver_ms`（驱动时间）、`lead_ms`（超前的字段和毫秒数）定位时钟问题。
+   其中一个时间戳缺失或无效时仍拒绝整帧，同时记录另一个有效时间戳的超前量。
 4. 验证顺序为单轴、分轴归零、全零、断流、暂停和恢复。按原始速度限值检查，
    非零从零限步，零轴立即归零。50 Hz 重发时，每次非零输出前都读取工作模式。
    读取前后均检查有效期，指令或观测到期时发零。模式查询由单独的线程执行，
@@ -391,6 +394,8 @@ position to report, which is a different statement from a position that drifts.
    原来的查询退出才可重新检查非零运动，避免创建更多阻塞线程。
    通过 `info.last.source` 及 `info.last.seq` 核对帧来源和序号。
 5. 发送异常看 `output_fault`。故障期间可以开启空跑、姿态保护和仅旋转，不能关闭保护。
+   运行中的实控流收到 `pause` 仍会尝试制动。即使此次发零成功，故障未解除时
+   `pause` 和 `info` 都返回 `error`。
    `stop` 即使发零失败也会断开订阅和重发线程。排查后再次 `stop` 会重试先前失败的
    零速，即使期间已切到空跑。只有成功停止后才能重新启动，`resume` 不能解除故障。
    发送计数仅说明 SDK 调用返回，不能证明底盘已停稳。本次改动只做离线验证。

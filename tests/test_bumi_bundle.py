@@ -266,3 +266,36 @@ def test_bumi_mcp_config_replay_start_pause_and_stop(bundle_module, monkeypatch)
     finally:
         bundle.stop_all()
 
+
+@pytest.mark.parametrize("section, field", [
+    ({"enabled": True, "dry_run": "false"}, "dry_run"),
+    ({"enabled": True, "require_standing": 1}, "require_standing"),
+    ({"enabled": True, "rotate_only": None}, "rotate_only"),
+    ({"rotate_only": "true"}, "rotate_only"),
+    (None, "loco_servo"),
+    (["bad"], "loco_servo"),
+])
+def test_bad_servo_settings_disable_only_the_servo(bundle_module, capsys, section, field):
+    cfg = _config()
+    cfg["plugins"]["loco_servo"] = section
+    cfg["plugins"]["speaker"] = {"enabled": True}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), object())
+    assert [t["name"] for t in bundle.get_all_tools()] == ["loco", "speaker"]
+    assert field in capsys.readouterr().out
+    assert bundle._plugins[0].servo is None
+    bundle.start_all()
+    try:
+        assert bundle.dispatch("loco", {"action": "info"}) == {"state": "info"}
+        assert bundle.dispatch("loco_servo", {"action": "start"}) is None
+    finally:
+        bundle.stop_all()
+
+
+def test_legacy_servo_override_is_visible_in_startup_log(bundle_module, capsys):
+    cfg = {"plugins": {"loco_servo": {"dry_run": False, "require_standing": False}}}
+    bundle = bundle_module.BumiDeviceBundle(cfg, "", object(), FakeHighCtrl(), None)
+    text = capsys.readouterr().out
+    assert "loco_servo.enabled" in text and "dry_run=true" in text and "require_standing=true" in text
+    info = bundle.dispatch("loco_servo", {"action": "info"})
+    assert info["dry_run"] and info["require_standing"] and not info["published"]
+
