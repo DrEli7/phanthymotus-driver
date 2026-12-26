@@ -88,6 +88,21 @@ def test_cancel_before_worker_starts_never_sets_motion_target():
     notify.assert_called_once_with("action-1", "cancelled", {})
 
 
+def test_final_zero_failure_latches_and_cannot_report_a_completed_move():
+    device = _bare_device()
+    device._active_move_id = "failed-zero"
+    with patch("device._acp_notify") as notify, patch.object(
+            device.can, "stop_motion", return_value={
+                "zero_command_sent": False, "zero_command_required": True}) as stop:
+        device._run_move("failed-zero", threading.Event(), 0.1, 0.0, 0.05)
+    stop.assert_called_once()
+    notify.assert_called_once_with("failed-zero", "error", {
+        "error": "RuntimeError", "stop_failed": True})
+    assert device.servo.stop_failed
+    assert device._active_move_id is None
+    assert device._reserve_move("another", "busy")[0] is None
+
+
 def test_move_worker_sets_target_and_reports_completion():
     device = _bare_device()
     with patch("device._acp_notify") as notify:

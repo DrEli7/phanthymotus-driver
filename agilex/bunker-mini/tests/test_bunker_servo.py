@@ -49,9 +49,9 @@ def device():
 
 
 def command(values=None, **overrides):
+    now = int(time.time() * 1000)
     payload = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
-        "source": "navi", "seq": 1, "stamp_ms": int(time.time() * 1000),
-        "obs_stamp_ms": int(time.time() * 1000),
+        "source": "navi", "seq": 1, "stamp_ms": now, "obs_stamp_ms": now,
         "ttl_ms": 300, "values": values or [0.3, 0, 0, 0, 0, 0.2]}
     payload.update(overrides)
     return SimpleNamespace(data=json.dumps(payload))
@@ -73,7 +73,7 @@ def test_start_consume_pause_resume_stop():
     d = device()
     assert start(d)["state"] == "running"
     d.servo.on_command(command())
-    assert d.can.targets == [(0.3, 0.2, 0.3)]
+    assert d.can.targets == [(0.1, 0.2, 0.3)]
     d.servo.dispatch("pause", {})
     d.servo.on_command(command(seq=2))
     assert len(d.can.targets) == 1
@@ -107,6 +107,9 @@ def test_watchdog_stops_and_can_target_has_independent_lease():
     d.servo.tick()
     assert d.can.stops == stops + 1
     assert d.can.targets[-1][2] == 0.3
+    d.servo.on_command(command(seq=2))
+    assert d.servo.dispatch("info", {})["last_activity"]["event"] == "resumed"
+    assert d.can.targets[-1][:2] == (0.1, 0.2)
 
 
 def test_duplicate_sequence_is_dropped_and_steps_are_limited():
@@ -226,6 +229,22 @@ def test_old_subscription_and_pre_resume_commands_cannot_drive():
     callback(command(seq=5, obs_stamp_ms=stamp + 5000))
     callback(command([1.1, 0, 0, 0, 0, 0], seq=6))
     assert len(d.can.targets) == 1
+
+
+@pytest.mark.parametrize("invalid", [
+    {"frame": "map"}, {"source": "mcp__actucore__navi_head"}, {"gripper": .1},
+    {"control_interface": {"frame": "map"}}, {"units": {"angular": "deg/s"}},
+    {"control_interface": {"units": {"linear": "mm/s", "angular": "rad/s"}}},
+])
+def test_reject_incompatible_chassis_metadata(invalid):
+    d = device()
+    start(d)
+    d.servo.on_command(command(**invalid))
+    assert d.can.targets == []
+    d.servo.on_command(command(source="mcp__actucore__navi", seq=2, control_interface=d.servo.descriptor))
+    assert d.can.targets == [(0.1, 0.2, 0.3)]
+    assert d.servo.dispatch("info", {})["topic_in"] == [
+        {"format": "control/velocity", "topic": "/navi/control"}]
 
 
 def test_missing_observation_time_never_borrows_the_command_time():

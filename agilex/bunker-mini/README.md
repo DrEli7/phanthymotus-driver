@@ -101,7 +101,8 @@ permission defaults to enabled and can be disabled with
    实测偏航速度、车身包络与最小有效速度均未知，不能据此确认避障净距或实际停稳。
 3. 取得现场运动授权且底盘已在 CAN 模式后才启动。伺服不会切换控制权。
    `running` 表示已订阅，后续有效帧会控制底盘。驱动按序号与优先级仲裁，
-   先拒绝原始越界，再限制相邻帧的非零变化量为 0.1 m/s、0.2 rad/s。
+   仅接受 `mcp__actucore__navi` 及旧版 `navi` 来源。先拒绝坐标、单位冲突和原始越界，
+   首帧从零限步，相邻帧的非零变化量上限为 0.1 m/s、0.2 rad/s。
    任一轴要求归零时该轴立即置零，另一轴仍限步。CAN 发送循环按 50 Hz 复查状态，
    目标有效期取指令剩余时间、观测剩余时间和 300 ms 中最短者。
    `stamp_ms` 与 `obs_stamp_ms` 都必填，缺失、未来或已过期的时间戳不能续发目标。
@@ -110,6 +111,12 @@ permission defaults to enabled and can be disabled with
    `pause` 停止输入并保留订阅，`stop` 解除订阅。定时移动或相对移动抢占后，
    待动作完成、故障排除，再显式 `resume` 并发送新帧。若停车发送失败，须现场检查
    和确认安全，重发 `resume`、重新连线或改用定时与相对移动均不会解锁。
+
+如果 `info.stop_failed` 为真，`bunker_servo`、`base_drive.move` 和相对移动都会拒绝新运动。
+本版仅在驱动进程重新启动后清除该锁，`stop` 不负责解锁。先请现场人员确认底盘已停稳，
+查明总线或反馈故障并排除风险，另行获得授权后才可重启。不得用重启代替停车确认。
+短暂断流且停车发送成功时，新的有效帧会恢复输入，恢复事件见日志和 `info.last_activity`。
+默认部署仍执行原始 CAN 初始化与降权步骤。显式指定测试命令时只运行该命令，不启动硬件服务。
    本次仅做离线模拟，真机未验证。
 
 ## Wheel odometry source (`odometry_source`)

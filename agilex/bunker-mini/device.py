@@ -465,20 +465,22 @@ class BunkerMiniDevice:
                         raise MotionSafetyCancellation("safety watchdog cancelled motion")
                     stop_event.wait(min(0.02, remaining))
                 status = "cancelled" if stop_event.is_set() else "completed"
-            if target_started:
-                result = self.can.stop_motion()
         except Exception as exc:
             status = "cancelled" if stop_event.is_set() else "error"
             result = {"error": type(exc).__name__}
             if isinstance(exc, MotionSafetyCancellation):
                 result["message"] = str(exc)
-            if target_started:
-                try:
-                    self.can.stop_motion()
-                except Exception:
-                    pass
         finally:
             with self._motion_lock:
+                if target_started:
+                    try:
+                        stopped = self.servo.stop_locked()
+                        if not result:
+                            result = stopped
+                    except Exception as exc:
+                        status = "error"
+                        result.setdefault("error", type(exc).__name__)
+                        result["stop_failed"] = True
                 if self._active_move_id == action_id:
                     self._active_move_id = None
                     self._active_move_stop = None
@@ -633,12 +635,12 @@ class BunkerMiniDevice:
                     self._active_move_id = None
                     self._active_move_stop = None
                 return False
+            if self.servo.stop_failed:
+                raise RuntimeError("base stop unconfirmed during handoff")
             self.servo.pause_locked()
             # The reservation suppresses pause_locked's normal stop. Check
             # transmission here before allowing either move worker to start.
             self.servo.stop_locked()
-            if self.servo.stop_failed:
-                raise RuntimeError("base stop unconfirmed during handoff")
             if duration is not None:
                 self._direct_until = time.monotonic() + duration
             return True
@@ -1013,7 +1015,7 @@ class BunkerMiniDevice:
                 if self._active_move_stop is not None:
                     self._active_move_stop.set()
                 self._direct_until = 0.0
-                result = self.can.stop_motion()
+                result = self.servo.stop_locked()
                 return {**result, "state": "idle"}
         if action == "info" and tool_name == "base_drive":
             return {"state": self.can.snapshot(),

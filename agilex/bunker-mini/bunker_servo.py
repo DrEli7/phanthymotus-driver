@@ -40,8 +40,10 @@ def build_descriptor(config):
                    "max_delta_per_step": [0.1, 1e-6, 1e-6, 1e-6, 1e-6, 0.2],
                    "zero_immediate": True},
         "frame": "base_link",
-        "groups": [{"name": "base", "offset": 0, "count": 6,
-                    "unit": "m/s", "resource": "base"}],
+        "groups": [{"name": "base_linear", "offset": 0, "count": 3,
+                    "unit": "m/s", "resource": "base"},
+                   {"name": "base_angular", "offset": 3, "count": 3,
+                    "unit": "rad/s", "resource": "base"}],
         "rate": {"max_hz": 50, "expected_hz": 10,
                  "watchdog_ms": WATCHDOG_MS, "max_command_ttl_ms": WATCHDOG_MS,
                  "max_obs_age_ms": 500},
@@ -68,6 +70,7 @@ class BunkerServo:
         self.last_error = ""
         self._generation = 0
         self.stop_failed = False
+        self.last_activity = None
 
     def get_tool(self):
         return tool("bunker_servo", "actuator", "Bunker Mini 底盘伺服，接收 Navi 的单路前进与偏航速度",
@@ -82,10 +85,24 @@ class BunkerServo:
             topic_in=[{"format": "control/velocity", "desc": "motus.control/1 twist，vx 为 m/s，wz 为 rad/s"}])
 
     def _new_sink(self):
-        return ControlSink(self.descriptor, self._apply,
+        sink = ControlSink(self.descriptor, self._apply, reject_raw_bounds=True,
                            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
                            min_stamp_ms=int(time.time() * 1000), future_tolerance_ms=0,
                            on_watchdog=self._hold, on_abort=self._hold)
+        sink.rebase([0.0] * 6)
+        return sink
+
+    def _compatible(self, command):
+        if (not isinstance(command, dict) or "gripper" in command
+                or command.get("source") not in ("navi", "mcp__actucore__navi")):
+            return False
+        for metadata in (command, command.get("control_interface", {})):
+            if not isinstance(metadata, dict):
+                return False
+            for key in ("frame", "mode", "dof", "joint_names", "units"):
+                if key in metadata and metadata[key] != self.descriptor[key]:
+                    return False
+        return True
 
     def _hold(self):
         self.stop_locked()
@@ -141,17 +158,17 @@ class BunkerServo:
                 self._check_tx()
                 sink.tick()
                 command = json.loads(message.data)
-                values = command.get("values")
-                # ControlSink's normal hard limit runs after step clamping.
-                # Reject out-of-range raw commands even when a prior frame
-                # would have clamped them into the allowed range.
-                if isinstance(values, list) and any(
-                        type(v) not in (int, float) or not lo <= v <= hi
-                        for v, lo, hi in zip(values, sink.descriptor.lower, sink.descriptor.upper)):
-                    self.last_error = "InvalidVelocity"
+                if not self._compatible(command):
+                    self.last_error = "IncompatibleNaviFrame"
                     return
+                was_holding = sink.holding
                 self._command = command
-                sink.submit(command)
+                outcome = sink.submit(command)
+                if not outcome.applied:
+                    self.last_error = outcome.reason
+                elif was_holding:
+                    self.last_activity = {"event": "resumed", "stamp_ms": int(time.time() * 1000)}
+                    print("[bunker_servo] resumed after hold on a fresh velocity command", flush=True)
             except Exception as exc:
                 self._fault(exc)
 
@@ -177,7 +194,10 @@ class BunkerServo:
             if action == "info":
                 return {"state": "paused" if self.paused else "running" if self.running else "idle",
                         "input_topic": self.topic, "control_interface": self.descriptor,
+                        "topic_in": ([{"format": "control/velocity", "topic": self.topic}]
+                                     if self.running and self.topic else []),
                         "last_error": self.last_error, "stop_failed": self.stop_failed,
+                        "last_activity": self.last_activity,
                         "sink": self.sink.stats() if self.sink else {}}
             if action == "stop":
                 try:
