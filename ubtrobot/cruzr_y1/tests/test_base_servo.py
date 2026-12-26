@@ -42,7 +42,7 @@ class ServoTests(unittest.TestCase):
     def test_admission_precedes_subscription_and_dry_run_skips_it(self):
         for dry in (False,True):
             worker,node,gate=Mock(),Mock(),MotionGate();events=[]
-            worker.call.side_effect=lambda *a,**k: events.append('admit') or {'admitted':True}
+            worker.call.side_effect=lambda *a,**k: events.append('admit') or {'admitted':True,'servo_id':k['servo_id']}
             node.create_subscription.side_effect=lambda *a,**k: events.append('subscribe') or Mock()
             c=BaseServoPlugin({}, {}, 'test',Obj(ctx_core=object(),executor_core=Mock()),worker,gate)
             with self.ros(node),patch('base_servo.threading.Thread'):
@@ -67,7 +67,7 @@ class ServoTests(unittest.TestCase):
                 entered,release=threading.Event(),threading.Event()
                 def call(method,**kwargs):
                     if method=='chassis.stop':entered.set();release.wait(2)
-                    return {'moving':False}
+                    return {'moving':False,'accepted':True}
                 w.call.side_effect=call
                 t=threading.Thread(target=c._tick);t.start()
                 try:
@@ -88,7 +88,7 @@ class ServoTests(unittest.TestCase):
         def call(method,**kwargs):
             calls.append(method)
             if method=='chassis.drive':entered.set();release.wait(2)
-            return {'moving':False}
+            return {'moving':False,'accepted':True}
         w.call.side_effect=call
         t=threading.Thread(target=c._tick);t.start()
         try:
@@ -116,7 +116,7 @@ class ServoTests(unittest.TestCase):
         rpc.call.assert_not_called()
 
     def card(self,dry=False):
-        worker=Mock();worker.call.return_value={'moving':False}
+        worker=Mock();worker.call.return_value={'moving':False,'accepted':True}
         gate=MotionGate();card=BaseServoPlugin({'dry_run':dry},{},'test',None,worker,gate)
         card.inbox_lock=threading.Lock();card.inbox=None
         card.running=True;card.paused=False

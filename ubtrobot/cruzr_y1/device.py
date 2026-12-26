@@ -995,8 +995,13 @@ def build_plugins(config: dict, namespace: str, ros2):
     cards = []
     if enabled('base_drive'):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
-    if enabled('base_servo'):
-        cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+    servo = plugins.get('base_servo', {})
+    if isinstance(servo, dict) and servo.get('enabled', True) is True:
+        # A legacy mount with no servo section should discover the card, but
+        # cannot inherit an opt-in to physical control from a missing switch.
+        if 'enabled' not in servo:
+            servo = dict(servo, dry_run=True)
+        cards.append(BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'):

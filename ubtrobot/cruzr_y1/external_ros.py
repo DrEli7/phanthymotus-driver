@@ -76,6 +76,7 @@ class SnapshotBackend:
         if not math.isfinite(self.max_age_s) or self.max_age_s <= 0:
             raise ValueError('max_age_s_must_be_positive')
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
+        self.odom_ready = threading.Condition(self.lock)
         self.source_stamps = {}
 
     def receive(self, source, message):
@@ -97,6 +98,22 @@ class SnapshotBackend:
             data['timing'] = source_timing(data)
             self.sequence += 1
             self.samples[source] = (self.clock(), self.sequence, data)
+            if source == 'odom':
+                self.odom_ready.notify_all()
+
+    def servo_snapshot(self, after=None):
+        """Read the same /odom cache as loco_state, never command echoes."""
+        with self.odom_ready:
+            if after is not None:
+                if not self.odom_ready.wait_for(
+                        lambda: 'odom' in self.samples and self.samples['odom'][0] > after,
+                        timeout=min(self.max_age_s, .5)):
+                    raise RuntimeError('base_servo_missing_post_stop_odometry')
+            if 'odom' not in self.samples:
+                raise RuntimeError('base_servo_missing_odometry vx=unknown vy=unknown wz=unknown age_ms=unknown')
+            received, _, data = self.samples['odom']
+            age_ms = (self.clock() - received) * 1000
+            return data, age_ms, min(500, self.max_age_s * 1000)
 
     def health(self):
         with self.lock:

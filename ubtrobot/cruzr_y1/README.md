@@ -27,11 +27,20 @@
 
 [官方产品页](https://ihdev.ubtrobot.com/zh-cn/products/cruzr-y1/)标注额定速度1.5m/s。现场GetDeviceInfo和硬件配置报告X/Y=5m/s、角速度1rad/s，但配置同时注明出厂默认值待整机确认；不把5m/s作为已验证机械安全速度。0.8m/s低于产品额定值，但本轮没有实机运动验收。
 
-### base_servo
+### base_servo · 用 Navi 控制 Y1 底盘速度
 
-接Navi `control/velocity`，`start(input_topic,dry_run,confirm_motion)`，默认 `/actucore/navi/cmd`、dry_run=true。声明 `motus.control/1`，twist六轴[vx,vy,vz,wx,wy,wz]，仅执行vx/vy/wz。使用共享ControlSink校验序列、轴数、限幅、步长、观测年龄≤500ms、TTL≤500ms、未来容差50ms；300ms指令看门狗与100ms硬件看门狗。按expected_hz取最新命令，不重放暂停队列，不延长原指令TTL。pause停车、resume只收新指令；停车未确认保留资源。实控start/resume必须本次提供confirm_motion=true；原厂导航/工作流空闲，且ObserveStatus确认底盘自主模式、静止、estop=false/fault=false后才创建或恢复订阅。检查超时、缺失或拒绝不激活实控，dry_run不要求确认、不发硬件RPC。此为一次启动的人工确认加原厂状态准入，不是虚构的Y1运动使能API，也不是原子硬件租约；其他控制端并发协作仍需实机验收。
+保留既有画布卡名 `base_servo`，用途对应 `loco_servo`。这张卡只消费速度流，规划和避障由 Navi 处理。随包和缺少开关的旧挂载默认可搜索、空跑。明确配置 `plugins.base_servo.enabled: false` 后不注册。空跑不申请底盘、不查原厂服务、不发运动或停车请求。
 
-控制链使用独立1秒HTTP超时，不继承通用50秒worker超时。ControlSink看门狗回调仅清零本地指令、标记待停；Drive/Stop/ObserveStatus在控制锁外通过单一I/O通道顺序执行。stop/pause先标记暂停/终止，再至多等待I/O锁150ms；已阻塞则返回stop_outcome_unconfirmed并保留资源。获得通道后Stop和状态查询各受1秒传输超时限制，线程退出检查200ms；未确认停车/线程退出前不释放资源，需重试stop。info不等待生命周期锁；配置和resume不能绕过未完成停车。硬件Drive仍带100ms看门狗和绝对过期时间；HTTP超时并不能取消已经送到板端的RPC，不将超时解释为停车完成。
+1. 将目标检测和深度接入 Navi，推荐同时把 `loco_state` 的 `state/odom` 输出接至 Navi。将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到 Y1 底盘伺服。请勿接头部控制或显示端口。画布传入 `input_topic` 或单元素 `input_topics`，两者并存须一致。未指定时沿用 `/actucore/navi/cmd`。
+2. 先在卡片设置中保持 `dry_run=true`，启动后查看 `info`。核对话题、空跑标志、`last.seq`、`last.source`、`last.verdict` 和限步后的 `output`。空跑时 `accepted_drive_calls` 不增长。按顺序检查非零、分轴归零、全零、断流、暂停和恢复。暂停退订，恢复后只接收本次新帧。切换空跑须先停止，相同设置可重放。
+3. 在随包 `config.yaml` 或部署挂载的 `plugins.base_servo` 修改频率和车身数据，驱动重启后重新启动 Navi 协商。平移、转向限速复用 `plugins.base_drive`，随包分别为合速度 0.8 m/s、角速度 1 rad/s。未查到可核实的 Y1 整车尺寸，`footprint` 默认留空。Navi 会提示使用通用估值，不能据此认定有足够净距。核定导航姿态、双臂和载荷最外缘后，可填 `half_width`、`half_length`、`turn_radius_m`（半宽、半长、旋转包络半径，米）及 `source`（`measured` 实测或 `vendor-spec` 厂商规格）。未标定的死区不声明。
+4. 只有经授权、核对场地和急停准备后，才可由操作员直接调用 `start` 或 `resume`。关闭空跑时两者均须本次显式传布尔值 `confirm_motion=true`。画布连线、配置重放和模型参数均不能替代确认。没有支持本次确认的操作入口时保持空跑。底盘控制权冲突、原厂导航忙、底盘未处于正常自主模式、急停或故障、系统急停状态未知、正在充电、电量字段无效或为空、静止反馈不足均拒绝实控。电量检查要求 1–100% 且未充电，未获得厂商低电阈值。卡片不改模式、不自动解除保护，不执行重定位。
+5. 实控时由镜像内原有 reader 自动读取原厂 `/odom`，无需另启里程计卡。每次 Drive 前复核底盘状态、系统急停、电池及真实速度。检查 `nav_msgs/Odometry` 车体坐标系、前后/横移/转向三轴、原始时间戳和接收年龄，两种年龄均须小于 500 毫秒及现场更短限制。时间戳缺失、超前、过期、非数值、实测超限或与静止状态冲突均拒绝。没有实测静止容差，静止确认严格要求三轴为零。跨板时钟未标定，时间不一致会拒绝，不能把接收时刻冒充采样时刻。
+6. `pause` 或 `stop` 后若曾发速度，检查 Stop 受理、停车后新采样及原厂 `moving=false`。未确认会保留控制权并报错，先核对现场，再显式重试停止。查看 `last_measured` 的采样时间和测量值、`last_drive` 的请求序号和受理状态、`stop_confirmed` 及 `error`。原 `applied` 与 `validated` 统计软件通过帧，`accepted_drive_calls` 含重复刷新，看见受理不能认定实际运动或停稳。
+
+**协议与验证边界**　使用共享 ControlSink 校验 `motus.control/1`、`twist`、`base_link` 六轴 `[vx,vy,vz,wx,wy,wz]`，只允许 vx、vy（m/s）和 wz（rad/s）。原始轴或合速度越界整帧拒绝。命令 TTL 超过 500 毫秒拒绝，实际有效期不超过 300 毫秒，观测年龄上限 500 毫秒，未来容差 50 毫秒。默认 10 Hz 限步，至多 20 Hz 刷新。有效零帧立即撤销待发速度。提前到达的分轴归零先整车停，下一个有效周期再从零限步。硬件看门狗至多 100 毫秒，按剩余有效期缩短。驱动与 reader 都串行化底盘写入，超时的旧请求不能越过同一会话后来的停车序号。
+
+在仓库根目录单独运行 `python3 -m pytest ubtrobot/cruzr_y1/tests`。新增用例使用合成数据和模拟原厂调用，未验证真机时钟、实际车身、速度反馈噪声、原厂调用时延、制动距离或双臂安全状态。硬件反馈变化及观察延迟可能导致保守拒绝。HTTP 超时不能撤销已到达原厂的请求。
 
 ### arm_gesture
 
