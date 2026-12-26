@@ -364,21 +364,30 @@ position to report, which is a different statement from a position that drifts.
 ### `loco_servo` — 底盘的流式速度控制
 
 1. 在画布搜索 `loco_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）接到本卡。
-   只接一路，不能接头部端口。容器有 HighController 时默认注册，旧挂载缺
+   只接一路，不能接头部端口。启动返回的 `topic_in` 应与 `info` 一致。卡片会拒绝
+   Navi 的头部指令以及显式指定非 `base_link` 坐标系的帧。容器有 HighController 时默认注册，旧挂载缺
    `plugins.loco_servo.enabled` 时以空跑、姿态保护开启注册。显式 `enabled: false`
-   继续关闭。注册和启动容器不会执行移动。
+   继续关闭。`enabled` 只接受布尔值，字符串或数字会告警并禁用。注册和启动容器不会执行移动。
 2. 先保持卡片配置 `dry_run=true`。启动后查看 `info` 的 `topic_in`、`control_interface`
    和 `last`。车身半宽 0.21 m，半长沿用原有前后各 0.12 m 的包络，手臂自然下垂。
    空跑时合法帧增加 `applied`，`published` 应为 0。运行时改开关立即清除旧目标，
    需收到改动之后的新帧才重新输出。关闭空跑或姿态保护需显式 `confirm=true`，
    实机使用应保留姿态保护，事先取得动作授权并核实现场安全。
-3. 验证顺序为单轴、分轴归零、全零、断流、暂停和恢复。按原始速度限值检查，
-   非零从零限步，零轴立即归零。指令或观测到期后，50 Hz 重发线程下次检查时发零。
-   发送异常看 `output_fault`，排查后要成功 `stop` 再重新启动，`resume` 不能解除。
+3. 核对 Navi、观测源和驱动的 Unix 毫秒时钟。指令或观测时间超前 1 ms 就会拒绝。
+   本机型尚无实测时钟偏差上限，允许未来时间戳会延长速度指令的有效期，因此
+   `future_tolerance_ms` 保持为 0。看 `info.clock_rejections` 和 `last_clock_rejection`
+   中的 `driver_ms`（驱动时间）、`lead_ms`（超前的字段和毫秒数）定位时钟问题。
+4. 验证顺序为单轴、分轴归零、全零、断流、暂停和恢复。按原始速度限值检查，
+   非零从零限步，零轴立即归零。50 Hz 重发时，每次非零输出前都读取工作模式。
+   读取前后均检查有效期，指令或观测到期时发零。
+5. 发送异常看 `output_fault`。故障期间可以开启空跑、姿态保护和仅旋转，不能关闭保护。
+   `stop` 即使发零失败也会断开订阅和重发线程。排查后再次 `stop` 会重试先前失败的
+   零速，即使期间已切到空跑。只有成功停止后才能重新启动，`resume` 不能解除故障。
    发送计数仅说明 SDK 调用返回，不能证明底盘已停稳。本次改动只做离线验证。
 
 订阅一路 `motus.control/1` 的 **twist**（6 维 `[vx, vy, vz, wx, wy, wz]`，机体系，
-m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— 它们一秒发十个速度，
+m/s 与 rad/s）驱动底盘。六轴属于同一个 `base` 组，两类单位由 `units` 分别声明。
+给 actucore 的 `navi` 这类策略用 —— 它们一秒发十个速度，
 并且不等每一个的回答，而 `loco` 是调用形态：一次 `tools/call` 一个动作，对人和 LLM
 是对的，对策略是错的。
 

@@ -474,7 +474,7 @@ class LocoPlugin:
         """
         self._publish_cmd(x, y, z, _get_default_cmd(), 0)
 
-    def _preempt_servo(self, reason: str) -> bool:
+    def _preempt_servo(self, reason: str, *, stop: bool = False) -> bool:
         """An explicit action outranks a streaming policy.
 
         This direction is not negotiable: a person or the LLM saying "stop" or
@@ -491,7 +491,7 @@ class LocoPlugin:
         if self._servo is None:
             return False
         preempted = bool(self._servo.pause_for_explicit_command(reason))
-        if reason != "loco.stop" and not reason.endswith(".stop_move"):
+        if not stop:
             self._check_servo_handoff()
         return preempted
 
@@ -744,7 +744,7 @@ class LocoPlugin:
             # policy publishing into it means the next command restarts the
             # robot somebody just stopped, within 100 ms and with nothing in the
             # log connecting the two.
-            self._preempt_servo("loco.stop")
+            self._preempt_servo("loco.stop", stop=True)
             self._stop_move()
             return {"state": "idle"}
 
@@ -798,7 +798,7 @@ class LocoPlugin:
                 self._body_action = f"{tool_name}.{action}"
                 self._rotate_stop_event.set()
         try:
-            preempted = self._preempt_servo(f"{tool_name}.{action}")
+            preempted = self._preempt_servo(f"{tool_name}.{action}", stop=action == "stop_move")
             if body_action and not self._wait_for_rotate_idle():
                 return {"state": "error", "command_sent": False,
                         "error": "rotation has not stopped; competing action was not sent"}

@@ -188,3 +188,11 @@ def test_navi_default_and_legacy_registration_is_inert(bundle_module, section):
     assert info["require_standing"] is True
     assert info["topic_in"] == [] and info["published"] == 0
 
+
+@pytest.mark.parametrize("enabled", ["true", "false", 1, None])
+def test_loco_servo_reports_invalid_enabled_and_stays_disabled(bundle_module, capsys, enabled):
+    bundle = bundle_module.BumiDeviceBundle(
+        _config(loco=False, loco_servo=enabled), "bumi_test", object(), FakeHighCtrl(), None)
+    assert bundle.get_all_tools() == []
+    assert "loco_servo.enabled" in capsys.readouterr().out
+

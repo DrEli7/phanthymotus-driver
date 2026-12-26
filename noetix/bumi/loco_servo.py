@@ -133,6 +133,9 @@ MAX_HZ = 20.0
 # cadence is lumpier than a policy's.
 WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
+# Producers must share Unix time. No measured positive skew budget exists
+# for this chassis; accepting a future stamp would extend its motion lease.
+FUTURE_TOLERANCE_MS = 0
 
 # How often the repeat thread re-sends the standing target. Matches
 # `LocoPlugin._do_move`, which is what the vendor's own example does.
@@ -297,10 +300,9 @@ def build_descriptor(calibration: Calibration,
             # no max_velocity: it would be jerk here, and a declared limit
             # nobody can interpret is worse than an absent one.
         },
-        "groups": [{"name": "linear", "offset": 0, "count": 3,
-                    "unit": "m/s", "resource": "base"},
-                   {"name": "angular", "offset": 3, "count": 3,
-                    "unit": "rad/s", "resource": "base"}],
+        # One twist resource for negotiation. Linear/angular SI units are
+        # declared separately in units, not as two independently owned groups.
+        "groups": [{"name": "base", "offset": 0, "count": DOF, "resource": "base"}],
         "frame": "base_link",
         "rate": {
             "max_hz": MAX_HZ,
@@ -387,6 +389,9 @@ class LocoServoPlugin:
         self._running = False
         self._stopping = False
         self._barrier_ms = 0
+        self._validation_ms = 0
+        self._last_clock_rejection = None
+        self._clock_rejections = 0
         self._output_fault = ""
         self._paused = False
         # A call-shaped loco.move owns the velocity publisher only after its
@@ -556,7 +561,11 @@ class LocoServoPlugin:
                 return {"ok": False, "state": "error", "error": "正在停止"}
             if any(key in args and type(args[key]) is not bool for key in self._TOGGLES):
                 return {"ok": False, "state": "error", "error": "开关必须为布尔值"}
-            if self._output_fault:
+            # Tightening protection cannot clear a brake failure. No switch
+            # may be relaxed, even with confirm, until stop reaches the SDK.
+            if self._output_fault and any(
+                    args.get(key) is False and getattr(self, f"_{key}")
+                    for key in self._TOGGLES):
                 return {"ok": False, "state": "error", "error": self._output_fault}
             dangerous_transition = (
                 ("dry_run" in args and self._dry_run and not bool(args["dry_run"]))
@@ -582,16 +591,18 @@ class LocoServoPlugin:
                     return {"ok": False, "state": "error", "error": self._output_fault}
                 if self._sink is not None:
                     self._sink.rebase([0.] * DOF)
-                self._barrier_ms = int(time.time() * 1000)
+                self._barrier_ms = max(self._barrier_ms, int(time.time() * 1000))
                 for key, value in changed.items():
                     setattr(self, f"_{key}", value)
-            state = ("running" if self._running and not self._paused else
+            state = ("error" if self._output_fault else
+                     "running" if self._running and not self._paused else
                      "paused" if self._running else "idle")
+            result = {"ok": True, "state": state, "output_fault": self._output_fault,
+                      **{key: getattr(self, f"_{key}") for key in self._TOGGLES}}
         if changed:
             print(f"[loco_servo] config changed while {state}: "
                   + ", ".join(f"{k}={v}" for k, v in changed.items()), flush=True)
-        return {"ok": True, "state": state,
-                **{key: getattr(self, f"_{key}") for key in self._TOGGLES}}
+        return result
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -634,7 +645,9 @@ class LocoServoPlugin:
         sink = ControlSink(self._descriptor, self._apply,
                            on_watchdog=self._hold, on_abort=self._hold,
                            hold_on_command_expiry=True, require_live_lease=True,
-                           require_observation=True, future_tolerance_ms=0)
+                           require_observation=True, reject_raw_bounds=True,
+                           wall_clock=self._validation_time,
+                           future_tolerance_ms=FUTURE_TOLERANCE_MS)
         sink.rebase([0.] * DOF)
         # Register before starting, so a concurrent stop can find and cancel it.
         with self._lock:
@@ -696,9 +709,14 @@ class LocoServoPlugin:
         print(f"[loco_servo] streaming from {topic} "
               f"(dry_run={self._dry_run}, "
               f"calibration={self._calibration.source})", flush=True)
-        return {"state": "running", "input": topic, "dry_run": self._dry_run,
+        return {"state": "running", "input": topic, "topic_in": self._topic_in(topic),
+                "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "control_interface": self._interface()}
+
+    @staticmethod
+    def _topic_in(topic):
+        return [{"topic": topic, "format": "control/velocity"}]
 
     def _halt(self, halted: bool):
         """`pause` / `resume`. Stops the chassis but keeps the subscription.
@@ -708,11 +726,11 @@ class LocoServoPlugin:
         pause here has to command zero, and keep commanding it.
         """
         with self._lock:
+            if not halted and self._output_fault:
+                return {"state": "error", "message": self._output_fault}
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             if not halted:
-                if self._output_fault:
-                    return {"state": "error", "message": self._output_fault}
                 conflict = self._chassis_conflict() or (
                     "loco 仍持有速度发布权" if self._explicit_velocity_owner else "")
                 if conflict:
@@ -722,7 +740,7 @@ class LocoServoPlugin:
                     return {"state": "running", "input": self._input_topic}
             self._paused = bool(halted)
             if not halted:
-                self._barrier_ms = int(time.time() * 1000)
+                self._barrier_ms = max(self._barrier_ms, int(time.time() * 1000))
             # A pause may be caused by a card that changes workmode; clear its
             # displayed status before the next per-command controller read.
             self._invalidate_mode_cache()
@@ -743,20 +761,23 @@ class LocoServoPlugin:
             if not self._running and not self._output_fault:
                 return {"state": "idle"}
             self._paused = True
-            if not self._hold():
-                return {"state": "error", "message": self._output_fault}
             self._stopping = True
+            self._repeat_stop.set()
+            # Disconnect even if braking fails. Only a successful explicit
+            # stop clears the fault and lets a new stream take ownership.
+            stopped = self._hold(retry_fault=True)
             self._running = False
             self._lifecycle_token += 1
             node = self._sub_node
             self._sink = None
             self._sub_node = None
+            self._input_topic = ""
 
         self._stop_repeat()
         self._destroy_node(node)
         with self._lock:
             self._stopping = False
-            if not self._publish_zero():
+            if not stopped:
                 return {"state": "error", "message": self._output_fault}
             self._output_fault = ""
             self._paused = False
@@ -772,9 +793,11 @@ class LocoServoPlugin:
                           "running" if self._running and not self._paused else
                           "paused" if self._running else "idle"),
                 "input": self._input_topic,
-                "topic_in": ([{"topic": self._input_topic, "format": "control/velocity"}]
-                             if self._running else []),
+                "topic_in": self._topic_in(self._input_topic) if self._running else [],
                 "output_fault": self._output_fault,
+                "future_tolerance_ms": FUTURE_TOLERANCE_MS,
+                "clock_rejections": self._clock_rejections,
+                "last_clock_rejection": self._last_clock_rejection,
                 "dry_run": self._dry_run,
                 # Visible, always — an operator looking at a robot that only
                 # spins needs this on the same screen as the command values.
@@ -934,9 +957,26 @@ class LocoServoPlugin:
             return
         try:
             self._executor.remove_node(node)
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
             node.destroy_node()
         except Exception:                                     # noqa: BLE001
             pass
+
+    def _validation_time(self):
+        """Keep the exact wall sample used by ControlSink for diagnostics."""
+        self._validation_ms = int(time.time() * 1000)
+        return self._validation_ms
+
+    def _report_clock_skew(self, command):
+        leads = {key: command[key] - self._validation_ms
+                 for key in ("stamp_ms", "obs_stamp_ms")
+                 if command[key] > self._validation_ms}
+        self._clock_rejections += 1
+        self._last_clock_rejection = {"driver_ms": self._validation_ms, "lead_ms": leads}
+        reason = f"时间戳超前（毫秒）{leads}，请核对 Navi、观测源与驱动的系统时间"
+        self._set_activity("holding", "clock_skew", reason)
 
     def _on_message(self, message, node=None):
         try:
@@ -957,6 +997,9 @@ class LocoServoPlugin:
             outcome = self._submit(sink, command)
             if outcome.verdict is Verdict.REJECTED and any(self._target):
                 self._hold()
+            if (outcome.verdict is Verdict.REJECTED and
+                    outcome.reason == "command or observation timestamp is in the future"):
+                self._report_clock_skew(command)
 
             if outcome is not None and getattr(outcome, "verdict", None) is not None:
                 resumed = bool(getattr(outcome, "applied", False) and resuming)
@@ -1003,6 +1046,22 @@ class LocoServoPlugin:
 
     def _submit(self, sink: ControlSink, command: dict) -> Outcome:
         """Apply posture gating before `ControlSink.submit` records success."""
+        if isinstance(sink, ControlSink):
+            # Reject malformed, stale or out-of-range inputs before a DDS
+            # mode read. submit() checks again after that read, including age.
+            invalid = sink.validate(command, record_rejection=True)
+            if invalid is not None:
+                self._tick_watchdog(sink)
+                return invalid
+            # Navi's head output uses the same six-axis twist schema. A
+            # miswired yaw-only head command must not rotate the chassis.
+            if command["source"].strip() in ("navi_head", "mcp__actucore__navi_head"):
+                return Outcome(Verdict.REJECTED, "头部指令不能接到底盘，请连接 Navi 的 cmd 输出")
+            # Stock Navi omits frame on most packets. Reject any explicitly
+            # conflicting frame, including the periodic descriptor echo.
+            for fields in (command, command.get("control_interface")):
+                if isinstance(fields, dict) and fields.get("frame", "base_link") != "base_link":
+                    return Outcome(Verdict.REJECTED, "底盘速度指令必须使用 base_link 坐标系")
         posture = self._posture_problem()
         if posture:
             return self._refuse_posture(posture)
@@ -1016,14 +1075,6 @@ class LocoServoPlugin:
             stamp = command.get("stamp_ms")
             if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
                 return Outcome(Verdict.DROPPED, "command predates start/resume/config")
-            # ControlSink clamps each step before checking hard limits. An
-            # out-of-range raw velocity is not an admissible ramp target.
-            values = command.get("values")
-            if isinstance(values, list) and len(values) == DOF:
-                for axis, v, lo, hi in zip(AXIS_NAMES, values, self._descriptor.lower,
-                                           self._descriptor.upper):
-                    if type(v) in (int, float) and not lo <= v <= hi:
-                        return Outcome(Verdict.REJECTED, f"{axis} outside [{lo}, {hi}]")
         try:
             outcome = sink.submit(command)
         except _OutputError as exc:
@@ -1036,8 +1087,9 @@ class LocoServoPlugin:
     # ── the repeat thread ────────────────────────────────────────────────────
 
     def _start_repeat(self):
-        self._repeat_stop.clear()
-        thread = threading.Thread(target=self._repeat_loop, daemon=True,
+        # A restart must not wake a previous worker after a timed-out join.
+        self._repeat_stop = threading.Event()
+        thread = threading.Thread(target=self._repeat_loop, args=(self._repeat_stop,), daemon=True,
                                   name="bumi_loco_servo")
         self._repeat_thread = thread
         thread.start()
@@ -1049,24 +1101,37 @@ class LocoServoPlugin:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
 
-    def _repeat_loop(self):
+    def _repeat_loop(self, stop):
         """Refresh the target and watchdog, serialized with preemption."""
         period = 1.0 / REPEAT_HZ
-        while not self._repeat_stop.is_set():
+        while not stop.is_set():
             with self._lock:
-                if self._paused:
-                    if not self._explicit_velocity_owner and not self._dry_run:
-                        self._publish(0.0, 0.0, 0.0)
-                else:
-                    if not self._dry_run and any(self._target):
-                        posture = self._posture_problem()
-                        if posture:
-                            self._refuse_posture(posture)
-                    if self._sink is not None:
-                        self._tick_watchdog(self._sink)
-                    if not self._dry_run and not self._paused:
-                        self._publish(*self._target)
-            self._repeat_stop.wait(period)
+                if stop.is_set():
+                    break
+                self._repeat_once()
+            stop.wait(period)
+
+    def _repeat_once(self):
+        if self._paused:
+            self._publish_zero()
+            return
+        holds = self._holds
+        if self._sink is not None:
+            self._tick_watchdog(self._sink)
+        if self._dry_run or self._holds != holds:
+            return  # The watchdog already sent this tick's brake.
+        if any(self._target):
+            # As in loco.move, verify each live nonzero refresh, up to 50 Hz.
+            # Never reuse an earlier walking mode across a posture change.
+            posture = self._posture_problem()
+            if posture:
+                self._refuse_posture(posture)
+                return
+            if self._sink is not None:
+                self._tick_watchdog(self._sink)  # DDS may have consumed the lease.
+                if self._holds != holds:
+                    return
+        self._publish(*self._target)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):
         """Expose control safety transitions through the card's info state."""
@@ -1131,9 +1196,12 @@ class LocoServoPlugin:
         self._published += 1
         return True
 
-    def _publish_zero(self):
+    def _publish_zero(self, *, retry_fault=False):
         """One zero, now, outside the repeat loop. Used at teardown."""
-        if self._dry_run or self._explicit_velocity_owner:
+        # Ordinary dry runs never write. If a live brake previously failed,
+        # changing to dry_run cannot waive the explicit stop retry.
+        if self._explicit_velocity_owner or (
+                self._dry_run and not (retry_fault and self._output_fault)):
             return not self._output_fault
         return self._publish(0.0, 0.0, 0.0)
 
@@ -1176,7 +1244,7 @@ class LocoServoPlugin:
                 raise _OutputError(self._output_fault)
             self._applied += 1
 
-    def _hold(self, *_args):
+    def _hold(self, *_args, retry_fault=False):
         """Clear and publish zero atomically with the command path."""
         with self._lock:
             self._holds += 1
@@ -1184,7 +1252,7 @@ class LocoServoPlugin:
             self._last_dry_run_target = None
             self._dry_run_log_count = 0
 
-            sent = self._publish_zero()
+            sent = self._publish_zero(retry_fault=retry_fault)
             if sent and isinstance(self._sink, ControlSink):
                 self._sink.rebase([0.] * DOF)
             return sent

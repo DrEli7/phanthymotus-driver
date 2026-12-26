@@ -1489,7 +1489,12 @@ def test_competing_action_waits_for_unpublished_rotation_worker(monkeypatch):
         return preflight(args)
 
     monkeypatch.setattr(plugin, '_rotate_preflight', blocked_preflight)
-    monkeypatch.setattr(plugin, '_preempt_servo', lambda reason: body_entered.set() or False)
+    def preempt(reason, *, stop=False):
+        assert not stop
+        body_entered.set()
+        return False
+
+    monkeypatch.setattr(plugin, '_preempt_servo', preempt)
     monkeypatch.setattr(plugin, '_do_preset_action', lambda action: command_sent.set() or {'state': 'completed'})
     rotate = threading.Thread(target=lambda: plugin.dispatch(
         'rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 30}))

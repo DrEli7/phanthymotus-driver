@@ -914,7 +914,8 @@ def navi_stream(monkeypatch):
     card._start_repeat = lambda: None
     result = card.dispatch("start", {"input_topics": ["/nav/cmd"]})
     assert result["state"] == "running"
-    assert card._info()["topic_in"] == [{"topic": "/nav/cmd", "format": "control/velocity"}]
+    assert result["topic_in"] == card._info()["topic_in"] == [
+        {"topic": "/nav/cmd", "format": "control/velocity"}]
     card._sink._clock = lambda: clock[0]
     clock[0] += 10
     yield card, clock
@@ -946,8 +947,8 @@ def test_navi_geometry_si_limits_and_axis_zero(navi_stream):
     card, _ = navi_stream
     desc = card._info()["control_interface"]
     assert desc["footprint"]["half_length"] == .12
-    assert [(g["offset"], g["count"], g["unit"]) for g in desc["groups"]] == [
-        (0, 3, "m/s"), (3, 3, "rad/s")]
+    assert desc["groups"] == [{"name": "base", "offset": 0, "count": 6, "resource": "base"}]
+    assert desc["units"] == {"linear": "m/s", "angular": "rad/s", "time": "s"}
     twist = [.50, .20, 0, 0, 0, -.66]
     assert _deliver(card, twist)["verdict"] == "CLAMPED"
     assert card._target == pytest.approx((.25/.55, .15/.20, -.33/.83))
@@ -1026,7 +1027,9 @@ def test_navi_no_late_callback_or_stop_output_during_explicit_ownership(navi_str
 
 
 def test_navi_send_failure_is_latched_until_successful_stop(navi_stream, monkeypatch):
-    card, _ = navi_stream
+    card, clock = navi_stream
+    assert card.dispatch("config", {"require_standing": False, "confirm": True})["ok"]
+    clock[0] += 10
     publish = card._loco.publish_velocity
     def fail(*args):
         raise RuntimeError("offline")
@@ -1035,12 +1038,17 @@ def test_navi_send_failure_is_latched_until_successful_stop(navi_stream, monkeyp
     assert "offline" in card._info()["output_fault"]
     assert card._applied == 0 and not any(card._target)
     assert card.dispatch("stop", {})["state"] == "error"
-    assert not card.dispatch("config", {"dry_run": True})["ok"]
+    result = card.dispatch("config", {"dry_run": True, "require_standing": True, "rotate_only": True})
+    assert result["ok"] and result["dry_run"] and result["require_standing"] and result["rotate_only"]
+    assert "offline" in result["output_fault"] and result["state"] == "error"
+    for key in ("dry_run", "require_standing", "rotate_only"):
+        assert not card.dispatch("config", {key: False, "confirm": True})["ok"]
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "error"
     monkeypatch.setattr(card._loco, "publish_velocity", publish)
     assert card.dispatch("resume", {})["state"] == "error"
     assert card.dispatch("stop", {})["state"] == "idle"
     assert not card._info()["output_fault"]
-    assert not any(any(v) for v in card._loco.published)
+    assert card._loco.published == [(0, 0, 0)]
 
 
 @pytest.mark.parametrize("value", [None, "0", 0])
@@ -1104,3 +1112,111 @@ def test_navi_failed_repeater_start_removes_subscription(monkeypatch):
     assert destroyed == ["removed", "destroyed"]
     card._on_message(SimpleNamespace(data=json.dumps(_command([.4, 0, 0, 0, 0, 0]))), node)
     assert not card._loco.published
+
+
+def test_navi_rotate_only_rebases_each_suppressed_translation(navi_stream):
+    card, clock = navi_stream
+    twist = [.5, .20, 0, 0, 0, .20]
+    assert card.dispatch("config", {"rotate_only": True})["ok"]
+    clock[0] += 10
+    for seq in (1, 2):
+        # Both frames start at zero translation. Without rebase the second
+        # frame reaches the translation goals and is incorrectly APPLIED.
+        assert _deliver(card, twist, seq)["verdict"] == "CLAMPED"
+        assert card._loco.published[-1] == pytest.approx((0, 0, .20/.83), abs=1e-6)
+    assert card._info()["suppressed_translations"] == 2
+    assert card.dispatch("config", {"rotate_only": False})["ok"]
+    clock[0] += 10
+    assert _deliver(card, twist, 3)["verdict"] == "CLAMPED"
+    assert card._target == pytest.approx((.25/.55, .15/.20, .20/.83))
+
+
+@pytest.mark.parametrize("key", ["stamp_ms", "obs_stamp_ms"])
+def test_navi_rejects_and_reports_even_one_ms_lead(navi_stream, key, capsys):
+    card, clock = navi_stream
+    twist = [.2, 0, 0, 0, 0, 0]
+    assert _deliver(card, twist, **{key: clock[0] + 1})["verdict"] == "REJECTED"
+    assert not card._loco.published and not card._high_ctrl.mode_reads
+    info = card._info()
+    assert info["future_tolerance_ms"] == 0 and info["clock_rejections"] == 1
+    assert info["last_clock_rejection"] == {"driver_ms": clock[0], "lead_ms": {key: 1}}
+    assert info["activity"]["event"] == "clock_skew"
+    assert key in capsys.readouterr().out
+    assert _deliver(card, twist)["verdict"] == "APPLIED"
+    assert card._info()["activity"]["state"] == "running"
+
+
+def test_navi_raw_bounds_rejected_by_shared_sink_before_posture_read(navi_stream):
+    card, _ = navi_stream
+    assert _deliver(card, [2., 0, 0, 0, 0, 0])["verdict"] == "REJECTED"
+    assert card._sink.counters["rejected"] == 1
+    assert not card._high_ctrl.mode_reads and not card._loco.published
+
+
+@pytest.mark.parametrize("cause,reads", [("expired", 0), ("posture", 1), ("slow_read", 1)])
+def test_navi_repeat_brakes_once_before_an_unsafe_refresh(navi_stream, cause, reads, monkeypatch):
+    card, clock = navi_stream
+    _deliver(card, [.2, 0, 0, 0, 0, 0])
+    ctrl = card._high_ctrl
+    assert ctrl.mode_reads == 1
+    if cause == "posture":
+        ctrl.mode = 26
+    elif cause == "expired":
+        clock[0] += 200
+    else:
+        read = ctrl.get_mode
+        def slow_read():
+            clock[0] += 201
+            return read()
+        monkeypatch.setattr(ctrl, "get_mode", slow_read)
+    monkeypatch.setattr(card._repeat_stop, "wait", lambda _: card._repeat_stop.set())
+    card._repeat_loop(card._repeat_stop)
+    assert card._loco.published[1:] == [(0, 0, 0)]
+    assert card._info()["holds"] == 1
+    assert ctrl.mode_reads == 1 + reads
+
+
+def test_navi_failed_stop_releases_ros_and_running_worker(monkeypatch):
+    card = _card(loco=FakeLoco())
+    removed, destroyed, attempts = [], [], []
+    def remove(node):
+        removed.append(node)
+        raise RuntimeError("executor already stopped")
+    node = SimpleNamespace(destroy_node=lambda: destroyed.append(True))
+    card._executor = SimpleNamespace(remove_node=remove)
+    card._open = lambda topic: node
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    thread = card._repeat_thread
+    def fail(*target):
+        if threading.current_thread() is not thread:
+            attempts.append(target)
+        raise RuntimeError("offline")
+    try:
+        assert thread.is_alive()
+        monkeypatch.setattr(card._loco, "publish_velocity", fail)
+        assert card.dispatch("stop", {})["state"] == "error"
+        assert card._sink is card._sub_node is card._repeat_thread is None
+        assert not thread.is_alive() and removed == [node] and destroyed == [True]
+        assert attempts == [(0, 0, 0)]
+        assert card._info()["topic_in"] == [] and card._info()["output_fault"]
+        assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "error"
+    finally:
+        card._stop_repeat()
+
+
+@pytest.mark.parametrize("fields", [
+    {"source": "mcp__actucore__navi_head"},
+    {"source": "navi_head"},
+    {"frame": "map"},
+    {"control_interface": {"frame": "map"}},
+    {"control_interface": {"frame": "map"}, "frame": "base_link"},
+])
+def test_navi_head_or_wrong_frame_never_drives_chassis(navi_stream, fields):
+    card, _ = navi_stream
+    twist = [0, 0, 0, 0, 0, .2]
+    assert _deliver(card, twist, **fields)["verdict"] == "REJECTED"
+    assert not card._loco.published and not card._high_ctrl.mode_reads
+    assert _deliver(card, twist, frame="base_link")["verdict"] == "APPLIED"
+    assert _deliver(card, twist, 2, **fields)["verdict"] == "REJECTED"
+    assert len(card._loco.published) == 2 and card._loco.published[-1] == (0, 0, 0)
+    assert _deliver(card, twist, 2)["verdict"] == "APPLIED"

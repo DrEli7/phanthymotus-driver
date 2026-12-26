@@ -149,10 +149,15 @@ class BumiDeviceBundle:
             print("[bundle] LocoPlugin loaded")
 
         servo_cfg = plugins_cfg.get("loco_servo", {})
-        if servo_cfg.get("enabled", True) is True and high_ctrl is not None:
+        servo_enabled = servo_cfg.get("enabled", True)
+        if type(servo_enabled) is not bool:
+            print("[bundle] loco_servo.enabled 必须为布尔值，已禁用该卡片")
+        elif servo_enabled and high_ctrl is not None:
             from loco_servo import LocoServoPlugin
             if "enabled" not in servo_cfg:
-                # This legacy mount did not previously enable the card.
+                # Legacy mounts without enabled never registered this card.
+                # Deliberately override even explicit false values on first
+                # registration, so migration cannot silently enable motion.
                 servo_cfg = {**servo_cfg, "dry_run": True, "require_standing": True}
             self._plugins.append(LocoServoPlugin(
                 servo_cfg, namespace, executor, high_ctrl,
