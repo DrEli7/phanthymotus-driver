@@ -83,7 +83,7 @@ def main():
     servo = BaseServoPlugin(device, {})
     source = None
     try:
-        started = servo.dispatch('start', {'input_topic': INPUT})
+        started = servo.dispatch('start', {'input_topic': INPUT, 'confirm': True})
         assert started['state'] == 'ready' and started['reserved'] and not started['applied'], started
         source = mp.get_context('spawn').Process(target=producer)
         source.start()

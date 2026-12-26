@@ -32,6 +32,11 @@ class _OutputFailed(RuntimeError):
     """An output failure requires a stop, even if the writer raised ValueError."""
 
 
+def _require_live_confirmation(args):
+    if args.get("confirm") is not True:
+        raise ValueError("Robot output requires operator confirmation for this call (confirm=true).")
+
+
 def _input_topic(args):
     topic = args.get("input_topic", INPUT_TOPIC)
     if "input_topics" in args:
@@ -183,16 +188,21 @@ class BaseServoPlugin:
             toggles["dry_run"].update(
                 const=True, description="Dry run only. Robot output requires explicit deployment enablement and restart.")
         return {"name": self.name, "type": "actuator", "multiInstance": False,
-                "description": "Panther base servo for one Navi control/velocity input. Explicit start, expiry and zero-output watchdog.",
+                "description": "Panther base servo for one Navi control/velocity input. Robot output requires operator confirmation.",
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
                     "properties": {"action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
+                                   "instance_id": {"type": "string"},
                                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
                                    "input_topics": {"type": "array", "minItems": 1, "maxItems": 1,
                                                     "items": {"type": "string"}},
+                                   "confirm": {"type": "boolean",
+                                               "description": "Operator approval for this call only. Required to turn off dry run and for each live start or resume."},
                                    **{key: {"type": "boolean"} for key in toggles}},
+                    # Core replays configSchema fields and exposes x-action-params
+                    # to the model. Keep confirmation out of both channels.
                     "x-action-params": {"start": {"params": ["input_topic"]},
                         **{a: {"params": []} for a in ("stop", "pause", "resume", "info")},
-                        "config": {"params": list(toggles)}},
+                        "config": {"params": ["rotate_only"]}},
                     "x-resource": "base", "x-is-dangerous": True, "x-hooks": {
                         "on_interrupt_motion": {"action": "pause"}, "on_interrupt_all": {"action": "pause"}}},
                 "configSchema": {"type": "object", "properties": toggles, "additionalProperties": False},
@@ -225,6 +235,7 @@ class BaseServoPlugin:
                         raise RuntimeError("pause base_servo before resume")
                     if not self._stop_confirmed:
                         raise RuntimeError("previous zero-output stop is unconfirmed")
+                    self._check_run_settings(args)
                     self.device.base_check_available("base_servo")
                     self.device.servo_prepare(self._dry_run)
                     if self._process is None or not self._process.is_alive():
@@ -236,6 +247,8 @@ class BaseServoPlugin:
                     updates = {key: args[key] for key in ("dry_run", "rotate_only") if key in args}
                     if any(type(v) is not bool for v in updates.values()):
                         raise ValueError("dry_run and rotate_only must be booleans")
+                    if self._dry_run and updates.get("dry_run") is False:
+                        _require_live_confirmation(args)
                     for key, value in updates.items():
                         setattr(self, "_" + key, value)
                 elif action != "info":
@@ -281,20 +294,26 @@ class BaseServoPlugin:
         self._error = ""
         self._stopped.clear()
 
+    def _check_run_settings(self, args):
+        for key in ("dry_run", "rotate_only"):
+            if key in args and args[key] is not getattr(self, "_" + key):
+                raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
+        if not self._dry_run:
+            _require_live_confirmation(args)
+
     def _start(self, args):
         topic = _input_topic(args)
         with self._lock:
-            for key in ("dry_run", "rotate_only"):
-                if key in args and args[key] is not getattr(self, "_" + key):
-                    raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
             if self._running:
                 if topic != self._input:
                     raise RuntimeError("stop before changing the input topic")
                 if self._paused:
                     raise RuntimeError("base_servo is paused; use resume")
-                return {**self.info(), "state": "ready"}
-            if self._reserved:
+            elif self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
+            self._check_run_settings(args)
+            if self._running:
+                return self.info()
             # A retry can confirm the third zero inside _step before the old
             # output thread reaches its exit check. Never rearm it by starting
             # a new session during that window.
@@ -440,8 +459,9 @@ class BaseServoPlugin:
                 self._stopped.set()
 
     def _check_velocity_stream(self, command):
-        # A pure yaw from Navi's head port can look like a valid chassis turn
-        # even on a renamed topic and in the absence of a descriptor echo.
+        # NaviPlugin._step_head in actucore/plugins/navi/plugin.py sets this
+        # source. On a custom topic a pure yaw otherwise looks like a chassis
+        # turn, even with Navi's standard descriptor echo.
         if command.get("source") == "mcp__actucore__navi_head":
             raise ValueError("Navi head_cmd cannot drive the Panther chassis")
         echo = command.get("control_interface", {})
