@@ -221,6 +221,8 @@ class LocoServoCard(Card):
                         or type(frame.get("obs_stamp_ms")) is not int
                         or frame["obs_stamp_ms"] > frame["stamp_ms"]):
                     raise ValueError("时间戳无效或指令早于启动/恢复")
+                if frame.get("frame", "base_link") != "base_link":
+                    raise ValueError("仅接受 base_link 机身速度")
                 if frame.get("gripper") is not None:
                     raise ValueError("底盘不接收夹爪指令")
                 if "control_interface" in frame:

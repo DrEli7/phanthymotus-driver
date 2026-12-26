@@ -162,7 +162,7 @@ def test_periodic_navi_descriptor_echo_checks_units_and_axis_order(rig):
     {"values": [.501] + [0] * 5}, {"values": [0] * 5 + [-.601]},
     *({"values": [0] * axis + [.01] + [0] * (5 - axis)} for axis in (1, 2, 3, 4)),
     {"seq": -1}, {"seq": False}, {"seq": 0}, {"ttl_ms": 301}, {"ttl_ms": 0},
-    {"priority": None}, {"obs_stamp_ms": None}, {"gripper": .05},
+    {"priority": None}, {"obs_stamp_ms": None}, {"gripper": .05}, {"frame": "map"},
 ])
 def test_reject_before_slew_and_do_not_drive(rig, changes):
     rig.start()
