@@ -22,7 +22,7 @@ agent + VLA 回路。
 ## 卡片
 
 **Sensor**：`odom` `imu` `laser_scan` `battery` `spatial_map`
-**Actuator**：`loco` `controlled_spatial` `switch_mode` `arm` `led` `tts` `sim_scenario`
+**Actuator**：`loco` `loco_servo` `controlled_spatial` `switch_mode` `arm` `led` `tts` `sim_scenario`
 **Resource**：`model`（URDF）`sim_report`（事件、播报记录、ACP 上报 —— 事实，不含判定）
 
 所有传感器都从**同一份世界状态**派生（`sensors.py` 是纯函数），不是各自造随机数 ——
@@ -62,6 +62,38 @@ z —— 那些不是测量值，是把断言打扮成传感器数据，正是�
   每张卡的生命周期动词，会被基类先拦截，而且 agent-core 启动项目时就会自动开跑一趟导览。
 - **`x-completion` / `x-resource` / `x-hooks` 写在 `inputSchema` 里面**。agent-core
   只从那里读；放在工具字典顶层会静默失效，任何日志都不报错。
+
+## 用 Navi 驱动虚拟底盘
+
+`loco_servo` 接收 Navi 连续速度流，适合用仿真地图检查跟随、转向和断流停车。
+只写本地 `LocalBackend`。保留 `loco` 的手动速度控制和 `controlled_spatial` 的航点导航。
+
+1. 先用 `sim_scenario.load` 加载目标场景。默认是北京展厅，也可选 `exhibition_tour`。
+   在画布搜索 Generic Simulator 的 `loco_servo`。随包配置与缺少此项的旧挂载默认注册，
+   `config.yaml` 中的 `plugins.loco_servo.enabled: false` 或纯机械臂 `embodiment.kind: arm`
+   会隐藏该卡。修改文件后重启仿真驱动。
+2. 把目标检测结果和深度图或深度摘要接入 Navi。把 Navi 第一个输出
+   `control/velocity` 单独接到本卡，默认话题为 `/actucore/navi/cmd`。
+   不接头部控制口。仿真包本身不生成视觉检测或深度。使用模拟观测时，让距离随仿真位姿更新。
+   现有 `odom` 是 `data/json` 供读数核对，不能直接接 Navi 的 `state/odom`。
+3. 先保留本卡配置中的「空跑模式」并启动项目。Core 先查询底盘限值，再启动 Navi 和本卡。
+   调用 Navi 的 `rotate_to`，观察 `loco_servo.info` 的 `topic_in`、`dry_run` 和 `last`。
+   收到有效帧会出现 `applied` 或 `clamped`，空跑时 `submitted_to_world` 为假，虚拟底盘静止。
+4. 停止项目，确认手动速度已归零、航点或姿态任务已结束、底盘停稳。关闭本卡的「空跑模式」，
+   保存并启动项目。Core 会在启动前回放同一实例的 `config`。仅修改配置不会自动开始运动。
+   用 Navi 的 `navigate_to` 指定模拟检测到的目标。按顺序核对 `action_id`、
+   `submitted_to_world`、`odom.read` 的位姿与速度、同编号完成回调和最终停稳。
+   卡片只接收 `mcp__actucore__navi` 来源的 `motus.control/1`，只执行前后速度
+   `vx`（m/s）和偏航角速度 `wz`（rad/s）。其余四轴必须为零。
+5. 暂停 Navi 以检查断流。每次仿真积分前检查命令有效期、观测年龄上限 500 ms 和
+   300 ms 看门狗，先到期者生效。显式零速按轴立即撤掉对应目标，底盘实际速度按场景加速度
+   减到零。用 `odom.read.twist` 确认停稳。直接暂停本卡也会停车，恢复后只接收新指令。
+   重新开启空跑会立即撤销伺服。手动移动、`stop_move`、航点或姿态任务、场景重置、
+   碰撞和仿真步进故障都会使原伺服失去控制权，旧帧不能抢回。排除原因并停稳后重新启动项目。
+
+独立运行接收、拒绝与抢占测试用
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_sim_loco_servo.py -q`。
+纯仿真结果不代表硬件反馈、制动或避障性能。
 
 ## 跑一趟导览
 
@@ -124,6 +156,7 @@ geometry.py     Pose、OccupancyGrid
 sensors.py      从世界状态派生传感器读数的纯函数
 card_base.py    卡片基类：生命周期、发布器、权威 info；以及格式→渲染器对照表
 cards_*.py      各卡片
+loco_servo.py   Navi 速度流订阅、校验和仿真控制
 scenario.py     场景定义与发现
 tools/          STCM 地图导入、事实流录制
 acp.py          /api/acp/complete 回调

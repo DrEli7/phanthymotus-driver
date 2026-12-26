@@ -1,0 +1,335 @@
+"""Navi velocity intake through the simulator's public cards and real LocalBackend."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from common.control import parse_descriptor
+from common.vendor_runtime import DriverBundle
+from simulator.generic import loco_servo
+from simulator.generic.cards_motion import LocoCard, SwitchModeCard
+from simulator.generic.clock import FakeClock
+from simulator.generic.geometry import Pose
+from simulator.generic.plugins import build_plugins, build_world
+from simulator.generic.world import VirtualWorld
+
+TOPIC = "/actucore/navi/cmd"
+START = {"input_topic": TOPIC, "instance_id": "base-card"}
+ZERO = (0.0,) * 6
+
+
+class Rig:
+    def __init__(self, monkeypatch):
+        self.clock = FakeClock(10.)
+        self.world = build_world({}, clock=self.clock)
+        self.card = loco_servo.LocoServoCard(self.world, {}, "sim", Mock())
+        self.bundle = DriverBundle([self.card, LocoCard(self.world, {}, "sim"),
+                                    SwitchModeCard(self.world, {}, "sim")])
+        monkeypatch.setattr(loco_servo, "_wall_ms", self.wall)
+        monkeypatch.setattr(self.card, "_subscribe", self.subscribe)
+
+    def wall(self):
+        return 1_780_000_000_000 + round(self.clock.now() * 1000)
+
+    def subscribe(self, topic):
+        self.card._node = Mock()
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("loco_servo", {"action": action, **args})
+
+    def start(self, *, live=True):
+        if live:
+            assert self.call("config", dry_run=False, instance_id="base-card")["state"] == "configured"
+        reply = self.call("start", **START)
+        assert reply["state"] == "running" and reply["dry_run"] == (not live), reply
+        assert reply["topic_in"][0]["topic"] == TOPIC
+        self.clock.advance(.005)
+
+    def send(self, seq=1, vx=.3, wz=.45, *, node=None, **changes):
+        frame = {"schema": "motus.control/1", "source": "mcp__actucore__navi",
+                 "mode": "twist", "seq": seq, "priority": 50, "dof": 6,
+                 "values": [vx, 0., 0., 0., 0., wz],
+                 "stamp_ms": self.wall(), "obs_stamp_ms": self.wall(), "ttl_ms": 200}
+        frame.update(changes)
+        self.card._receive(node or self.card._node, SimpleNamespace(data=json.dumps(frame)))
+
+    def advance(self, steps=1):
+        for _ in range(steps):
+            self.clock.advance(.05)
+            self.world.step(.05)
+        return self.world.snapshot()
+
+    def commands(self):
+        return [e for e in self.world.events() if e["event"] == "servo_velocity"]
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    return Rig(monkeypatch)
+
+
+def test_default_discovery_and_config_scope(monkeypatch):
+    monkeypatch.setattr(VirtualWorld, "start", lambda self: None)
+    for cfg, present in (({}, True), ({"plugins": {"loco_servo": {"enabled": False}}}, False),
+                         ({"embodiment": {"kind": "arm"}}, False)):
+        bundle = DriverBundle(build_plugins(cfg, "sim"))
+        assert ("loco_servo" in {t["name"] for t in bundle.get_all_tools()}) == present
+        if present:
+            tool = next(t for t in bundle.get_all_tools() if t["name"] == "loco_servo")
+            assert tool["topic_in"][0]["format"] == "control/velocity"
+            assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+            schema = tool["inputSchema"]
+            assert set(schema["x-action-params"]) == {"pause", "info"}
+            assert schema["x-resource"] == ["base"]
+            assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
+            assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
+            assert bundle.dispatch("loco_servo", {"action": "start", **START})["state"] == "error"
+
+
+def test_loaded_world_controls_negotiation(rig):
+    rig.bundle.start_all()
+    info = rig.call("info")
+    assert info["dry_run"] and info["state"] == "idle" and not info["topic_in"]
+    assert "dry_run" not in info["control_interface"]  # Core negotiates before config replay
+    rig.world.reset({"motion": {"max_lin": .25, "max_ang": .4, "radius": .36,
+                                "accel": .12, "ang_accel": .54}})
+    interface = rig.call("info")["control_interface"]
+    parsed = parse_descriptor(interface)
+    assert parsed.joint_names == ("vx", "vy", "vz", "wx", "wy", "wz")
+    assert parsed.units == {"linear": "m/s", "angular": "rad/s", "time": "s"}
+    assert parsed.upper == (.25, 0, 0, 0, 0, .4)
+    assert parsed.lower == (-.25, 0, 0, 0, 0, -.4)
+    assert parsed.max_delta_per_step[0] == pytest.approx(.012)
+    assert parsed.max_delta_per_step[5] == pytest.approx(.054)
+    assert parsed.zero_immediate and parsed.frame == "base_link"
+    assert interface["footprint"]["half_width"] == interface["footprint"]["half_length"] == .36
+
+
+@pytest.mark.parametrize("wire", [
+    {}, {"input_topics": "bad"}, {"input_topic": " "}, {"input_topic": 1},
+    {"input_topic": TOPIC, "input_topics": [TOPIC, "/another"]},
+    {"input_topic": TOPIC, "input_topics": ["/another"]},
+    {"input_topics": [TOPIC, TOPIC]},
+])
+def test_one_unambiguous_input_only(rig, wire):
+    assert rig.call("start", **wire)["state"] == "error"
+    assert not rig.call("info")["topic_in"] and not rig.commands()
+
+
+def test_dry_run_never_arms_from_a_frame_or_config_replay(rig):
+    assert rig.call("config", dry_run="false")["state"] == "error"
+    rig.call("config", dry_run=False, instance_id="other")
+    rig.start(live=False)
+    rig.call("config", dry_run=False, instance_id="base-card")
+    rig.send()
+    assert rig.call("info")["last"]["verdict"] == "clamped"
+    assert rig.call("info")["last"]["submitted_to_world"] is False
+    assert rig.advance(3)["lin"] == 0 and not rig.commands()
+    rig.call("stop")
+    rig.start(live=False)
+    rig.send()
+    assert not rig.commands()
+
+
+def test_start_does_not_override_safety_without_instance_config(rig):
+    assert rig.call("start", **START, dry_run=False)["state"] == "error"
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("start", **START, dry_run=True)["dry_run"] is True
+    rig.advance()
+    rig.send()
+    assert not rig.commands()
+
+
+def test_periodic_navi_descriptor_echo_checks_units_and_axis_order(rig):
+    interface = rig.call("info")["control_interface"]
+    rig.start()
+    rig.send(control_interface=interface)
+    assert rig.call("info")["last"]["submitted_to_world"] is True
+    rig.send(seq=2, control_interface=dict(interface, units={"angular": "deg/s"}))
+    rig.send(seq=3, control_interface=dict(interface, joint_names=list(reversed(interface["joint_names"]))))
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert len(rig.commands()) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"source": "mcp__actucore__navi_head"}, {"mode": "joint_position"}, {"dof": 3},
+    {"schema": "motion"}, {"values": [1, 2, 3]}, {"values": [True] + [0] * 5},
+    {"values": [float("nan")] + [0] * 5}, {"values": [0] * 5 + [float("inf")]},
+    {"values": [.501] + [0] * 5}, {"values": [0] * 5 + [-.601]},
+    *({"values": [0] * axis + [.01] + [0] * (5 - axis)} for axis in (1, 2, 3, 4)),
+    {"seq": -1}, {"seq": False}, {"seq": 0}, {"ttl_ms": 301}, {"ttl_ms": 0},
+    {"priority": None}, {"obs_stamp_ms": None}, {"gripper": .05},
+])
+def test_reject_before_slew_and_do_not_drive(rig, changes):
+    rig.start()
+    rig.send(**changes)
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert not rig.commands()
+    assert rig.advance(2)["odometer"] == 0
+
+
+def test_replay_and_freshness_boundaries_and_malformed_json_brake(rig):
+    rig.start()
+    rig.send()
+    rig.advance(4)
+    now = rig.wall()
+    rig.send(seq=2, stamp_ms=now - 200, obs_stamp_ms=now - 200)
+    rig.send(seq=2, obs_stamp_ms=now - 500)
+    rig.send(seq=2, stamp_ms=now + 1)
+    rig.send(seq=2, obs_stamp_ms=now + 1)
+    rig.send(seq=1)
+    assert len(rig.commands()) == 1
+    rig.send(seq=2)
+    rig.card._receive(rig.card._node, SimpleNamespace(data="not JSON"))
+    assert rig.call("info")["last"]["verdict"] == "rejected"
+    assert rig.advance(4)["lin"] == 0
+    assert len(rig.commands()) == 2
+
+
+def test_slew_from_rest_axis_zero_full_zero_and_odometry(rig):
+    rig.start()
+    for seq in range(1, 6):
+        rig.send(seq=seq)
+        snapshot = rig.advance(2)
+    assert rig.commands()[0]["lin"] == pytest.approx(.04)
+    assert rig.commands()[0]["ang"] == pytest.approx(.12)
+    assert snapshot["pose"]["x"] > 0 and snapshot["pose"]["yaw"] > 0
+    rig.send(seq=6, vx=0.)
+    assert rig.commands()[-1]["lin"] == 0 and rig.commands()[-1]["ang"] > 0
+    rig.send(seq=7, wz=0.)
+    assert rig.commands()[-1]["ang"] == 0 and rig.commands()[-1]["lin"] > 0
+    rig.send(seq=8, vx=0., wz=0.)
+    assert rig.call("info")["last"]["values"] == ZERO
+    snapshot = rig.advance(14)
+    assert snapshot["lin"] == snapshot["ang"] == 0 and snapshot["odometer"] > 0
+
+
+@pytest.mark.parametrize("age, ttl", [(400, 200), (0, 100)])
+def test_world_expires_without_ros_timer_and_restart_from_rest(rig, age, ttl):
+    rig.start()
+    rig.send()
+    rig.advance()
+    rig.send(seq=2, obs_stamp_ms=rig.wall() - age, ttl_ms=ttl)
+    rig.clock.advance(.101)
+    rig.world.step(.05)
+    assert rig.world.events()[-1]["event"] == "servo_stop"
+    assert rig.advance(2)["lin"] == 0
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2
+    rig.send(seq=3)
+    assert rig.commands()[-1]["lin"] == pytest.approx(.04)
+
+
+def test_pause_resume_and_late_callback_after_stop(rig):
+    rig.start()
+    rig.send()
+    old_node = rig.card._node
+    stamp = rig.wall()
+    assert rig.call("pause")["state"] == "paused"
+    rig.send(seq=2)
+    assert rig.advance(10)["lin"] == 0
+    rig.call("resume")
+    rig.send(seq=2, stamp_ms=stamp, obs_stamp_ms=stamp)
+    rig.advance()
+    rig.send(seq=1)
+    assert len(rig.commands()) == 1
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2
+    rig.call("stop")
+    old_node.destroy_node.assert_called_once()
+    rig.start()
+    rig.send(node=old_node)
+    assert len(rig.commands()) == 2
+    rig.send()
+    assert len(rig.commands()) == 3
+    rig.call("config", dry_run=True)
+    rig.send(seq=2)
+    assert rig.advance(6)["lin"] == 0 and len(rig.commands()) == 3
+
+
+def test_navigation_keeps_its_action_id_and_cannot_be_preempted(rig):
+    job = rig.world.submit_job("navigate_to", Pose(1., 0., 0.))
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("start", **START)["state"] == "error"
+    rig.start(live=False)
+    rig.send()
+    rig.call("stop")
+    current = rig.advance(3)["job"]
+    assert current["action_id"] == job.id and current["status"] == "running"
+    assert not rig.commands()
+
+
+@pytest.mark.parametrize("override", ["manual", "stop", "navigate", "damp", "reset"])
+def test_preemption_latches_and_old_stop_never_overwrites_new_owner(rig, override):
+    rig.start()
+    rig.send()
+    if override == "manual":
+        rig.world.set_velocity(-.20, 0.)
+    elif override == "stop":
+        rig.bundle.dispatch("loco", {"action": "stop_move"})
+    elif override == "navigate":
+        job = rig.world.submit_job("navigate_to", Pose(1., 0., 0.))
+    elif override == "damp":
+        rig.bundle.dispatch("switch_mode", {"action": "damp"})
+    else:
+        rig.world.reset({"motion": {"max_lin": .25}})
+    assert rig.call("resume")["state"] == "error"
+    before = rig.commands()
+    rig.send(seq=2)
+    rig.call("stop")
+    status = rig.advance(8)
+    assert rig.commands() == before
+    if override == "manual":
+        assert status["lin"] < 0
+    elif override == "navigate":
+        assert status["job"]["action_id"] == job.id and status["lin"] > 0
+    else:
+        assert status["lin"] == 0
+    if override == "damp":
+        rig.call("config", dry_run=False, instance_id="base-card")
+        assert rig.call("start", **START)["state"] == "error"
+
+
+def test_start_failure_releases_control_and_world_failure_latches(rig, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.card, "_subscribe", Mock(side_effect=ValueError("invalid topic")))
+        rig.call("config", dry_run=False, instance_id="base-card")
+        assert rig.call("start", **START)["state"] == "error"
+    rig.start()
+    rig.send()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.world._backend, "apply", Mock(side_effect=RuntimeError("failure")))
+        with pytest.raises(RuntimeError, match="failure"):
+            rig.advance()
+    rig.send(seq=2)
+    assert rig.call("info")["state"] == "error"
+    assert rig.advance(4)["lin"] == 0 and len(rig.commands()) == 1
+
+
+def test_collision_latches_both_axes_and_clears_old_docking_exemption(rig, monkeypatch):
+    backend = rig.world._backend
+    backend.set_clearance_exempt([(0., 0.)])
+    blocked = Mock(return_value=True)
+    monkeypatch.setattr(backend.state()["grid"], "swept_blocked", blocked)
+    rig.start()
+    rig.send()
+    assert rig.advance()["contact"] == "base"
+    assert blocked.call_args.args[-1] == rig.world.servo_limits()["radius"]
+    assert "碰撞" in rig.call("info")["message"]
+    rig.send(seq=2)
+    status = rig.advance(10)
+    assert status["lin"] == status["ang"] == 0 and len(rig.commands()) == 1
+
+
+def test_cannot_start_on_occupied_or_moving_base(rig):
+    rig.world.set_velocity(.20, 0.)
+    for _ in range(2):
+        rig.call("config", dry_run=False, instance_id="base-card")
+        assert rig.call("start", **START)["state"] == "error"
+        rig.advance(5)
+        rig.world.set_velocity(0., 0.)
+    assert not rig.commands()
