@@ -45,6 +45,10 @@ class BaseServoTests(unittest.TestCase):
 
     def send(self, **changes):
         self.seq += 1
+        if 'stamp_ms' not in changes:
+            # Simulate a new controller tick after the lifecycle millisecond.
+            # Same-ms and stale cases provide their exact wire stamps.
+            time.sleep(.002)
         now = int(time.time()*1000)
         message = {'schema': 'motus.control/1', 'mode': 'twist', 'dof': 6,
                    'source': 'test_navi', 'seq': self.seq, 'stamp_ms': now,
@@ -56,6 +60,106 @@ class BaseServoTests(unittest.TestCase):
     def nonzero(self):
         return [p for p in self.ros.published if p[0] == '/cmd_vel'
                 and any(abs(v)>1e-9 for d in p[2].values() for v in d.values())]
+
+    def stable_wall_clock(self):
+        # Simulate a synchronized publisher and receiver throughout the burst.
+        # The lifecycle test below separately exercises a backwards clock step.
+        epoch = time.time() - time.monotonic()
+        wall = patch.object(time, 'time', lambda: epoch + time.monotonic())
+        wall.start()
+        self.addCleanup(wall.stop)
+
+    def test_navi_head_yaw_never_reaches_the_base_even_without_descriptor_echo(self):
+        self.stable_wall_clock()
+        from head_servo import build_descriptor as head_descriptor
+        desc = self.start()['control_interface']
+        yaw = [0.,0.,0.,0.,0.,.1]
+        minimal = {k:desc[k] for k in ('control_interface', 'mode', 'dof', 'joint_names')}
+        for echo in ({}, {'control_interface':minimal}, {'control_interface':head_descriptor()}):
+            last = self.servo._last
+            self.send(source='mcp__actucore__navi_head', values=yaw, **echo)
+            self.assertTrue(wait_until(lambda:self.servo._last is not last))
+            self.assertEqual(self.servo._last['verdict'], 'rejected')
+            self.assertIn('head', self.servo._last['reason'])
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+        for i, source in enumerate(('mcp__actucore__navi', 'other_base_policy'), 1):
+            self.send(source=source, values=yaw, control_interface=desc)
+            self.assertTrue(wait_until(lambda:len(self.nonzero()) == i),
+                            (source, self.servo._last, self.servo._error, self.ros.published))
+            self.assertEqual(self.nonzero()[-1][2]['angular']['z'], .1)
+
+    def test_top_and_echo_twist_metadata_must_agree(self):
+        self.stable_wall_clock()
+        desc = self.start()['control_interface']
+        self.assertEqual(desc['units'], {'linear':'m/s', 'angular':'rad/s', 'time':'s'})
+        self.assertEqual(desc['groups'], [{'name':'base','offset':0,'count':6,'resource':'base'}])
+        for conflict in ({'frame_id':'map'}, {'frame':'head_link'}, {'mode':'joint_position'}, {'dof':7},
+                         {'units':{'angular':'deg/s'}}, {'units':{'linear':'cm/s'}},
+                         {'units':{'time':'ms'}}, {'units':'m/s'},
+                         {'groups':[{'name':'head','offset':0,'count':6}]},
+                         {'joint_names':list(reversed(desc['joint_names']))}):
+            for envelope in (conflict, {'control_interface': conflict}):
+                with self.subTest(envelope=envelope):
+                    last = self.servo._last
+                    self.send(**envelope)
+                    self.assertTrue(wait_until(lambda:self.servo._last is not last))
+                    self.assertEqual(self.servo._last['verdict'], 'rejected')
+                    self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send(frame_id='base_link', units=desc['units'], control_interface=desc)
+        self.assertTrue(wait_until(self.nonzero), (self.servo._last, self.servo._error))
+
+    def test_config_start_and_same_millisecond_replay_at_each_lifecycle_boundary(self):
+        import test_main
+        http = test_main.McpTests()
+        now = [int(time.time()*1000)]
+        def rpc(action, **args):
+            status, response = http.request(http.rpc('base_servo', {'action':action, **args}))
+            self.assertEqual(status, 200)
+            self.assertFalse(response['result'].get('isError', False), response)
+            return json.loads(response['result']['content'][0]['text'])
+        def frame(seq, verdict, motions):
+            last = self.servo._last
+            self.send(seq=seq, stamp_ms=now[0], obs_stamp_ms=now[0])
+            self.assertTrue(wait_until(lambda:self.servo._last is not last))
+            self.assertEqual(self.servo._last['verdict'], verdict, self.servo._last)
+            self.assertEqual(len(self.nonzero()), motions)
+
+        wire = {'input_topic':'/actucore/navi/cmd'}
+        with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}), \
+                patch.object(test_main.main,'_bundle',self.bundle), \
+                patch.object(time,'time',side_effect=lambda:(now[0]+.25)/1000):
+            rpc('config', dry_run=True, speed_preset='medium')
+            started = rpc('start', **wire)
+            self.assertTrue(started['dry_run'])
+            self.assertEqual(started['speed_preset'], 'medium')
+            frame(9, 'rejected', 0)
+            now[0] -= 1517
+            frame(10, 'rejected', 0)
+            self.assertIn('predates', self.servo._last['reason'])
+            now[0] += 1517
+            now[0] += 2
+            frame(10, 'clamped', 0)
+            self.assertEqual(self.servo._dry_run_applied, 1)
+            self.assertEqual(rpc('config', dry_run=False, speed_preset='low')['state'], 'paused')
+            self.assertEqual(rpc('start', **wire)['stream_state'], 'paused')
+            rpc('resume')
+            frame(11, 'rejected', 0)
+            now[0] += 2
+            frame(9, 'dropped', 0)
+            frame(11, 'clamped', 1)
+            self.assertAlmostEqual(self.servo._sink.descriptor.upper[0], .24)
+            rpc('pause')
+            rpc('resume')
+            frame(12, 'rejected', 1)
+            now[0] += 2
+            frame(10, 'dropped', 1)
+            frame(12, 'clamped', 2)
+            rpc('stop')
+            rpc('start', **wire)
+            frame(13, 'rejected', 2)
+            now[0] += 2
+            frame(1, 'clamped', 3)
+            rpc('stop')
 
     def test_packaged_and_missing_dry_run_are_safe_with_explicit_live_opt_in(self):
         import yaml
@@ -99,6 +203,98 @@ class BaseServoTests(unittest.TestCase):
         self.send()
         self.assertTrue(wait_until(lambda: self.servo._dry_run_applied == 1))
         self.assertFalse(self.ros.sent_services or self.ros.published)
+
+    def test_bad_repeat_start_preserves_live_subscription_and_lease(self):
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        old, lease = self.servo._subscription, self.servo._lease
+        for args in ({'input_topic':'/actucore/navi/cmd', 'speed_preset':'bogus'},
+                     {'input_topic':'/other'}):
+            reply = self.call('base_servo', 'start', **args)
+            self.assertEqual(reply['state'], 'error')
+            self.assertIs(self.servo._subscription, old)
+            self.assertIs(self.servo._lease, lease)
+            self.assertEqual(self.servo.info()['input'], '/actucore/navi/cmd')
+        self.send()
+        self.assertTrue(wait_until(lambda: len(self.nonzero()) == 2))
+
+    def test_repeat_start_releases_driver_lock_during_failed_zero_recovery(self):
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        entered, release = threading.Event(), threading.Event()
+        original_pause = self.bundle.pause
+        def slow_pause(*a, **kw):
+            entered.set()
+            release.wait(2)
+            return original_pause(*a, **kw)
+        result = []
+        with patch.object(self.bundle, 'pause', side_effect=slow_pause), \
+                patch.object(self.ros, 'publish', side_effect=ConnectionError('failed zero')):
+            worker = threading.Thread(target=lambda: result.append(self.start(dry_run=True)))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                acquired = self.bundle.tracker.lock.acquire(timeout=.25)
+                if acquired:
+                    self.bundle.tracker.lock.release()
+                self.assertTrue(acquired)
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result[0]['state'], 'error')
+        self.assertTrue(self.bundle.state.motion_send_uncertain)
+        self.assertTrue(self.servo._paused)
+        self.assertFalse(self.servo._dry_run)
+        self.assertEqual(len(self.nonzero()), 1)
+
+    def test_acquire_base_lease_rechecks_epoch_and_ready_route_without_preparation(self):
+        args = dict(linear_limit=.24, angular_limit=.3, validate=lambda:None)
+        with patch.object(self.bundle, 'start_motion') as prepare:
+            with self.assertRaises(InterruptedError):
+                self.bundle.acquire_base_lease(request_epoch=self.bundle._stop_epoch-1, **args)
+            self.bundle._upper_route_key = None
+            with self.assertRaisesRegex(RuntimeError, 'upper velocity route'):
+                self.bundle.acquire_base_lease(request_epoch=self.bundle._stop_epoch, **args)
+            prepare.assert_not_called()
+            self.assertFalse(self.ros.sent_services or self.ros.published)
+            self.assertNotIn('base', self.bundle.tracker._active)
+
+    def test_measured_speed_above_active_low_preset_stops_even_below_vendor_cap(self):
+        self.odometry.stop()
+        def odom(vx):
+            n = time.time_ns()
+            self.bundle.sensors._on_odom({'child_frame_id':'base_link',
+                'header':{'stamp':{'secs':n//10**9, 'nsecs':n%10**9}},
+                'twist':{'twist':{'linear':{'x':vx,'y':0.},'angular':{'z':0.}}}})
+        odom(0.)
+        self.assertEqual(self.start()['state'], 'ready')
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        with self.servo._lock:
+            odom(.6)
+            self.send()
+        self.assertTrue(wait_until(lambda:self.servo._paused))
+        self.assertIn('vx=0.6', self.servo._error)
+        self.assertIn('linear_limit=0.24', self.servo._error)
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertTrue(wait_until(lambda:any(
+            p[0]=='/cmd_vel' and p[2]['linear']['x']==0. for p in self.ros.published[2:])))
+
+    def test_stale_zero_does_not_hide_a_new_command_or_consume_sequence(self):
+        self.start()
+        with self.servo._lock:
+            self.send(seq=100, stamp_ms=1, values=[0.]*6)
+            self.send(seq=1)
+        self.assertTrue(wait_until(self.nonzero))
+        with self.servo._lock:
+            self.send(seq=2, values=[0.]*6)
+            self.send(seq=3)
+        self.assertTrue(wait_until(lambda:self.servo._applied == 2))
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
 
     def test_first_and_resumed_commands_rebase_and_stop_survives_newer_rejected_frame(self):
         self.start()
@@ -332,19 +528,23 @@ class BaseServoTests(unittest.TestCase):
             self.assertFalse(self.ros.published or self.ros.sent_services)
 
     def test_idle_zero_never_acquires_base_and_active_zeros_are_immediate(self):
+        self.stable_wall_clock()
+        def applied(count):
+            self.assertTrue(wait_until(lambda: self.servo._applied == count),
+                            (count, self.servo._applied, self.servo._last, self.servo._error))
         self.start()
         self.send(values=[0.]*6)
         self.assertTrue(wait_until(lambda:self.servo._last is not None))
         self.assertFalse(self.ros.published or self.ros.sent_services)
         for i in range(1,5):
             self.send(values=[i*.05,0,0,0,0,.25])
-            self.assertTrue(wait_until(lambda:self.servo._applied == i))
+            applied(i)
         self.send(values=[0.,0.,0.,0.,0.,.25])
-        self.assertTrue(wait_until(lambda:self.servo._applied == 5))
+        applied(5)
         self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
         self.assertAlmostEqual(self.ros.published[-1][2]['angular']['z'], .25)
         self.send(values=[0.]*6)
-        self.assertTrue(wait_until(lambda:self.servo._applied == 6))
+        applied(6)
         self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
 
     def test_rejected_raw_limits_future_and_priority_do_not_refresh_motion(self):
@@ -362,6 +562,7 @@ class BaseServoTests(unittest.TestCase):
 
     def test_missing_observation_time_is_not_replaced_with_command_time(self):
         self.start()
+        time.sleep(.002)  # isolate missing observation from the start-ms guard
         command = {'schema': 'motus.control/1', 'mode': 'twist', 'dof': 6,
                    'source': 'test_navi', 'seq': 1, 'stamp_ms': int(time.time()*1000),
                    'ttl_ms': 200, 'priority': 50, 'values': [.1, 0., 0., 0., 0., .1]}
@@ -610,11 +811,11 @@ class BaseServoTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
 
     def test_slow_preparation_never_executes_expired_target(self):
-        original=self.servo._reserve
+        original=self.bundle.acquire_base_lease
         def delayed(*args,**kwargs):
             time.sleep(.35)
             return original(*args,**kwargs)
-        with patch.object(self.servo,'_reserve',side_effect=delayed):
+        with patch.object(self.bundle,'acquire_base_lease',side_effect=delayed):
             self.start();self.send()
             self.assertTrue(wait_until(lambda:self.servo._last is not None))
         self.assertFalse(self.nonzero())
@@ -692,19 +893,13 @@ class BaseServoTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
         self.assertEqual(self.start(dry_run=True)['state'], 'ready')
-        # New servo sessions cannot initiate enable. Inject an already pending
-        # legacy transition to exercise the original late-response race.
-        with self.bundle.tracker.lock:
-            token = self.bundle._new_transition('prepare_motion')
-            token['tool'] = 'base_servo'
+        # The servo never starts an enable. Exercise a real, independent
+        # control resume racing the global stop while the servo is attached.
         def pending_enable():
             try:
-                self.bundle.confirm_control(token, '/enable_control', 'std_srvs/SetBool',
-                                            {'data': True}, 'success', 'control_enabled', True)
+                self.bundle.resume()
             except InterruptedError:
                 pass
-            finally:
-                self.bundle._end_control(token)
         entered, release=threading.Event(),threading.Event()
         original=self.ros.wait_service
         def delayed(pending,timeout,cancelled=None):
@@ -720,7 +915,9 @@ class BaseServoTests(unittest.TestCase):
             worker.start()
             self.assertTrue(entered.wait(1))
             try:
-                result=self.call('base_servo','pause')
+                self.assertEqual(self.call('base_servo','pause')['state'], 'paused')
+                self.assertTrue(self.bundle.state.remote_resume_unresolved)
+                result=self.bundle.pause('stop_while_enable_pending')
                 self.assertEqual(result['state'],'error')
                 self.assertTrue(self.bundle.state.remote_resume_unresolved)
             finally:

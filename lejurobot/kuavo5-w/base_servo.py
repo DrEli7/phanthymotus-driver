@@ -119,7 +119,7 @@ def build_descriptor(footprint=None, *, linear_limit=LINEAR_LIMIT, angular_limit
                        'upper': [linear_limit, linear_limit, 0., 0., 0., angular_limit],
                        'max_delta_per_step': [.05, .05, 1e-6, 1e-6, 1e-6, .1],
                        'zero_immediate': True},
-            'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'unit': 'm/s', 'resource': 'base'}],
+            'groups': [{'name': 'base', 'offset': 0, 'count': 6, 'resource': 'base'}],
             'rate': {'expected_hz': 10., 'max_hz': 20., 'watchdog_ms': WATCHDOG_MS,
                      'max_command_ttl_ms': WATCHDOG_MS, 'max_obs_age_ms': MAX_OBS_AGE_MS},
             'force_torque': None}
@@ -145,9 +145,11 @@ class BaseServo:
         self._thread = None
         self._closed = threading.Event()
         self._latest = None
+        self._pending_zero = None
         self._paused = True
         self._topic = ''
         self._sink = None
+        self._rearm = None
         self._lease = None
         self._error = None
         self._last = None
@@ -164,7 +166,8 @@ class BaseServo:
         )
         tool = {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
                 'description': (f'≤{LINEAR_LIMIT:g} m/s、{ANGULAR_LIMIT:g} rad/s；断流300ms发零速。'
-                                'ActuCore navi速度流经上位机MPC执行，保持BaseArm；支持速度档位与dry_run空跑，与其他底盘动作互斥。'),
+                                'ActuCore Navi 底盘速度流，随包默认空跑，与其他底盘动作互斥。'
+                                '实控要求 BaseArm 和上位机速度桥已就绪。通道失效须先由现场确认恢复，本卡不使能或解除急停。'),
                 'topic_in': [{'format': 'control/velocity', 'desc': '6维机身速度[vx,vy,vz,wx,wy,wz]；m/s、rad/s'}],
                 'inputSchema': {'type': 'object', 'required': ['action'],
                     'properties': {'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'config', 'info']},
@@ -209,12 +212,14 @@ class BaseServo:
             dry_run=self._dry_run,
         )
 
-    def _configure(self, args, topic=None):
+    def _configure(self, args, topic=None, expected_subscription=None):
         """A live change must fence queued/in-flight frames and confirm the hold."""
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError('driver is shutting down')
             subscription = self._subscription
+            if expected_subscription is not None and subscription is not expected_subscription:
+                raise RuntimeError('base servo changed while configuring; check info')
             if subscription is not None and topic is not None and topic != self._topic:
                 raise RuntimeError('stop before changing input_topic')
             preset, linear, angular = _validated_speed_preset(
@@ -224,9 +229,8 @@ class BaseServo:
             if (preset, dry_run) == (self._speed_preset, self._dry_run):
                 return
         if subscription is not None:
-            # Reuse the cancellation path for pending enable calls and failed
-            # zero sends. Do not discard the old lease before trying to stop.
-            self.preempt()
+            # Failed zero sends may invoke the bundle's blocking safety stop.
+            self.preempt(expected_subscription=subscription)
         with self._lock:
             if self._subscription is not subscription or not self._paused:
                 raise RuntimeError('base servo changed while configuring; check info')
@@ -262,16 +266,25 @@ class BaseServo:
         status = self._lifecycle_reply()
         return {**status, 'state': 'ready', 'stream_state': status['state']}
 
-    def _start_locked(self, args, topic):
-        if self._subscription is not None:
+    def _start(self, args, topic):
+        with self._lock:
+            subscription = self._subscription
+            if subscription is None:
+                return self._open_locked(args, topic)
             if self._thread is None or not self._thread.is_alive():
                 raise RuntimeError('base servo worker stopped; stop before restarting')
-            self._configure(args, topic)
+        # Do not hold tracker.lock while preempting an existing stream.
+        self._configure(args, topic, expected_subscription=subscription)
+        with self._lock:
+            if self._subscription is not subscription:
+                raise RuntimeError('base servo changed while starting; check info')
             return self._start_reply()
 
+    def _open_locked(self, args, topic):
         # A rejected start is not a config action. Do not persist an attempted
         # dry_run=False, even when setup fails after validating the settings.
         previous = self._speed_preset, self._linear_limit, self._angular_limit, self._dry_run
+        created = None
         try:
             self._configure(args, topic)
             b = self.bundle
@@ -296,19 +309,26 @@ class BaseServo:
                 self._thread = worker
             self._subscription_generation += 1
             generation = self._subscription_generation
-            self._subscription = self.node.create_subscription(
+            created = self.node.create_subscription(
                 String, topic, lambda msg: self._receive(msg, generation), INPUT_DEPTH)
+            if created is None:
+                raise RuntimeError('base servo subscription creation failed')
+            self._subscription = created
             self._topic, self._paused, self._sink = topic, defer, sink
+            self._rearm = None
             self._epoch = b._stop_epoch
             reply = self._start_reply()
             if defer:
                 reply['message'] = 'Input connected and paused; resume after the current base operation finishes.'
+            # Integer wire stamps cannot distinguish the two sides of a start
+            # within one millisecond. Never accept a queued pre-start target.
+            sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
             return reply
         except Exception:
             self._speed_preset, self._linear_limit, self._angular_limit, self._dry_run = previous
             self.mark_paused()
-            if self._subscription is not None:
-                self.node.destroy_subscription(self._subscription)
+            if created is not None and self._subscription is created:
+                self.node.destroy_subscription(created)
                 self._subscription = None
             self._topic = ''
             raise
@@ -321,8 +341,7 @@ class BaseServo:
                 self._configure(args)
                 return self.info()
             if action == 'start':
-                with self._lock:
-                    return self._start_locked(args, _control_topic(args))
+                return self._start(args, _control_topic(args))
             if action in ('pause', 'stop'):
                 self.preempt()
                 if action == 'stop':
@@ -357,9 +376,14 @@ class BaseServo:
                         raise RuntimeError('base is busy; stop the current action first')
                     if not self._dry_run and not joining_start:
                         self._require_ready()
-                    self._sink = self._new_sink()
+                    # Keep source, priority and sequence across a pause or live
+                    # config. Only stop + start opens a new sequence space.
+                    # The worker applies this after any old submit has returned.
+                    descriptor = self._descriptor()
+                    self._rearm = (int(time.time() * 1000) + 1, descriptor)
                     self._lease = None
                     self._latest = None
+                    self._pending_zero = None
                     self._paused, self._error = False, None
                     self._epoch = self.bundle._stop_epoch
                     return self.info()
@@ -383,19 +407,41 @@ class BaseServo:
         with self._lock:
             if (not self._paused and self._subscription is not None and session == self._session
                     and (generation is None or generation == self._subscription_generation)):
-                # A stop wins the cycle. Otherwise keep only the newest frame.
-                # A rejection must never fall back to earlier motion.
-                if self._latest is None or self._latest[0].get('values') != [0.] * 6:
-                    self._latest = command, received_ms
+                self._latest = command, received_ms
+                if self._pending_zero is None and command.get('values') == [0.] * 6:
+                    self._pending_zero = self._latest
 
     @staticmethod
     def _raw_error(command, received_ms, descriptor):
-        # Core omits frame on normal twists but may echo control_interface.
+        # Navi's independent head stream can be a pure yaw twist with no
+        # descriptor echo. A valid chassis turn may come from other policies.
+        if command.get('source') == 'mcp__actucore__navi_head':
+            return 'Navi head commands cannot control the base'
         echo = command.get('control_interface', {})
-        if (not isinstance(echo, dict) or any(
-                spec.get(key, descriptor.frame) != descriptor.frame
-                for spec in (command, echo) for key in ('frame', 'frame_id'))):
-            return 'expected base_link frame'
+        if not isinstance(echo, dict) or echo.get('control_interface', 'motus.control/1') != 'motus.control/1':
+            return 'expected motus.control/1 control_interface'
+        for spec in (command, echo):
+            if any(spec.get(key, descriptor.frame) != descriptor.frame for key in ('frame', 'frame_id')):
+                return 'expected base_link frame'
+            if spec.get('mode', descriptor.mode) != descriptor.mode:
+                return 'expected twist mode'
+            dof = spec.get('dof', descriptor.dof)
+            if type(dof) is not int or dof != descriptor.dof:
+                return 'expected dof=6'
+            if 'joint_names' in spec and spec['joint_names'] != list(descriptor.joint_names):
+                return 'unexpected twist axis order'
+            units = spec.get('units', {})
+            if not isinstance(units, dict) or any(
+                    key not in descriptor.units or value != descriptor.units[key]
+                    for key, value in units.items()):
+                return 'expected linear m/s, angular rad/s, time s'
+            if 'groups' in spec:
+                groups = spec['groups']
+                if (not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict)
+                        or groups[0].get('name') != 'base' or groups[0].get('resource', 'base') != 'base'
+                        or groups[0].get('offset') != 0 or groups[0].get('count') != descriptor.dof
+                        or groups[0].get('mode', 'twist') != 'twist' or groups[0].get('unit')):
+                    return 'expected one mixed-unit base twist group'
         for key in ('stamp_ms', 'obs_stamp_ms'):
             value = command.get(key)
             if type(value) in (int, float) and value > received_ms:
@@ -436,9 +482,9 @@ class BaseServo:
                         continue
                     session = self._session
                     if self._epoch != self.bundle._stop_epoch:
-                        self.preempt()
-                        continue
+                        raise InterruptedError('base servo superseded by stop')
                     pending, self._latest = self._latest, None
+                    stop, self._pending_zero = self._pending_zero, None
                     if not self._dry_run and self._lease is None:
                         startup = self.bundle.spatial.startup_status()
                         if startup['state'] == 'loading':
@@ -446,7 +492,21 @@ class BaseServo:
                         if startup['state'] == 'error':
                             raise RuntimeError(startup.get('error') or 'chassis startup failed')
                     sink = self._sink
+                    if self._rearm is not None:
+                        min_stamp_ms, descriptor = self._rearm
+                        sink.reconfigure(descriptor)
+                        sink.rearm(min_stamp_ms=min_stamp_ms)
+                        sink.rebase([0.] * 6)
+                        self._rearm = None
                     sink.tick()
+                    # An older stop wins over a newer command only if its
+                    # contract and lifetime still hold. validate() consumes
+                    # neither sequence nor priority. submit() arbitrates once.
+                    if stop is not None and stop is not pending:
+                        command, received = stop
+                        if (self._raw_error(command, received, sink.descriptor) is None
+                                and sink.validate(command) is None):
+                            pending = stop
                 if pending:
                     self._submit(pending, sink, session)
                 with self._lock:
@@ -469,31 +529,13 @@ class BaseServo:
     def _require_ready(self):
         """Under tracker.lock: no native command, enable, mode switch or route handoff."""
         b = self.bundle
-        reason = b.control_blocker()
-        if (reason or b.spatial.mapping_active() or b.spatial.boot_remote_pending()
-                or b.spatial.base_preparation_required):
-            raise RuntimeError(reason or 'base servo control is busy')
-        b.require_base_control(self.PREFIX)
+        b.require_base_servo_ready(stationary=self._lease is None, linear_limit=self._linear_limit,
+                                    angular_limit=self._angular_limit)
         if self._lease is not None:
             if not b.tracker.current('base', self._lease[0]):
                 raise InterruptedError('base servo ownership was cancelled')
             if b.ros1.connection != (True, self._lease[2]):
                 raise ConnectionError('connection changed during base servo')
-        if not b.chassis.upper_route_ready() or b.state.read('base_velocity_source')[0] != 'nav_mpc_move_base':
-            raise RuntimeError('base servo requires an established upper velocity route')
-        b.upper_bridge.require_servo_ready()
-        battery = b.peripherals.snapshot('battery')
-        if not battery['valid'] or battery['main_soc_percent'] <= 0:
-            raise RuntimeError('base servo main battery missing, stale or empty')
-        b.sensors.require_servo_odometry(stationary=self._lease is None,
-                                         linear_limit=LINEAR_LIMIT, angular_limit=ANGULAR_LIMIT)
-
-    def _reserve(self):
-        # Deliberately enter only the existing guarded publication step. The
-        # general start_motion path may enable motors or release a soft stop.
-        return self.bundle._publish_motion_locked(
-            'base', self.PREFIX, (3,), lambda: self.bundle.twist('/cmd_vel'), self._current,
-            {'automatic': False, 'mode': 3}, notify=False)
 
     def _current(self):
         if (self._paused or self._closed.is_set() or self._epoch != self.bundle._stop_epoch
@@ -521,10 +563,11 @@ class BaseServo:
                 self._executed = [0.] * 6
                 return  # a stop must not acquire control
             else:
-                self._require_ready()
                 if self._lease is None:
-                    self._lease = self._reserve()
-                    self._require_ready()
+                    self._lease = self.bundle.acquire_base_lease(
+                        request_epoch=self._epoch, validate=self._current,
+                        linear_limit=self._linear_limit, angular_limit=self._angular_limit)
+                self._require_ready()
                 if not self._fresh():
                     self._hold()
                     return
@@ -556,27 +599,20 @@ class BaseServo:
         # Called by bundle.pause while holding tracker.lock; no IO here.
         self._paused = True
         self._latest = None
+        self._pending_zero = None
         self._session += 1
 
-    def preempt(self):
+    def preempt(self, *, expected_subscription=None):
         with self._lock:
+            if expected_subscription is not None and self._subscription is not expected_subscription:
+                raise RuntimeError('base servo changed before stop; check info')
             self.mark_paused()
             aid = self._lease[0] if self._lease else None
-            token = self.bundle._transition
-            pending = token if token is not None and token.get('tool') in (
-                self.PREFIX, 'base_servo_prewarm') else None
             try:
                 self._hold()
                 failed = False
             except Exception:
                 failed = True
-        if pending is not None:
-            # A zero/target lease does not exist yet while enable is pending.
-            # Cancel the transition through the bundle's remote-resume ordering,
-            # rather than reporting paused before an older enable is resolved.
-            result = self.bundle.pause('base_servo_preparation_stopped', expected_transition=pending)
-            if result.get('error'):
-                raise RuntimeError(result['error'])
         if failed:
             self.bundle.pause('base_servo_stop_send_failed', status='error', expected=('base', aid))
             raise RuntimeError('base servo zero velocity send failed; inspect stop confirmation')

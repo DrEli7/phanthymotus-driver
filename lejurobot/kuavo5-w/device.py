@@ -1401,6 +1401,39 @@ class KuavoBundle:
             return False
         return True
 
+    def require_base_servo_ready(self, *, stationary, linear_limit, angular_limit):
+        """Caller holds tracker.lock. Check the existing route without any preparation."""
+        reason = self.control_blocker()
+        if (reason or self.spatial.mapping_active() or self.spatial.boot_remote_pending()
+                or self.spatial.base_preparation_required):
+            raise RuntimeError(reason or 'base servo control is busy')
+        self.require_base_control(BaseServo.PREFIX)
+        if not self.chassis.upper_route_ready() or self.state.read('base_velocity_source')[0] != 'nav_mpc_move_base':
+            raise RuntimeError('base servo requires an established upper velocity route')
+        self.upper_bridge.require_servo_ready()
+        battery = self.peripherals.snapshot('battery')
+        if not battery['valid'] or battery['main_soc_percent'] <= 0:
+            raise RuntimeError('base servo main battery missing, stale or empty')
+        self.sensors.require_servo_odometry(stationary=stationary,
+                                            linear_limit=linear_limit, angular_limit=angular_limit)
+
+    def acquire_base_lease(self, *, request_epoch, validate, linear_limit, angular_limit):
+        """Reserve an already-enabled base for servo output, with an initial zero.
+
+        Never call start_motion or begin a transition: no enable, mode change,
+        native preparation, cancellation, soft-stop release or mux handoff.
+        """
+        with self.tracker.lock:
+            if request_epoch != self._stop_epoch:
+                raise InterruptedError('base servo request superseded by stop')
+            if 'base' in self.tracker._active:
+                raise RuntimeError('base is busy; stop the current action first')
+            self.require_base_servo_ready(stationary=True, linear_limit=linear_limit,
+                                          angular_limit=angular_limit)
+            return self._publish_motion_locked(
+                'base', BaseServo.PREFIX, (CARD_CONTROL_MODE,), lambda: self.twist('/cmd_vel'),
+                validate, {'automatic': False, 'mode': CARD_CONTROL_MODE}, notify=False)
+
     def _publish_motion_locked(self, channel, tool, modes, publish, validate, preparation, notify=True):
         self.state.require_motion(modes)
         if channel == 'base':
@@ -1614,7 +1647,7 @@ class KuavoBundle:
                 with self.tracker.lock:
                     self._check_transition(token)
                     self.twist('/cmd_vel')
-                handoff = self.chassis.execute_upper_handoff(token, upper_route_key, persist_preparation=True)
+                handoff = self.chassis.execute_upper_handoff(token, upper_route_key)
                 velocity, _ = self.state.read('upper_velocity_enabled')
                 preparation['chassis_velocity_source'] = handoff['velocity_source']
             if channel == 'base' and upper_velocity and velocity is not True:

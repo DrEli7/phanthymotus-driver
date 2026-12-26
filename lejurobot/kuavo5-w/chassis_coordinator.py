@@ -91,11 +91,10 @@ class ChassisCoordinator:
             return 'remote'
         return 'hold'
 
-
-    def execute_upper_handoff(self, token, upper_route_key, *, persist_preparation=True):
+    def execute_upper_handoff(self, token, upper_route_key):
         """Guarded chassis upper_handoff used by start_motion."""
         b = self.bundle
-        handoff = b.spatial.run_upper_handoff(token, persist_preparation=persist_preparation)
+        handoff = b.spatial.run_upper_handoff(token)
         with b.tracker.lock:
             b._check_transition(token)
             if (handoff.get('success') is not True or handoff.get('stationary') is not True
@@ -104,11 +103,9 @@ class ChassisCoordinator:
                 stage = handoff.get('stage')
                 detail = '_at_' + stage if stage in KNOWN_HANDOFF_STAGES else ''
                 raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)
-            if persist_preparation:
-                b.spatial.clear_preparation_locked()
+            b.spatial.clear_preparation_locked()
             b._upper_route_key = upper_route_key
             return handoff
-
 
     def enable_remote_for_boot(self):
         """Internal first-boot handoff: enable BaseArm, arm velocity bridge, hand back to H12."""
