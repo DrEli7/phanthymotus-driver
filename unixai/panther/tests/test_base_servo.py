@@ -8,10 +8,13 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 from base_servo import BaseServoPlugin, descriptor, ZERO
 from device import PantherDevice
+from plugins import build_plugins
 
 
 class Device:
@@ -102,6 +105,62 @@ class StreamTest(unittest.TestCase):
         self.clock.advance(.06)
         self.send(message)
         self.assertEqual(self.servo._applied, 1)
+
+    def test_raw_limits_and_body_frame_checked_before_slew(self):
+        for extra in ({"values": [.51, 0, 0, 0, 0, 0]}, {"values": [0, -.51, 0, 0, 0, 0]},
+                      {"values": [0, 0, 0, 0, 0, 1]}, {"frame": "map"}):
+            self.send(command(self.clock, **extra))
+            self.assertEqual(self.servo._last_command["verdict"], "rejected")
+            self.assertFalse(any(any(out) for out in self.device.output))
+        self.send(command(self.clock, frame="base_link"))
+        self.assertEqual(self.servo._applied, 1)
+        self.clock.advance(.1)
+        self.send(command(self.clock, seq=2, values=[0, 0, 0, 0, 0, .3]))
+        self.assertEqual(self.device.output[-1][:5], ZERO[:5])
+        self.assertAlmostEqual(self.device.output[-1][-1], .12)
+
+    def test_unmatched_zero_requires_confirmation_then_explicit_resume(self):
+        self.send(command(self.clock))
+        self.device.matched = False
+        self.send(command(self.clock, seq=2, values=list(ZERO)))
+        self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "error")
+        self.device.matched = True
+        old = command(self.clock, seq=3)
+        self.send(old)
+        for _ in range(3):
+            self.clock.advance(.06)
+            self.servo._step()
+        self.assertEqual(self.device.output[-3:], [ZERO] * 3)
+        self.assertEqual(self.servo.info()["state"], "paused")
+        self.servo._process = NS(is_alive=lambda: True)
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "ready")
+        self.servo._step()
+        self.assertEqual(self.device.output[-1], ZERO)
+        self.clock.advance(.06)
+        self.send(command(self.clock, seq=4))
+        self.assertTrue(any(self.device.output[-1]))
+
+    def test_resume_does_not_reset_an_active_session_after_zero(self):
+        for seq in range(1, 4):
+            self.send(command(self.clock, seq=seq, values=list(ZERO)))
+        self.assertTrue(self.servo._stop_confirmed)
+        self.servo._process = NS(is_alive=lambda: True)
+        self.assertEqual(self.servo.dispatch("resume", {})["state"], "error")
+        self.clock.advance(.1)
+        self.send(command(self.clock, seq=2))
+        self.assertFalse(any(any(out) for out in self.device.output))
+
+    def test_expiry_zero_failure_blocks_pending_command_and_keeps_ownership(self):
+        self.send(command(self.clock))
+        self.clock.advance(.31)
+        publish = self.device.servo_publish
+        self.device.servo_publish = Mock(side_effect=lambda v: publish(v) if any(v) else False)
+        self.send(command(self.clock, seq=2))
+        self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertTrue(self.servo._reserved)
+        self.assertEqual(self.device.servo_publish.call_args_list[0].args[0], ZERO)
+        self.assertEqual(len(self.device.output), 1)
 
     def test_ttl_stops_before_watchdog_and_never_replays_old_motion(self):
         message = command(self.clock); message['ttl_ms'] = 80
@@ -220,6 +279,66 @@ class StreamTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_packaged_and_legacy_registration_preserve_disables_and_dry_run(self):
+        cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]
+        for section, expected in ((cfg["base_servo"], True), (None, True), ({}, True),
+                                  ({"dry_run": False}, True),
+                                  ({"enabled": False}, False), ({"enabled": "false"}, False)):
+            d = Device()
+            d._cfg["plugins"]["base_drive"] = cfg["base_drive"]
+            if section is not None:
+                d._cfg["plugins"]["base_servo"] = section
+            cards = build_plugins(d._cfg, "lab", d)
+            tools = [c.get_tool() for c in cards if c.get_tool()["name"] == "base_servo"]
+            self.assertEqual(len(tools), int(expected))
+            if expected:
+                card = d._base_servo
+                card.start()
+                self.assertTrue(card.info()["dry_run"])
+                self.assertFalse(card.info()["reserved"])
+                self.assertIsNone(card._process)
+                self.assertEqual(tools[0]["control_interface"]["footprint"]["turn_radius_m"], .37)
+        d = Device()
+        d._cfg["plugins"]["base_drive"]["enabled"] = False
+        self.assertFalse(build_plugins(d._cfg, "lab", d))
+
+    def test_single_command_input_or_consistent_aliases_only(self):
+        for args in ({"input_topics": ["/navi/a"]},
+                     {"input_topic": "/navi/a", "input_topics": ["/navi/a"]}):
+            d = Device()
+            servo = BaseServoPlugin(d, {"dry_run": True})
+            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+                result = servo.dispatch("start", args)
+                self.assertEqual(result["state"], "ready")
+                self.assertEqual(ctx.Process.call_args.kwargs["args"][0], "/navi/a")
+                d.servo_prepare.assert_called_once_with(True)
+
+    def test_bad_input_or_conflicting_config_rejected_before_prepare(self):
+        for args in ({"input_topic": "/navi/a", "input_topics": ["/navi/a", "/navi/b"]},
+                     {"input_topic": "/navi/a", "input_topics": ["/navi/b"]},
+                     {"input_topics": ["/navi/a", "/navi/a"]}, {"input_topics": "/navi/a"},
+                     {"input_topics": []}, {"input_topic": ""}, {"input_topic": None},
+                     {"input_topic": "/navi/1bad"}, {"input_topic": "/navi//a"},
+                     {"dry_run": True}, {"dry_run": 0}, {"rotate_only": True}):
+            d = Device()
+            servo = BaseServoPlugin(d, {"dry_run": False})
+            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+                result = servo.dispatch("start", args)
+            self.assertEqual(result["state"], "error", args)
+            self.assertFalse(servo._reserved)
+            d.servo_prepare.assert_not_called()
+            ctx.Process.assert_not_called()
+
+    def test_legacy_radius_alias_and_invalid_footprints(self):
+        drive = Device()._cfg["plugins"]["base_drive"]
+        circle = {"half_width": .33, "shape": "circle", "radius": .37}
+        self.assertEqual(descriptor({"footprint": circle}, drive)["footprint"]["turn_radius_m"], .37)
+        self.assertNotIn("turn_radius_m", circle)
+        for overrides in ({"half_width": True}, {"radius": .31}, {"radius": float("nan")},
+                          {"turn_radius_m": .38}, {"turn_radius_m": False}, {"half_length": 0}):
+            with self.assertRaises(ValueError):
+                descriptor({"footprint": {**circle, **overrides}}, drive)
+
     def test_bundle_start_is_inert_and_descriptor_matches_navi(self):
         d = Device(); p = BaseServoPlugin(d, {})
         p.start()

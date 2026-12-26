@@ -159,6 +159,13 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 ## Continuous visual navigation: base_servo
 
+### 用 Navi 控制 Panther 底盘
+
+1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。未传这两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
+2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。旧挂载启用了 `base_drive` 但缺伺服开关时也只注册空跑卡。明确设置 `enabled: false` 会隐藏卡片。挂载已明确启用且设置 `dry_run: false` 的现场配置会保留，启动前务必检查。部署配置重启生效。画布在停止或确认暂停后用 `config` 设置空跑和仅转向，下次启动或恢复生效。与当前配置冲突的 `start` 参数会被拒绝。
+3. 先保持空跑，核对 `info` 的 `input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
+4. 先验证分轴归零、全零、断流、暂停、停止和重启。实动必须另获授权。实际输出通路失去订阅者时，卡片暂停并保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后仍需显式恢复并发送新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
+
 Wire ActuCore `navi`'s `control/velocity` output to `base_servo`. Its
 `control_interface` declares `motus.control/1`, six body-frame SI values in
 `[vx, vy, vz, wx, wy, wz]` order. Default input is `/actucore/navi/cmd`;
@@ -176,8 +183,8 @@ confirmed pause/stop; dry-run runs command validation without robot output.
 
 The default ceilings inherit `base_drive`: 0.50 m/s per linear axis and 45°/s
 (0.785 rad/s) in yaw. The servo config can lower either ceiling. Acceleration
-step bounds use configured acceleration / the
-20 Hz maximum input rate; a 10 Hz source therefore ramps more conservatively.
+step bounds use configured acceleration divided by the expected input rate
+(10 Hz by default). The maximum input rate is 20 Hz.
 The sink is rebased to zero for the first command and after each watchdog hold.
 Explicit zero axes stop immediately. Navi uses the configured chassis half-width
 of 0.33 m. The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
