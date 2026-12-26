@@ -185,7 +185,9 @@ class BunkerServo:
                 self._command = command
                 outcome = sink.submit(command)
                 if not outcome.applied:
-                    self.last_error = outcome.reason
+                    # Contract errors can quote an arbitrary value from the wire.
+                    self.last_error = (outcome.reason if len(outcome.reason) <= 160
+                                       else "Navi frame refused: diagnostic exceeded 160 characters")
                 else:
                     self.last_error = ""
                 if outcome.applied and was_holding:

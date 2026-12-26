@@ -164,6 +164,18 @@ def test_malformed_json_or_can_failure_pauses_and_stops():
     assert d.servo.dispatch("info", {})["last_fault"] == {"type": "RuntimeError", "reason": None}
 
 
+def test_long_rejected_schema_does_not_become_a_status_payload():
+    d = device()
+    start(d)
+    d.servo.on_command(command(schema="bad-input" * 2000))
+    info = d.servo.dispatch("info", {})
+    assert 0 < len(info["last_error"]) <= 160
+    assert "bad-input" not in json.dumps(info)
+    assert not d.can.targets
+    d.servo.on_command(command())
+    assert d.can.targets and not d.servo.last_error
+
+
 def test_target_expiry_reason_survives_the_brake_receipt():
     d = device()
     start(d)
