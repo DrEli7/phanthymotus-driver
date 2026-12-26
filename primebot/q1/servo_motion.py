@@ -9,7 +9,8 @@ SOURCE = "phanthymotus_q1_navi"
 PRIORITY = 20  # SDK secondary development range 20–39, below rc/vr/app_proxy.
 RELEASE_TIMEOUT = 3.  # As in motion.call: up to 1 s discovery and 2 s for a response.
 ZERO = (0., 0., 0.)
-# Software standstill check using relative_motion's 5 mm / 1° over 0.6 s.
+# Constant velocities at these limits would accumulate 5 mm per axis / 1°
+# during the quiet window. This is a software tolerance, not a sensor floor.
 QUIET_S = .6
 STILL = (.005 / QUIET_S, .005 / QUIET_S, math.radians(1) / QUIET_S)
 
@@ -64,6 +65,8 @@ class NativeIO:
                 client.remove_pending_request(future)
 
     def read(self, deadline):
+        # Refuse an unconnected velocity publisher before any ADD request.
+        self.require_subscriber()
         info = self.call(self.motion.mode, self.action.Request(), deadline).info
         owner = self.call(self.current, self.owner.Request(), deadline).input_source
         return info, owner
@@ -83,8 +86,12 @@ class NativeIO:
             deadline = min(deadline, time.monotonic() + 2.)
         self.call(self.motion.source, request, deadline)
 
+    def require_subscriber(self):
+        if not self.motion.publisher.get_subscription_count():
+            raise ConnectionError("原厂速度话题无订阅者，无法确认速度发送")
+
     def publish(self, velocity):
-        require(self.motion.publisher.get_subscription_count() > 0, "原厂速度话题无订阅者")
+        self.require_subscriber()
         self.motion.publish(velocity, source=SOURCE)
 
 
@@ -117,6 +124,7 @@ class ServoMotion:
         self.braking = self.brake_stamp_ns = self.last_closed = None
         self.quiet = {}
         self.standstill = self.brake_error = None
+        self.transport_error = None
 
     @property
     def busy(self):
@@ -134,7 +142,11 @@ class ServoMotion:
                                   for axis, limit, unit in zip(("vx", "vy", "wz"), limits, ("m/s", "m/s", "rad/s"))},
                          "age_ms": None}
         if rpc_deadline is not None:
-            info, current = self.io.read(rpc_deadline)
+            try:
+                info, current = self.io.read(rpc_deadline)
+            except ConnectionError as exc:
+                self.transport_error = str(exc)
+                raise
             check_mode(info)
             check_owner(current, owner)
         odom, elapsed = age(self.odom, "/odom", .5, self.feedback)
@@ -183,6 +195,8 @@ class ServoMotion:
                     self.io.publish(ZERO)
                     self.velocity = ZERO
                 except Exception as exc:
+                    if isinstance(exc, ConnectionError):
+                        self.transport_error = str(exc)
                     errors.append(f"零速发布失败 {exc}")
             try:
                 self.io.register(False, time.monotonic() + RELEASE_TIMEOUT)
@@ -283,6 +297,8 @@ class ServoMotion:
             self.io.publish(velocity)
             self.velocity = velocity
         except Exception as exc:
+            if isinstance(exc, ConnectionError):
+                self.transport_error = str(exc)
             if velocity == ZERO:
                 self.stop_fault = f"零速发布失败 {exc}"
             raise
@@ -294,7 +310,8 @@ class ServoMotion:
         return {"ok": not reason, "state": state, "message": reason,
                 "feedback": self.feedback, "published": list(self.velocity) if self.velocity and not self.stop_fault else None,
                 "standstill_confirmed": self.standstill, "brake_error": self.brake_error,
-                "execution_confirmed": False, "command": self.last, "stop_fault": self.stop_fault}
+                "execution_confirmed": False, "command": self.last, "stop_fault": self.stop_fault,
+                "transport_error": self.transport_error}
 
     def handle(self, token, action, payload, deadline):
         self.tick()
@@ -302,6 +319,7 @@ class ServoMotion:
             if self.busy or not token or time.monotonic() >= deadline:
                 return {"ok": False, "message": self.stop_fault or "底盘忙、停车未确认或会话无效"}
             self.session, self.fault, self.last = token, None, {}
+            self.transport_error = None
             self.velocity = self.standstill = self.brake_error = None
             try:
                 self.check(True, False, deadline)

@@ -61,13 +61,14 @@ class TwistGate:
     """The only source/sequence arbiter. Preserve its monotonic lease through IPC."""
 
     def __init__(self):
+        # Keep this sink free of bound callbacks, ROS and I/O. Competing
+        # sources are screened on an isolated copy before replacing a brake.
         self.sink = ControlSink(CONTRACT, lambda *_: None, require_observation=True,
                                 future_tolerance_ms=0, reject_raw_bounds=True, min_stamp_ms=math.ceil(time.time() * 1000),
                                 max_ttl_ms=WATCHDOG_MS, require_live_lease=True, hold_on_command_expiry=True)
         self.condition = threading.Condition()
         self.cancelled = threading.Event()
         self.pending = None
-        self.holder = None
         self.rebase()
         self.last = {}
         self.next_step = 0.
@@ -89,7 +90,12 @@ class TwistGate:
         if rejected is not None:
             self.last = {"verdict": rejected.verdict.value, "reason": rejected.reason}
             return False
-        check_deadband(message["values"])
+        try:
+            check_deadband(message["values"])
+        except ValueError:
+            counters = self.sink.counters
+            counters["rejected"] = counters.get("rejected", 0) + 1
+            raise
         echo = message.get("control_interface", {})
         if not isinstance(echo, dict) or echo.get("control_interface", INTERFACE["control_interface"]) != INTERFACE["control_interface"]:
             raise ValueError("上游控制描述与 Q1 不一致")
@@ -118,22 +124,23 @@ class TwistGate:
     def enqueue(self, message):
         if not self.validate(message):
             return
-        # validate() deliberately doesn't arbitrate. Protect the one waiting
-        # slot using the last *applied* source's watchdog window, including
-        # when that source lowers its own priority on the braking frame.
-        source, priority = message["source"], int(message.get("priority", 0))
-        if self.holder:
-            owner, level, until_ms = self.holder
-            if source != owner and priority < level and int(time.monotonic() * 1000) <= until_ms:
-                self.last = {"verdict": "dropped", "reason": "低优先级帧不能占用待发指令位置"}
+        # validate() does not arbitrate. Only simulate submit for competing
+        # sources. The live sink never consumes an unforwarded sequence.
+        source = message["source"]
+        if self.sink.stats()["holder"] not in (None, source):
+            result = deepcopy(self.sink).submit(message)
+            if not result.applied:
+                self.last = {"verdict": result.verdict.value, "reason": result.reason}
                 return
         previous = self.pending
         if previous and self.sink.validate(previous) is None:
             if source == previous["source"]:
                 if message["seq"] <= previous["seq"]:
                     return
-            elif priority < int(previous.get("priority", 0)):
-                return
+            else:
+                trial = deepcopy(self.sink)
+                if trial.submit(previous).applied and not trial.submit(message).applied:
+                    return
             if self.braking(previous) and any(message["values"]):
                 return
         self.pending = message
@@ -156,8 +163,6 @@ class TwistGate:
                      "source": message.get("source"), "seq": message["seq"]}
         if not result.applied:
             return None
-        self.holder = (message["source"], int(message.get("priority", 0)),
-                       int(time.monotonic() * 1000) + CONTRACT.watchdog_ms)
         # A reversal may clamp to a small residual of the *old* sign. Brake
         # that axis before reversing and rebase to the actual outgoing vector.
         values = tuple(0. if v * desired <= 0 or abs(v) < MIN else v
@@ -176,6 +181,11 @@ class LocoServoCard:
         self.ros, self.link = ros, link
         self.allow_live = allow_live is True
         self.lock = threading.RLock()
+        # Never wait for a vendor call under this lock. Core can replay
+        # config before the interrupt hook, even with a frame in flight.
+        self.quick = threading.RLock()
+        self.pausing = False
+        self.worker_error = None
         self.topic = self.node = self.gate = self.token = None
         self.state = "idle"
         self.vendor = {}
@@ -212,7 +222,51 @@ class LocoServoCard:
             self.shutdown = True
             self._close("idle")
 
+    def _stopping(self):
+        return {"state": "stopping", "dry_run": True, "live_session_reserved": self.token is not None,
+                "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
+                "message": "已停用速度输入，正在请求停车，尚未确认停稳"}
+
+    def _finish_pause(self):
+        with self.lock:
+            try:
+                self._close("paused" if self.topic else "idle")
+            except Exception as exc:
+                self.state, self.worker_error = "error", f"暂停清理失败 {exc}"
+            finally:
+                with self.quick:
+                    self.pausing = False
+
+    def _pause(self):
+        with self.quick:
+            if self.pausing:
+                return self._stopping()
+            self._cancel_frames()
+            self.confirmations.clear()
+            self.settings.clear()
+            # Only a no-I/O transition is safe on the interrupt path.
+            if self.lock.acquire(blocking=False):
+                try:
+                    if not self.token and not self.node:
+                        return self._close("paused" if self.topic else "idle")
+                finally:
+                    self.lock.release()
+            self.pausing = True
+            try:
+                threading.Thread(target=self._finish_pause, name="q1_servo_pause", daemon=True).start()
+            except Exception as exc:
+                self.pausing = False
+                self.state, self.worker_error = "error", f"无法启动停车线程，请显式停止并核实停车状态 {exc}"
+                return {**self._stopping(), "state": "error", "message": self.worker_error}
+            return self._stopping()
+
     def _status(self, instance=""):
+        with self.quick:
+            if self.pausing:
+                return self._stopping()
+            return self._snapshot(instance)
+
+    def _snapshot(self, instance):
         live = self.token is not None and self.state == "running"
         description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
         code = None
@@ -229,10 +283,12 @@ class LocoServoCard:
                 last, target, stats = gate.last.copy(), list(gate.values), gate.sink.stats()
         else:
             last, target, stats = {}, list(ZERO), {}
-        return {"state": self.state, "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
+        return {"state": "ready" if self.state == "running" else self.state,
+                "input_topic": self.topic, "control_interface": deepcopy(INTERFACE),
                 "description": description, "confirmation_id": code, "allow_live": self.allow_live,
                 "dry_run": not live, "live_session_reserved": self.token is not None,
-                "last_command": last, "target": target, "sink": stats, "vendor": self.vendor}
+                "last_command": last, "target": target, "sink": stats, "vendor": self.vendor,
+                "message": self.worker_error or self.vendor.get("message")}
 
     def _confirmed(self, instance, code):
         expected, expiry = self.confirmations.get(instance, (None, 0.))
@@ -270,7 +326,7 @@ class LocoServoCard:
         # The Core executor never takes the IPC/dispatch lock. At most one
         # packet can wait while the vendor is busy. Preserve pending brakes.
         with gate.condition:
-            if gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
+            if self.pausing or gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
                 return
             try:
                 if len(data) > 8192:
@@ -285,6 +341,17 @@ class LocoServoCard:
                 return
 
     def _forward(self, gate):
+        try:
+            self._pump(gate)
+        except Exception as exc:
+            with self.lock:
+                if self.gate is gate:
+                    self.worker_error = f"速度转发线程异常 {exc}"
+                    self.state = "error"
+                    self._cancel_frames()
+                    self._close("error")
+
+    def _pump(self, gate):
         while True:
             with gate.condition:
                 while self.gate is gate and self.state == "running" and gate.pending is None:
@@ -292,7 +359,7 @@ class LocoServoCard:
                 if self.gate is not gate or self.state != "running":
                     return
             with self.lock:
-                if gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
+                if self.pausing or gate.cancelled.is_set() or self.gate is not gate or self.state != "running":
                     return
                 with gate.condition:
                     message, gate.pending = gate.pending, None
@@ -343,17 +410,19 @@ class LocoServoCard:
             gate.cancelled.set()
 
     def _close(self, state):
-        self.confirmations.clear()
-        self.settings.clear()
+        with self.quick:
+            self.confirmations.clear()
+            self.settings.clear()
         if self.gate:
             gate = self.gate
             with gate.condition:
                 self.gate = gate.pending = None
                 gate.condition.notify()
         if self.token:
+            self.after_stop = state
             if self._request("close"):
                 if self.vendor.get("state") == "stopping":
-                    self.after_stop, state = state, "stopping"
+                    state = "stopping"
                 elif self.vendor.get("state") == "idle":
                     self.token = None
                 else:
@@ -370,19 +439,26 @@ class LocoServoCard:
         return self._status()
 
     def dispatch(self, action, args):
-        if action in ("pause", "stop"):
+        if action == "pause":
+            return self._pause()
+        if action == "stop":
             self._cancel_frames()
-        with self.lock:
-            instance = args.get("instance_id", "")
-            if action in ("pause", "stop"):
-                return self._close("paused" if action == "pause" and self.topic else "idle")
-            if not isinstance(instance, str):
+        instance = args.get("instance_id", "")
+        with self.quick:
+            if not isinstance(instance, str) and action != "stop":
                 return {"state": "error", "message": "实例编号无效"}
             if action == "config":
                 return self._config(instance, args)
+            if self.pausing and action != "stop":
+                if action in ("info", self.PREFIX):
+                    return self._stopping()
+                return {"state": "error", "message": "尚在请求停车，请先核实停稳"}
+        with self.lock:
+            if action == "stop":
+                return self._close("idle")
             if action in ("info", self.PREFIX):
                 if self.token:
-                    if self._request("info") and self.state == "stopping" and self.vendor.get("state") == "idle":
+                    if self._request("info") and not self.gate and self.vendor.get("state") == "idle":
                         self.token, self.state = None, self.after_stop
                         if self.state == "idle":
                             self.topic = None
@@ -394,12 +470,13 @@ class LocoServoCard:
                 args = {"input_topic": self.topic}
             elif action != "start":
                 return None
-            if self.shutdown or self.gate or self.node or self.token:
+            if self.pausing or self.shutdown or self.gate or self.node or self.token:
                 return {"state": "error", "message": "请先停止现有会话，并核对停车状态"}
-            settings = self.settings.pop(instance, (True, False, "")) if action == "start" else (True, False, "")
-            dry, confirm, code = settings or (True, False, "")
-            valid = confirm and self._confirmed(instance, code)
-            self.confirmations.clear()
+            with self.quick:
+                settings = self.settings.pop(instance, (True, False, "")) if action == "start" else (True, False, "")
+                dry, confirm, code = settings or (True, False, "")
+                valid = confirm and self._confirmed(instance, code)
+                self.confirmations.clear()
             if settings is None or any(k in args for k in ("dry_run", "confirm", "confirmation_id")):
                 return {"state": "error", "message": "请通过画布实例 config 保存启动参数"}
             if not dry and not valid:
@@ -413,6 +490,7 @@ class LocoServoCard:
             except Exception as exc:
                 return {"state": "error", "message": str(exc)}
             self.vendor = {}
+            self.worker_error = None
             if not dry:
                 self.token = uuid4().hex
                 if not self._request("open"):
@@ -423,6 +501,8 @@ class LocoServoCard:
                     return {**self._status(), "state": "error", "message": failure.get("message", "厂家连接未就绪"),
                             "vendor": failure}
             # Include the entire activation millisecond in the discarded window.
+            if self.pausing:
+                return {"state": "error", "message": "启动已被暂停请求中断"}
             gate.sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
             self.gate, self.topic, self.state = gate, topic, "running"
             if self.token:

@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1]))
 from common.vendor_runtime import DriverBundle
 from loco_servo import INTERFACE, LocoServoCard, TwistGate, ZERO
-from servo_motion import PRIORITY, SOURCE, ServoMotion
+from servo_motion import NativeIO, PRIORITY, SOURCE, ServoMotion
 from vendor_link import LinkSession, VendorLink
 
 TOPIC = "/actucore/navi/cmd"
@@ -36,6 +36,16 @@ def prepare_live(card, instance="one"):
 def start_live(card):
     cfg = prepare_live(card)
     return card.dispatch("start", {"instance_id": cfg["instance_id"], "input_topic": TOPIC})
+
+
+def wait_status(card, state):
+    end = time.perf_counter() + 1
+    while True:
+        result = card.dispatch("info", {})
+        if result["state"] == state:
+            return result
+        assert time.perf_counter() < end, result
+        time.sleep(.002)
 
 
 def command(seq, vx=.2, vy=0., wz=0., **override):
@@ -135,7 +145,8 @@ def test_canvas_instance_config_and_replay(clock):
     assert call("start", input_topic=TOPIC)["dry_run"] is False
     assert not call("config", **cfg)["confirmation_valid"]
     assert call("start", input_topic=TOPIC)["state"] == "error"
-    assert call("pause")["state"] == "paused"
+    assert call("pause")["state"] == "stopping"
+    assert wait_status(card, "paused")["dry_run"]
     assert not call("config", **cfg)["confirmation_valid"]
     assert call("resume")["dry_run"] is True
     assert call("stop")["state"] == "idle"
@@ -177,7 +188,7 @@ def test_binding_validates_ros_type_not_camera_card_name():
     card = LocoServoCard(Mock(), Mock(), False)
     card._subscribe = Mock()
     result = card.dispatch("start", {"input_topic": "/camera_rgb/depth"})
-    assert result["state"] == "running" and result["dry_run"]
+    assert result["state"] == "ready" and result["dry_run"]
     card._subscribe.assert_called_once()
     card.link.request.assert_not_called()
 
@@ -199,7 +210,7 @@ def test_core_callbacks_and_tick_do_not_wait_for_blocked_vendor(clock):
         return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
 
     card.link.request.side_effect = request
-    assert start_live(card)["state"] == "running"
+    assert start_live(card)["state"] == "ready"
     gate = card.gate
     clock[0] += .01
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -245,7 +256,7 @@ def test_pending_brake_survives_outranked_source(clock, background_first, stop_p
         return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
 
     card.link.request.side_effect = request
-    assert start_live(card)["state"] == "running"
+    assert start_live(card)["state"] == "ready"
     try:
         clock[0] += .01
         turn = .2 if background_first else 0.
@@ -343,11 +354,12 @@ def test_pause_cancels_waiting_frame_before_ipc_lock(clock):
         return {"ok": True, "state": "idle" if packet[1] == "close" else "running"}
 
     card.link.request.side_effect = request
-    assert start_live(card)["state"] == "running"
+    assert start_live(card)["state"] == "ready"
     clock[0] += .01
     card._receive(card.gate, json.dumps(command(1)))
     assert entered.wait(1)
-    assert card.dispatch("pause", {})["state"] == "paused"
+    assert card.dispatch("pause", {})["state"] == "stopping"
+    assert wait_status(card, "paused")["dry_run"]
     assert cancelled_before_send.is_set()
 
 
@@ -618,7 +630,7 @@ def test_driver_to_session_restart_and_old_callbacks(clock):
     card = LocoServoCard(Mock(), Mock(), True)
     card._subscribe = Mock()
     card.link.request.side_effect = lambda kind, args, timeout, **kw: session[0].handle(*args, time.monotonic() + timeout)
-    assert start_live(card)["state"] == "running"
+    assert start_live(card)["state"] == "ready"
     clock[0] += .01
     old_gate = card.gate
     session[0], _, _ = sample()
@@ -672,7 +684,7 @@ def test_wrong_units_and_frame_are_not_forwarded(clock, invalid):
     card = LocoServoCard(Mock(), Mock(), True)
     card._subscribe = Mock()
     card.link.request.return_value = {"ok": True, "state": "running"}
-    assert start_live(card)["state"] == "running"
+    assert start_live(card)["state"] == "ready"
     clock[0] += .01
     card._receive(card.gate, json.dumps(command(1, **invalid)))
     assert card.gate.last["verdict"] == "rejected"
@@ -794,3 +806,221 @@ def test_timeout_and_late_reply_preserve_interlock():
     assert not link.request("servo", ("two", "open", {}), .2)["ok"]
     assert not link.request("locomotion", ("move", {}), .2)["accepted"]
     link._conn.send.assert_called_once()
+
+
+def test_deadband_counts_as_rejection_without_reserving_source(clock):
+    gate = TwistGate()
+    with pytest.raises(ValueError):
+        gate.submit(command(1, .19))
+    assert gate.sink.stats()["counters"]["rejected"] == 1
+    assert gate.sink.stats()["holder"] is None
+    assert gate.submit(command(1, .2))
+
+
+@pytest.mark.parametrize("blocked", ["frame", "close"])
+def test_pause_bypasses_slow_vendor_without_pretending_standstill(clock, blocked):
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+
+    def request(kind, packet, timeout, **options):
+        action = packet[1]
+        calls.append(action)
+        if action == blocked:
+            entered.set()
+            assert release.wait(1.)
+        if action == "close":
+            closed.set()
+            return {"ok": True, "state": "stopping", "standstill_confirmed": False}
+        if action == "info" and closed.is_set():
+            return {"ok": True, "state": "idle", "standstill_confirmed": True}
+        return {"ok": True, "state": "running"}
+
+    card.link.request.side_effect = request
+    assert start_live(card)["state"] == "ready"
+    gate = card.gate
+    clock[0] += .01
+    try:
+        if blocked == "frame":
+            card._receive(gate, json.dumps(command(1)))
+            assert entered.wait(1)
+        before = time.perf_counter()
+        card.dispatch("config", {"instance_id": "one", "dry_run": False, "confirm": True})
+        reply = card.dispatch("pause", {})
+        elapsed = time.perf_counter() - before
+        assert elapsed < .05, elapsed
+        assert reply["state"] == "stopping" and reply["dry_run"] and reply["live_session_reserved"]
+        assert gate.cancelled.is_set()
+        assert card.dispatch("info", {})["state"] == "stopping"
+        assert card.dispatch("pause", {})["state"] == "stopping"
+        assert card.dispatch("resume", {})["state"] == "error"
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+        card._receive(gate, json.dumps(command(2)))
+        assert entered.wait(1)
+    finally:
+        release.set()
+    assert closed.wait(1)
+    result = wait_status(card, "paused")
+    assert result["vendor"]["standstill_confirmed"] and not result["live_session_reserved"]
+    assert calls.count("frame") == int(blocked == "frame") and calls.count("close") == 1
+    assert card.dispatch("resume", {})["dry_run"]
+    card.stop()
+
+
+@pytest.mark.parametrize("close_error", [False, True])
+def test_forwarder_exception_reports_error_and_closes(clock, close_error):
+    card = LocoServoCard(Mock(), Mock(), True)
+    closed, entered = threading.Event(), threading.Event()
+    node = Mock()
+    card._subscribe = lambda *_: setattr(card, "node", node)
+    def request(kind, packet, timeout, **options):
+        if packet[1] == "close":
+            closed.set()
+            if close_error:
+                raise BrokenPipeError("close lost")
+            return {"ok": True, "state": "idle", "published": None, "standstill_confirmed": None}
+        return {"ok": True, "state": "running"}
+    card.link.request.side_effect = request
+    assert start_live(card)["state"] == "ready"
+    gate = card.gate
+    def crash(message):
+        entered.set()
+        raise RuntimeError("submit crashed")
+    gate.submit = crash
+    clock[0] += .01
+    card._receive(gate, json.dumps(command(1)))
+    assert entered.wait(1)
+    assert closed.wait(.5), card.dispatch("info", {})
+    result = wait_status(card, "error")
+    assert "submit crashed" in result["message"] and result["dry_run"]
+    assert result["live_session_reserved"] is close_error and card.gate is None
+    node.destroy_node.assert_called_once()
+    assert "frame" not in [c.args[1][1] for c in card.link.request.call_args_list]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_explicit_close_recovers_timeout_only_after_proven_stop(clock, moved):
+    link = VendorLink(93)
+    engine, state, owner = sample()
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    lost = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def deliver(packet):
+            if packet[2][1] == "info" and not lost:
+                lost.append(packet[1])
+            else:
+                worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=deliver), True
+        def call(action, timeout=.2, **payload):
+            return link.request("servo", ("one", action, payload), timeout)
+        assert call("open")["ok"]
+        if moved:
+            frame = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi")
+            assert call("frame", seq=1, **frame)["state"] == "priming"
+            owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+            assert call("frame", seq=2, **frame)["ok"]
+        assert call("info", .02)["state"] == "unknown"
+        link._route(("reply", lost[0], {"ok": True, "state": "idle", "standstill_confirmed": True}))
+        assert not link.reserve_teaching("early")
+        assert not call("info")["ok"] and not call("frame")["ok"]
+        result = call("close")
+        if moved:
+            assert result["state"] == "stopping" and not result["standstill_confirmed"]
+            assert not link.reserve_teaching("early") and not call("frame")["ok"]
+            owner.name = ""
+            for dt in (.1, .3, .5, .72):
+                clock[0] = 100. + dt
+                state.header.stamp.nanosec = int(dt * 1e9) - 10
+                engine.motion.sample = clock[0], state
+                engine.observe_odom(engine.odom[1])
+                result = call("info")
+                if dt < .72:
+                    assert not link.reserve_teaching("early")
+            assert result["standstill_confirmed"] is True
+        assert result["ok"] and result["state"] == "idle"
+        assert link._servo_fault is None and link.reserve_teaching("after")
+
+
+def test_restarted_child_cannot_prove_old_close_even_with_positive_reply(clock):
+    link = VendorLink(93)
+    engine, _, _ = sample()
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        link._conn = Mock(send=lambda packet: worker.submit(session.handle, *packet))
+        link._ready = True
+        assert link.request("servo", ("one", "open", {}), .3)["ok"]
+        link._lost(Mock(), link._conn)
+        link._ready = True
+        def fake_closed(packet):
+            worker.submit(link._route, ("reply", packet[1], {
+                "ok": True, "state": "idle", "standstill_confirmed": True}))
+        link._conn = Mock(send=Mock(side_effect=fake_closed))
+        assert not link.request("servo", ("one", "close", {}), .3)["ok"]
+        assert not link.reserve_teaching("no")
+        link._conn.send.assert_not_called()
+
+
+def test_arbitration_preview_uses_no_device_or_live_sequences(clock):
+    class Device:
+        def __deepcopy__(self, _):
+            raise AssertionError("hardware must not be copied")
+    card = LocoServoCard(Device(), Device(), True)
+    gate = card.gate = TwistGate()
+    card.state, card.token = "running", "one"
+    assert gate.submit(command(1, .2))
+    clock[0] += .06
+    stats = gate.sink.stats()
+    for priority, accepted in [(1, False), (60, True)]:
+        contender = command(1, 0., source="alternative", priority=priority)
+        card._receive(gate, json.dumps(contender))
+        assert bool(gate.pending) is accepted
+        assert gate.sink.stats() == stats
+    assert gate.submit(gate.pending) and gate.sink.stats()["holder"] == "alternative"
+
+
+@pytest.mark.parametrize("after_claim", [False, True])
+def test_unmatched_publisher_before_claim_and_during_stop(clock, after_claim):
+    native = NativeIO.__new__(NativeIO)
+    native.motion = Mock()
+    native.motion.publisher.get_subscription_count.return_value = 0
+    if after_claim:
+        engine, _, _ = run_live()
+        engine.io.publish.side_effect = native.publish
+        result = send(engine, "close")
+        assert result["stop_fault"] and engine.busy
+    else:
+        engine, _, _ = sample()
+        engine.io.read.side_effect = native.read
+        result = send(engine, "open")
+        assert not result["stop_fault"] and not engine.busy
+        engine.io.register.assert_not_called()
+    assert "无订阅者" in result["transport_error"] and not result["ok"]
+    native.motion.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["late", "incomplete", "unused_after_publish", "standstill_false"])
+def test_unproven_close_keeps_interlock(clock, invalid):
+    link = VendorLink(93)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def deliver(packet):
+            action = packet[2][1]
+            result = {"ok": True, "state": "running"}
+            if action == "frame":
+                result["published"] = [.2, 0., 0.]
+            elif action == "close":
+                result["state"] = "idle"
+                if invalid == "late":
+                    clock[0] += .02
+                    result["standstill_confirmed"] = True
+                if invalid == "unused_after_publish":
+                    result.update(standstill_confirmed=None, published=None)
+                if invalid == "standstill_false":
+                    result["standstill_confirmed"] = False
+            worker.submit(link._route, ("reply", packet[1], result))
+        link._conn, link._ready = Mock(send=deliver), True
+        assert link.request("servo", ("one", "open", {}), .3)["ok"]
+        assert link.request("servo", ("one", "frame", {}), .3)["ok"]
+        result = link.request("servo", ("one", "close", {}), .02)
+        assert not result.get("ok") and not link.reserve_teaching("early")
+        assert link._servo_fault and not link.request("servo", ("two", "open", {}), .3)["ok"]

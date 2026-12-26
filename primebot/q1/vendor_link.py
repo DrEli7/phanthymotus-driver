@@ -296,6 +296,9 @@ class VendorLink:
         # The child can lose the only remaining proof of a physical stop.
         # Keep the reservation in the parent until the same session releases it.
         self._servo_session = self._servo_fault = None
+        self._servo_conn = None
+        self._servo_closing = False
+        self._servo_output_possible = False
         self._battery = None
         self._unreachable = None
         self.on_done = lambda action_id, status, result: None
@@ -431,14 +434,23 @@ class VendorLink:
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
                 if kind == "servo":
                     token, action, _ = payload
-                    if self._servo_fault and action != "close":
+                    # A timeout can be resolved only by the same child after
+                    # an explicit close. A replacement process has no proof.
+                    recovery = action == "close" or (action == "info" and self._servo_closing)
+                    if self._servo_fault and (not recovery or conn is not self._servo_conn):
                         return {"ok": False, "state": "error", "stop_fault": self._servo_fault,
                                 "message": self._servo_fault}
                     if action == "open" and token and self._servo_session is None:
                         self._servo_session = token
+                        self._servo_conn, self._servo_closing = conn, False
+                        self._servo_output_possible = False
                     elif action == "open" or not token or token != self._servo_session:
                         return {"ok": False, "state": "error", "message": "伺服会话不匹配或尚未释放"}
-                    slot["servo"] = token, action
+                    if action == "close":
+                        self._servo_closing = True
+                    elif self._servo_closing and action != "info":
+                        return {"ok": False, "state": "error", "message": "伺服正在停车"}
+                    slot["servo"] = token, action, deadline
                 if light and payload is not None:
                     # On IPC failure we cannot tell whether call_async reached the controller.
                     slot["progress"].update(accepted=None, command_sent=None)
@@ -451,6 +463,7 @@ class VendorLink:
                     conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
                     if kind == "servo":
+                        self._servo_output_possible |= action == "frame"
                         self._servo_fault = "厂家通信中断，未确认停车"
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}
@@ -475,6 +488,7 @@ class VendorLink:
             if kind == "servo":
                 with self._lock:
                     if self._servo_session == token:
+                        self._servo_output_possible |= action == "frame"
                         self._servo_fault = "厂家伺服请求超时，未确认停车"
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                     "message": "请求超时，结果未知；不自动重试"}
@@ -534,21 +548,30 @@ class VendorLink:
                         self._tracked.add(event[2]["tracking"])
                     slot["result"] = event[2]
                     if "servo" in slot:
-                        token, action = slot["servo"]
+                        token, action, deadline = slot["servo"]
+                        if time.monotonic() >= deadline:
+                            return  # Never use late evidence, even if the waiter hasn't removed its slot yet.
                         result = event[2]
-                        if token == self._servo_session:
+                        if token == self._servo_session and self._conn is self._servo_conn:
                             self._servo_fault = self._servo_fault or result.get("stop_fault")
-                            if self._servo_fault:
+                            self._servo_output_possible |= result.get("published") is not None
+                            closing = (self._servo_closing and action in ("close", "info")
+                                       and result.get("ok") is True and not result.get("stop_fault"))
+                            unused = (action == "close" and not self._servo_output_possible
+                                      and "published" in result and result["published"] is None
+                                      and "standstill_confirmed" in result and result["standstill_confirmed"] is None)
+                            if (closing and result.get("state") == "idle"
+                                    and (result.get("standstill_confirmed") is True or unused)):
+                                self._servo_session = self._servo_fault = self._servo_conn = None
+                                self._servo_closing = False
+                            elif closing and result.get("state") == "stopping":
+                                pass  # Waiting for evidence. Do not unlock or obscure the in-progress reply.
+                            elif self._servo_fault or closing:
+                                self._servo_fault = self._servo_fault or "未收到本次会话停稳或未发令的完整证明"
                                 slot["result"] = {**result, "ok": False, "state": "error",
                                                   "message": self._servo_fault, "stop_fault": self._servo_fault}
                             elif action == "open" and result.get("ok") is False:
-                                self._servo_session = None  # Rejected before claiming the input source.
-                            elif (action in ("close", "info") and result.get("ok") is True
-                                  and result.get("state") == "idle"
-                                  and (result.get("standstill_confirmed") is True or (
-                                      action == "close" and "published" in result and result["published"] is None
-                                      and "standstill_confirmed" in result and result["standstill_confirmed"] is None))):
-                                self._servo_session = None
+                                self._servo_session = self._servo_conn = None  # No claim made.
                     slot["done"].set()
         elif kind == "done":
             _, action_id, status, result = event

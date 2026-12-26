@@ -101,7 +101,7 @@ def test_core_subscriber_and_vendor_commands():
         code = call("info")["confirmation_id"]
         assert call("config", dry_run=False, confirm=True, confirmation_id=code)["confirmation_valid"]
         result = call("start", input_topic="/q1_test/cmd")
-        assert result["state"] == "running", (result.get("message"), result.get("vendor"))
+        assert result["state"] == "ready", (result.get("message"), result.get("vendor"))
         wait_until(pub.get_subscription_count)
         for seq, (vx, wz) in enumerate(((.2, .2), (.2, -.2), (0., -.2), (0., 0.)), 1):
             time.sleep(.06)
