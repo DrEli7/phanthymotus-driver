@@ -104,6 +104,55 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+## 启元 Q1 探索版 · Navi 底盘速度伺服 `loco_servo`
+
+用于接收 Navi 的机身速度流。默认可搜索、只空跑，启动驱动不会订阅或发令。
+
+1. 在主驱动的画布中添加 `loco_state`、Navi 和 `loco_servo`。将 `loco_state` 的
+   `state/odom` 接到 Navi，将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到
+   本卡。不要接摄像头、head_cmd 或第二路速度。按 Navi 要求另接视觉检测与深度数据。
+   本机头部单目视频本身不提供深度。未接深度时，Navi 会报告只支持转向。
+2. 在本卡画布配置中保留 `dry_run=true`、`confirm=false` 并启动。检查 `info` 的
+   `input_topic`、`control_interface`、`last_command`、`target` 和 `sink`。
+   先验证前进、转向，再仅转向、全零、断流。目标应逐步变化，取消某轴时该轴立即为零，
+   断流后回零。空跑只检查指令，不访问运控接口，不验证机器人可移动。
+3. 部署配置由 `CONFIG_PATH` 指定，缺省取随包 `config.yaml`。驱动启动时读取
+   `loco_servo.enabled` 和 `loco_servo.allow_live`，旧配置缺项分别按 true 和 false。
+   明确关闭注册后不提供该工具。仅在现场另行授权、完成安全检查的部署中才可允许实机。
+   实机还需在画布显式设置布尔值 `dry_run=false` 和 `confirm=true`，下次启动生效。
+   停止、暂停和中断都会关闭订阅。暂停后的 `resume` 仅重新空跑。模型只能查看和暂停。
+4. 实机启动前，容器读取电池、原始运控状态及里程计，并经原厂服务核对走跑模式和当前输入源。
+   只接受已处于双足走跑、直立静止、未跌倒、未提起、未牵手、播放器空闲且没有其他控制源的状态。
+   不切模式、不起立、不解急停。首次有效非零帧只用来注册独立低优先级信源并发零握手，
+   不缓存该目标。下一帧还需原厂服务与运控反馈一致确认控制权，才能发非零速度。
+   运行期间与定时移动、相对移动、腰部、预设动作、录制回放互斥。
+5. 检查 `info.vendor` 的 `command`、`published` 和 `feedback.axes`。前两项记录指令及发布值，
+   实测速度来自 `/odom`。控制权丢失、状态异常或租期耗尽时请求零速并释放信源。
+   先看 `stopping`，再查 `info.vendor.standstill_confirmed`。运控与里程计各自的源时间和接收时间
+   必须在停车后都覆盖连续 0.6 秒静止。重复样本不延长静止时长，乱序或过期会打断计时。
+   停车 4 秒未确认、零速发布失败或信源释放未确认都会锁住底盘。主进程保留本次运动权，
+   查询到停稳且会话已关闭才允许其他动作。厂家进程退出或通信结果未知不能自动解除联锁。
+   出现 `stop_fault` 时停止测试，
+   由现场人员核实状态，不能以重复启动、连续试发或发布成功代替停稳确认。
+
+### 协议与适用范围
+
+- 订阅 Core 域 `std_msgs/msg/String`，仅接受 `motus.control/1`、`twist`、
+  `base_link` 六轴 `[vx, vy, vz, wx, wy, wz]`。前进、左移各限 ±0.5 m/s，
+  左转限 ±1 rad/s，另外三轴固定为零。沿用 `loco` 的最小非零指令 0.2 和轴向上限，
+  每步至多增加一个最小指令，反转先消除旧方向残余。这些是软件限制，实际步态死区尚未标定。
+  建议 10 Hz，最大步进频率 20 Hz，指令最长 300 ms、观测最长 500 ms，跨进程不续期。
+- [《启元 Q1 探索版用户手册》](https://www.qyro.com/download-file.html?id=18) 第 18 页给出
+  站立尺寸 88 × 39 × 18 cm。按静态外接矩形声明半宽 0.195 m、半长 0.09 m，
+  标为 `estimate`。步态摆动、转身范围与外设仍需现场核对。手册第 14、44 页与
+  [SDK](https://github.com/PrimebotTech/primebot-q1-sdk) 的 `McAction` 区分急停阻尼、
+  零力矩和正常走跑。容器只接受模式号 1002、名称 `BIPED_WALK_RUN`、运行值 100 一致的响应，
+  不推断独立硬件急停开关读数。
+- 速度反馈直接取 `odom → base_link` 的前后、横向及偏航三轴。要求源和接收年龄均不超过
+  500 ms，电池不超过 5 秒、电量高于 25% 且无充电及故障信号。静止判据由现有相对移动
+  的 0.6 秒内 5 mm、1° 容差换算。需核实机载时钟同步、反馈噪声、空闲信源表示和握手回执。
+  未在 Q1 实机验证急停、控制权交接、制动时延、停稳距离或实际导航。
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.

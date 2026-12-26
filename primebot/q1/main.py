@@ -12,6 +12,7 @@ from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard, WaistCard
+from loco_servo import LocoServoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
 from tts import NativeTtsCard
@@ -23,9 +24,12 @@ def build_plugins(config, namespace, ros):
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     imu = ImuCard(namespace, ros)
+    servo = config.get("loco_servo", {})
+    enabled = isinstance(servo, dict) and servo.get("enabled", True) is True
+    allow_live = enabled and servo.get("allow_live") is True
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples,
-                                     imu_output=imu.samples, locomotion=True))
+                                     imu_output=imu.samples, locomotion=True, servo_live=allow_live))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
     # Reverse shutdown closes BatteryCard's vendor link before the telemetry queues.
     return [
@@ -38,6 +42,7 @@ def build_plugins(config, namespace, ros):
         NativeTtsCard(link),
         mic,
         LocoCard(link),
+        *([LocoServoCard(ros, link, allow_live)] if enabled else []),
         WaistCard(link),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),

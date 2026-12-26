@@ -1,0 +1,315 @@
+"""Q1 vendor-side lease. Only the single-threaded LinkSession calls this module."""
+import math
+import time
+
+from led import BATTERY_MAX_AGE_S, warnings_for
+from loco_servo import WATCHDOG_MS, W, X, Y, validate_values
+
+SOURCE = "phanthymotus_q1_navi"
+PRIORITY = 20  # SDK secondary development range 20–39, below rc/vr/app_proxy.
+ZERO = (0., 0., 0.)
+# Software standstill check using relative_motion's 5 mm / 1° over 0.6 s.
+QUIET_S = .6
+STILL = (.005 / QUIET_S, .005 / QUIET_S, math.radians(1) / QUIET_S)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def age(sample, name, maximum, report=None):
+    require(sample is not None, f"{name} 缺失")
+    received, msg = sample
+    stamp = msg.header.stamp
+    require(stamp.sec >= 0 and 0 <= stamp.nanosec < 1_000_000_000 and (stamp.sec or stamp.nanosec),
+            f"{name} 源时间戳无效")
+    elapsed = time.monotonic() - received
+    source_age = time.time() - stamp.sec - stamp.nanosec * 1e-9
+    require(min(elapsed, source_age) >= 0, f"{name} 时间戳超前")
+    seconds = max(elapsed, source_age)
+    if report is not None:
+        report["age_ms"] = round(seconds * 1000, 2)
+    require(seconds <= maximum, f"{name} 已过期，采样距今 {seconds:.3f} s，限值 {maximum:g} s")
+    return msg, seconds
+
+
+class NativeIO:
+    """A bounded read/claim/release path on the existing idle motion controller."""
+    def __init__(self, motion):
+        from aimdk_msgs.srv import GetCurrentInputSource, GetMcAction, SetMcInputSource
+        self.motion = motion
+        self.action, self.owner, self.source = GetMcAction, GetCurrentInputSource, SetMcInputSource
+        self.current = motion.node.create_client(GetCurrentInputSource, "/aimdk_5Fmsgs/srv/GetCurrentInputSource")
+
+    def call(self, client, request, deadline):
+        require(client.service_is_ready() and time.monotonic() < deadline, f"{client.srv_name} 不可用或已超时")
+        request.request.header.stamp = self.motion.node.get_clock().now().to_msg()
+        future = client.call_async(request)
+        try:
+            self.motion.executor.spin_until_future_complete(future, timeout_sec=max(0., deadline - time.monotonic()))
+            require(future.done() and time.monotonic() < deadline, f"{client.srv_name} 响应超时")
+            reply = future.result()
+            if client is self.motion.mode:
+                require(reply.header.code == 0, "GetMcAction 失败")
+            else:
+                from aimdk_msgs.msg import CommonState
+                status = reply.response
+                require(status.header.code == 0 and status.state.value == CommonState.SUCCESS,
+                        f"{client.srv_name} 未确认成功，状态 {status.state.value}")
+            return reply
+        finally:
+            if not future.done():
+                client.remove_pending_request(future)
+
+    def read(self, deadline):
+        info = self.call(self.motion.mode, self.action.Request(), deadline).info
+        owner = self.call(self.current, self.owner.Request(), deadline).input_source
+        return info, owner
+
+    def register(self, add, deadline):
+        from aimdk_msgs.msg import McInputAction
+        request = self.source.Request()
+        request.action.value = McInputAction.INPUTACTION_ADD if add else McInputAction.INPUTACTION_DELETE
+        request.input_source.name = SOURCE
+        if add:
+            request.input_source.priority = PRIORITY
+            request.input_source.timeout = WATCHDOG_MS
+        self.call(self.motion.source, request, deadline)
+
+    def publish(self, velocity):
+        require(self.motion.publisher.get_subscription_count() > 0, "原厂速度话题无订阅者")
+        self.motion.publish(velocity, source=SOURCE)
+
+
+def check_mode(info):
+    # McAction.msg: PASSIVE=1 and DAMPING=2 are both emergency modes.
+    # Require a positive, matching action number, string and RUNNING status.
+    require((info.current_action.value, info.action_desc, info.status.value) == (1002, "BIPED_WALK_RUN", 100),
+            f"未确认走跑模式，急停、保护或切换状态禁止驱动，当前 {info.action_desc}/{info.current_action.value}")
+
+
+def check_owner(owner, active):
+    if active:
+        require((owner.name, owner.priority, owner.timeout) == (SOURCE, PRIORITY, WATCHDOG_MS),
+                f"未确认本次控制权，当前输入源 {owner.name!r}")
+    else:
+        require(owner.name == "", f"其他输入源 {owner.name!r} 仍持有底盘")
+
+
+class ServoMotion:
+    def __init__(self, motion, io=None):
+        self.motion = motion
+        self.io = io or NativeIO(motion)
+        self.odom = self.battery = None
+        self.session = self.fault = self.stop_fault = None
+        self.registered = self.priming = False
+        self.velocity = None
+        self.expires = 0.
+        self.feedback = {}
+        self.last = {}
+        self.braking = self.brake_stamp_ns = self.last_closed = None
+        self.quiet = {}
+        self.standstill = self.brake_error = None
+
+    @property
+    def busy(self):
+        return bool(self.session or self.stop_fault or self.braking is not None)
+
+    def observe_odom(self, msg):
+        self.odom = time.monotonic(), msg
+
+    def observe_battery(self, msg):
+        self.battery = time.monotonic(), msg
+
+    def check(self, stationary, owner, rpc_deadline=None):
+        limits = STILL if stationary else (X, Y, W)
+        self.feedback = {"axes": {axis: {"value": None, "limit": limit, "unit": unit}
+                                  for axis, limit, unit in zip(("vx", "vy", "wz"), limits, ("m/s", "m/s", "rad/s"))},
+                         "age_ms": None}
+        if rpc_deadline is not None:
+            info, current = self.io.read(rpc_deadline)
+            check_mode(info)
+            check_owner(current, owner)
+        odom, elapsed = age(self.odom, "/odom", .5, self.feedback)
+        require((odom.header.frame_id, odom.child_frame_id) == ("odom", "base_link"), "/odom 坐标系冲突")
+        pose = odom.pose.pose
+        p, q = pose.position, pose.orientation
+        require(all(map(math.isfinite, (p.x, p.y, p.z))) and
+                math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=.001), "/odom 位姿无效")
+        twist = odom.twist.twist
+        issues = []
+        for axis, value in zip(("vx", "vy", "wz"), (twist.linear.x, twist.linear.y, twist.angular.z)):
+            item = self.feedback["axes"][axis]
+            if not math.isfinite(value):
+                issues.append(f"/odom {axis} 无效")
+            else:
+                item["value"] = value
+                if abs(value) > item["limit"]:
+                    issues.append(f"/odom {axis} 实测 {value:g} {item['unit']} 超限 {item['limit']:g}，采样距今 {elapsed:.3f} s")
+        require(not issues, "，".join(issues))
+        state, _ = age(self.motion.sample, "运控状态", .5)
+        check_mode(state.action_info)
+        require(state.form_state.current_form == 2 and not state.is_fallen and not state.lift_state.is_lifted,
+                "非双足、跌倒或被提起")
+        roll, pitch = state.posture.roll, state.posture.pitch
+        require(math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85,
+                "机身未直立")
+        require(state.motion_status.player_state.value == 0 and state.held_state.hand_held == 1
+                and not state.held_state.is_held, "姿态动作、牵手或牵手状态未知")
+        require(state.fsm_state.current_state in ((2,) if stationary else (2, 3)), "运控状态机未就绪")
+        require(not stationary or not state.is_moving, "机器人仍在移动")
+        if owner is not None:
+            check_owner(state.input_source, owner)
+        battery, _ = age(self.battery, "电池", BATTERY_MAX_AGE_S)
+        pct, bits = battery.remaining_capacity_percentage, battery.status
+        require(type(pct) is int and 0 <= pct <= 100 and type(bits) is int and bits >= 0, "电池反馈无效")
+        warnings, known = warnings_for((self.battery[0], {"percentage": pct, "status_bits": bits}), time.monotonic())
+        require(not battery.power_request and not bits & (1 | 1 << 25 | 1 << 26), "充电、连接充电器或关机请求")
+        require(known and not warnings, "电池状态不允许移动 " + "、".join(warnings))
+
+    def stop(self, reason=None):
+        self.fault = self.fault or reason
+        if self.registered:
+            errors = []
+            if not self.stop_fault:
+                try:
+                    self.io.publish(ZERO)
+                    self.velocity = ZERO
+                except Exception as exc:
+                    errors.append(f"零速发布失败 {exc}")
+            try:
+                self.io.register(False, time.monotonic() + .1)
+            except Exception as exc:
+                errors.append(f"释放输入源失败 {exc}")
+            self.registered = self.priming = False
+            if errors:
+                self.stop_fault = "，".join(([self.stop_fault] if self.stop_fault else []) + errors)
+            self.braking = time.monotonic()
+            self.brake_stamp_ns = math.ceil(time.time() * 1e9)
+            self.quiet.clear()
+            self.standstill = False
+
+    def _confirmed_still(self):
+        # A repeated header is the same observation, even if DDS delivered
+        # it again. Require overlapping source AND arrival windows on both
+        # streams. Do not bridge backwards time or gaps beyond freshness.
+        for name, (received, message) in (("运控", self.motion.sample), ("/odom", self.odom)):
+            stamp = message.header.stamp
+            ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+            require(ns > self.brake_stamp_ns and received > self.braking, f"{name} 尚未收到停车后的样本")
+            if name in self.quiet:
+                first, first_rx, previous, previous_rx = self.quiet[name]
+                require(ns >= previous and received >= previous_rx, f"{name} 时间戳倒退")
+                if ns == previous:
+                    continue
+                require(ns - previous <= 500_000_000 and received - previous_rx <= .5,
+                        f"{name} 静止采样间隔超过 500 ms")
+            else:
+                first, first_rx = ns, received
+            self.quiet[name] = first, first_rx, ns, received
+        starts, arrivals, ends, latest = zip(*self.quiet.values())
+        return (min(ends) - max(starts) >= int(QUIET_S * 1e9)
+                and min(latest) - max(arrivals) >= QUIET_S)
+
+    def tick(self):
+        if self.registered:
+            try:
+                require(time.monotonic() < self.expires, "速度或观测过期，已请求停车，须停止后重新启动")
+                self.check(False, None if self.priming else True)
+            except Exception as exc:
+                self.stop(str(exc))
+        elif self.braking is not None and not self.stop_fault:
+            try:
+                self.check(True, False)
+                self.brake_error = None
+                if self._confirmed_still() and time.monotonic() - self.braking <= 4:
+                    self.braking = None
+                    self.standstill = True
+            except Exception as exc:
+                self.quiet.clear()
+                self.brake_error = str(exc)
+            if self.braking is not None and time.monotonic() - self.braking > 4:
+                self.stop_fault = "停车后 4 秒未确认停稳 " + (self.brake_error or "静止反馈不足")
+
+    def frame(self, payload, deadline):
+        values = payload["values"]
+        validate_values(values)
+        velocity = values[0], values[1], values[5]
+        expires = payload["expires"]
+        now = time.monotonic()
+        require(math.isfinite(expires) and now < expires <= now + WATCHDOG_MS / 1000, "速度帧已过期或租期无效")
+        deadline = min(deadline, expires)
+        if not self.registered:
+            if velocity == ZERO:
+                return
+            # No velocity command, including a nonzero retained target, is
+            # queued while the firmware is assigning ownership.
+            self.check(True, False, deadline)
+            require(time.monotonic() < deadline, "申请输入源前速度帧已过期")
+            try:
+                self.io.register(True, deadline)
+            except Exception as exc:
+                # ADD can finish after its RPC deadline. Never delete a
+                # possibly pre-existing source or retry an ambiguous claim.
+                self.stop_fault = f"输入源注册结果未确认 {exc}"
+                raise
+            self.registered = self.priming = True
+            self.publish(ZERO)
+            self.expires = expires
+            return
+        if self.priming:
+            self.check(True, True, deadline)
+        else:
+            self.check(False, True)
+        require(time.monotonic() < min(self.expires, deadline), "发送前速度帧或前一租期已过期")
+        self.publish(velocity)
+        self.priming = False
+        self.expires = expires
+
+    def publish(self, velocity):
+        try:
+            self.io.publish(velocity)
+            self.velocity = velocity
+        except Exception as exc:
+            if velocity == ZERO:
+                self.stop_fault = f"零速发布失败 {exc}"
+            raise
+
+    def status(self):
+        reason = self.stop_fault or self.fault
+        state = ("error" if reason else "stopping" if self.braking is not None else
+                 "priming" if self.priming else "running" if self.session else "idle")
+        return {"ok": not reason, "state": state, "message": reason,
+                "feedback": self.feedback, "published": list(self.velocity) if self.velocity and not self.stop_fault else None,
+                "standstill_confirmed": self.standstill, "brake_error": self.brake_error,
+                "execution_confirmed": False, "command": self.last, "stop_fault": self.stop_fault}
+
+    def handle(self, token, action, payload, deadline):
+        self.tick()
+        if action == "open":
+            if self.busy or not token or time.monotonic() >= deadline:
+                return {"ok": False, "message": self.stop_fault or "底盘忙、停车未确认或会话无效"}
+            self.session, self.fault, self.last = token, None, {}
+            self.velocity = self.standstill = self.brake_error = None
+            try:
+                self.check(True, False, deadline)
+            except Exception as exc:
+                self.fault = str(exc)
+                self.session = None
+        elif token == self.last_closed and token and action in ("info", "close") and not self.session:
+            return self.status()
+        elif not token or token != self.session:
+            return {"ok": False, "message": "伺服会话不匹配或厂家进程已重启"}
+        elif action == "close":
+            self.stop()
+            if not self.stop_fault:
+                self.last_closed = token
+                self.session = self.fault = None
+        elif action == "frame" and not self.fault and not self.stop_fault:
+            self.last = {"source": payload.get("source"), "seq": payload.get("seq")}
+            try:
+                self.frame(payload, deadline)
+            except Exception as exc:
+                self.stop(str(exc))
+        return self.status()

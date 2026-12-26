@@ -34,11 +34,12 @@ def battery_state(msg):
 class LinkSession:
     """Child-side command handling, separate from ROS so it can be tested with a fake transport."""
 
-    def __init__(self, transport, send, motion=None, light=None):
+    def __init__(self, transport, send, motion=None, light=None, servo=None):
         from preset_postures import PresetController, MotionTracker
         self._controller, self._tracker_type = PresetController, MotionTracker
         self.transport, self.send = transport, send
         self.motion = motion
+        self.servo = servo
         self.light = light
         self.tracker = self.tracker_id = self.outcome = None
         transport.on_common = self.observe
@@ -48,10 +49,21 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "servo":
+            token, action, data = payload
+            if self.servo is None:
+                result = {"ok": False, "message": "未授权实机伺服"}
+            elif self.tracker is not None or self.motion.state.get("busy") is not False:
+                result = {"ok": False, "message": "移动、腰部或姿态动作正在执行"}
+            else:
+                result = self.servo.handle(token, action, data, deadline)
+            self.send(("reply", rid, result))
+            return
+        reserved = self.servo is not None and self.servo.busy
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
             # caller's deadline (and therefore never entered _tracked).
-            idle = (self.tracker is None and self.motion is not None
+            idle = (not reserved and self.tracker is None and self.motion is not None
                     and self.motion.state.get("busy") is False)
             self.send(("reply", rid, {"body_idle": idle}))
             return
@@ -67,7 +79,12 @@ class LinkSession:
             action, args = payload
             completion = args.pop("_completion", None)
             try:
-                if time.monotonic() >= deadline:
+                if reserved and action == "stop_move":
+                    self.servo.stop("移动卡请求停车")
+                    result = self.servo.status()
+                elif reserved and action not in ("info", "status", "start", "stop"):
+                    result = {"error": "伺服占用底盘或停车未确认", "accepted": False}
+                elif time.monotonic() >= deadline:
                     result = {"error": "移动卡请求已超时"}
                 elif completion is not None and self.tracker is not None:
                     result = {"error": "姿态动作仍在执行，请等机器人站稳"}
@@ -80,6 +97,10 @@ class LinkSession:
             finally:
                 if completion is not None:
                     completion.close()
+            return
+        if reserved:
+            self.send(("reply", rid, {"state": "busy", "accepted": False, "execution_confirmed": False,
+                                     "message": "伺服占用底盘或停车未确认"}))
             return
         if self.motion is not None and self.motion.state["busy"]:
             # A preset RPC must not occupy the link while stop_move is needed.
@@ -121,6 +142,8 @@ class LinkSession:
         self.send(("reply", rid, result))
 
     def tick(self):
+        if self.servo is not None:
+            self.servo.tick()
         if self.light is not None:
             self.light.tick()
         if self.tracker is None:
@@ -133,10 +156,10 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None, locomotion=False, servo_live=False):
     from common import logsafe
     logsafe.install(check_fd=False)
-    motion = speech = None
+    motion = speech = servo = None
     from sdk_network import vendor_node
     try:
         try:
@@ -154,22 +177,28 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             from preset_robot import RobotTransport
             from tts import TtsSession
 
-            node.create_subscription(
-                Bms, BMS_TOPIC,
-                lambda msg: conn.send(("battery", (time.monotonic(), battery_state(msg)))),
-                qos_profile_sensor_data)
+            def observe_battery(msg):
+                if servo is not None:
+                    servo.observe_battery(msg)
+                conn.send(("battery", (time.monotonic(), battery_state(msg))))
+
+            node.create_subscription(Bms, BMS_TOPIC, observe_battery, qos_profile_sensor_data)
             if locomotion:
                 from motion import MotionController
                 from nav_msgs.msg import Odometry
 
                 motion = MotionController()
+                if servo_live is True:
+                    from servo_motion import ServoMotion
+                    servo = ServoMotion(motion)
                 node.create_subscription(Odometry, "/torso_imu_orientation", motion.feedback.observe_imu,
                                          qos_profile_sensor_data)
             if loco_state_output is not None:
                 from aimdk_msgs.msg import McCommonState
                 from loco_state import LocoStateReader
 
-                state = LocoStateReader(node, loco_state_output, motion.feedback.observe if motion else None)
+                state = LocoStateReader(node, loco_state_output, motion.feedback.observe if motion else None,
+                                        servo.observe_odom if servo else None)
 
                 def observe_motion(msg):
                     state.observe_motion(msg)
@@ -179,7 +208,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
+            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send), servo)
             speech = TtsSession(node, conn.send)
             inbox, closing = deque(), False
 
@@ -226,6 +255,8 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
                 rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
                 session.tick()
         finally:
+            if servo is not None:
+                servo.stop("厂家连接关闭")
             if speech is not None:
                 speech.close()
             if motion is not None:
@@ -262,6 +293,9 @@ class VendorLink:
         self._pending = {}
         self._tracked = set()
         self._teaching_id = None  # Owned here, survives vendor-link child restarts.
+        # The child can lose the only remaining proof of a physical stop.
+        # Keep the reservation in the parent until the same session releases it.
+        self._servo_session = self._servo_fault = None
         self._battery = None
         self._unreachable = None
         self.on_done = lambda action_id, status, result: None
@@ -318,7 +352,7 @@ class VendorLink:
             return False
         try:
             if (not self._ready or self._closing.is_set() or self._teaching_id is not None
-                    or self._call.locked() or self._tracked):
+                    or self._servo_session is not None or self._call.locked() or self._tracked):
                 return False
             # Reserve before probing the child so a manual movement cannot
             # queue behind the probe. Roll back on any failed or lost probe.
@@ -350,7 +384,7 @@ class VendorLink:
         reserving = kind == "reserve_teaching"
         # stop_motion can issue DEFAULT_POS or a mode switch. No preset can
         # be active under a teaching reservation, so never reset the arms here.
-        changes_pose = kind in ("motion", "stop_motion") or (
+        changes_pose = kind in ("motion", "stop_motion") or (kind == "servo" and payload[1] in ("open", "frame")) or (
             kind == "locomotion" and payload[0] not in ("info", "status", "start", "stop", "stop_move"))
         if exclusive:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
@@ -374,6 +408,9 @@ class VendorLink:
                 # A reservation may have started while we waited for _call.
                 if changes_pose and self._teaching_id is not None:
                     return teaching_busy
+                if self._servo_session is not None and (reserving or changes_pose and kind != "servo"):
+                    return {"state": "busy", "accepted": False, **none_sent,
+                            "message": self._servo_fault or "伺服占用底盘或停车未确认"}
                 if cancelled is not None and cancelled.is_set():
                     return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}
                 if not self._ready or self._closing.is_set():
@@ -392,17 +429,29 @@ class VendorLink:
                     return {"state": "busy", **none_sent, "message": "请求过多，本次未发送"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
+                if kind == "servo":
+                    token, action, _ = payload
+                    if self._servo_fault and action != "close":
+                        return {"ok": False, "state": "error", "stop_fault": self._servo_fault,
+                                "message": self._servo_fault}
+                    if action == "open" and token and self._servo_session is None:
+                        self._servo_session = token
+                    elif action == "open" or not token or token != self._servo_session:
+                        return {"ok": False, "state": "error", "message": "伺服会话不匹配或尚未释放"}
+                    slot["servo"] = token, action
                 if light and payload is not None:
                     # On IPC failure we cannot tell whether call_async reached the controller.
                     slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
                 self._pending[rid] = slot
-                if exclusive and not reserving:
+                if exclusive and not reserving and kind != "servo":
                     self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
                     conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
+                    if kind == "servo":
+                        self._servo_fault = "厂家通信中断，未确认停车"
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}
             finally:
@@ -423,6 +472,10 @@ class VendorLink:
                 return slot["result"]
             if kind == "status":
                 return {"state": "unavailable", **none_sent, "message": "状态查询超时，机身状态暂不可用"}
+            if kind == "servo":
+                with self._lock:
+                    if self._servo_session == token:
+                        self._servo_fault = "厂家伺服请求超时，未确认停车"
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                     "message": "请求超时，结果未知；不自动重试"}
         finally:
@@ -480,6 +533,22 @@ class VendorLink:
                     if event[2].get("tracking"):
                         self._tracked.add(event[2]["tracking"])
                     slot["result"] = event[2]
+                    if "servo" in slot:
+                        token, action = slot["servo"]
+                        result = event[2]
+                        if token == self._servo_session:
+                            self._servo_fault = self._servo_fault or result.get("stop_fault")
+                            if self._servo_fault:
+                                slot["result"] = {**result, "ok": False, "state": "error",
+                                                  "message": self._servo_fault, "stop_fault": self._servo_fault}
+                            elif action == "open" and result.get("ok") is False:
+                                self._servo_session = None  # Rejected before claiming the input source.
+                            elif (action in ("close", "info") and result.get("ok") is True
+                                  and result.get("state") == "idle"
+                                  and (result.get("standstill_confirmed") is True or (
+                                      action == "close" and "published" in result and result["published"] is None
+                                      and "standstill_confirmed" in result and result["standstill_confirmed"] is None))):
+                                self._servo_session = None
                     slot["done"].set()
         elif kind == "done":
             _, action_id, status, result = event
@@ -495,6 +564,8 @@ class VendorLink:
         conn.close()
         with self._lock:
             self._ready = False
+            if self._servo_session is not None:
+                self._servo_fault = self._servo_fault or "厂家进程退出，未确认停车，底盘保持锁止"
             self._conn = self._process = None
             pending, self._pending = self._pending, {}
             tracked, self._tracked = self._tracked, set()
