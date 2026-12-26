@@ -178,8 +178,9 @@ class ControlSink:
         max_ttl_ms: optional upper bound on the requested lifetime.
         future_tolerance_ms: optional maximum lead for command and observation stamps.
         require_observation: reject commands without an observation timestamp.
-        reject_raw_bounds: also reject out-of-range inputs before step
-            clamping. Disabled by default to preserve the legacy order.
+        reject_raw_bounds: reject out-of-range inputs before step clamping
+            and arbitration. Rejected inputs neither advance seq nor acquire
+            the channel. Disabled by default to preserve the legacy order.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
     """
@@ -268,7 +269,9 @@ class ControlSink:
         """Screen a request without applying, consuming seq or reserving priority.
 
         Returns a rejection or None. Read-only unless the caller explicitly
-        counts a discarded packet. A successful check is not an authorization:
+        counts a discarded packet. Set record_rejection only if returning
+        immediately on rejection. Resubmitting it would count it twice.
+        A successful check is not an authorization:
         submit rechecks the request, arbitrates and enforces output limits.
         """
         result = self._validate_request(message)

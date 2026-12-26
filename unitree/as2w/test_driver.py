@@ -142,7 +142,7 @@ class TestDriverContracts(unittest.TestCase):
     def setUpClass(cls):
         _install_device_stubs()
         cls.camera_specs = _load("camera_specs", ROOT / "camera_specs.py")
-        cls.device = _load("as2w_device_under_test", ROOT / "device.py")
+        cls.device = _load("unitree.as2w.device", ROOT / "device.py")
         cls.multimedia = _load("as2w_multimedia_under_test", ROOT / "multimedia.py")
         cls.vision = _load("as2w_vision_capture_under_test", ROOT / "vision_capture.py")
         cls.spatial = _load("as2w_spatial_under_test", ROOT / "controlled_spatial.py")
@@ -2848,6 +2848,76 @@ class TestDriverContracts(unittest.TestCase):
         s.dispatch("stop", {})
         self.assertIn("3104", s.dispatch("start", {"input_topic": "/cmd"})["message"])
         self.assertEqual([], proxy.moves)
+
+    def test_navi_brake_expiry_survives_loco_stop_error_without_owner(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        clock = [1000]
+        s._sink._clock = lambda: clock[0]
+        s._on_message(self._velocity_message(ttl_ms=200))
+        loco._stop_error = "StopMove 返回 3104"
+        clock[0] += 201
+        s._tick()
+        self.assertEqual(1, proxy.stops)
+        self.assertFalse(any(s._last_output))
+        self.assertEqual("paused", s.dispatch("info", {})["state"])
+        self.assertIn("3104", s.dispatch("resume", {})["message"])
+        s._on_message(self._velocity_message(2))
+        self.assertEqual(1, len(proxy.moves))
+
+    def test_navi_brake_retries_only_when_explicitly_stopped_after_two_failures(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        s._on_message(self._velocity_message())
+        with patch.object(proxy, "StopMove", return_value=3104) as stop:
+            self.assertEqual("error", loco.dispatch("stop", {})["state"])
+            calls = stop.call_count
+            self.assertEqual("paused", s.dispatch("info", {})["state"])
+            self.assertIn("3104", s.dispatch("info", {})["stop_error"])
+            s._tick()
+            self.assertEqual(calls, stop.call_count)
+        self.assertEqual("idle", s.dispatch("stop", {})["state"])
+        self.assertEqual(1, proxy.stops)
+        self.assertTrue(loco.is_moving())
+        self.assertIn("3104", s.dispatch("start", {"input_topic": "/cmd"})["message"])
+        self.assertEqual("idle", loco.dispatch("stop", {})["state"])
+        self.assertFalse(loco.is_moving())
+
+    def test_navi_brake_denied_by_owner_does_not_acknowledge_zero(self):
+        for owner in ("loco", "special_motion", "controlled_spatial"):
+            with self.subTest(owner=owner):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                s._on_message(self._velocity_message())
+                if owner == "loco":
+                    loco._chassis_action_id = "other"
+                elif owner == "special_motion":
+                    s.attach_special_motion(types.SimpleNamespace(is_running=lambda: True))
+                else:
+                    s.attach_controlled_spatial(types.SimpleNamespace(is_navigating=lambda: True))
+                before = s.dispatch("info", {})
+                s._on_message(self._velocity_message(2, values=[0] * 6))
+                info = s.dispatch("info", {})
+                self.assertEqual(0, proxy.stops)
+                self.assertEqual(before["applied"], info["applied"])
+                self.assertEqual(before["holds"], info["holds"])
+                self.assertEqual("REFUSED", info["last"]["verdict"])
+                self.assertIn(owner, info["last"]["reason"])
+                self.assertNotIn("output", info["last"])
+                self.assertFalse(any(s._last_output))
+                self.assertEqual("paused", info["state"])
+
+    def test_navi_brake_flat_and_package_imports_use_same_motion_table(self):
+        with patch.dict(sys.modules, device=self.device):
+            flat = _load("flat_loco_servo", ROOT / "loco_servo.py")
+            with patch.object(self.device.LocoPlugin, "motion_allowed", return_value=False) as gate:
+                for module in (flat, self.loco_servo):
+                    card = module.LocoServoPlugin({}, "test", None, _Proxy())
+                    self.assertTrue(card._posture_problem())
+                self.assertEqual(2, gate.call_count)
 
     def test_navi_stop_retry_cannot_interrupt_a_different_owner(self):
         s, proxy = self._started_servo()

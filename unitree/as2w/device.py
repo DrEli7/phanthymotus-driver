@@ -801,12 +801,16 @@ class LocoPlugin:
             return "controlled_spatial"
         return ""
 
-    def is_moving(self):
-        """Also reserve the chassis during asynchronous posture transitions."""
+    def owns_chassis(self):
+        """A writer or active transition that another card must not stop."""
         with self._lock:
             return (self._moving or self._stop is not None
                     or self._transition_stop is not None
-                    or self._chassis_action_id is not None or bool(self._stop_error))
+                    or self._chassis_action_id is not None)
+
+    def is_moving(self):
+        """Deny new motion on an unconfirmed stop, even without a writer."""
+        return self.owns_chassis() or bool(self._stop_error)
 
     def busy_reason(self):
         with self.motion_lock:
@@ -1446,7 +1450,7 @@ class LocoPlugin:
             self._stop_continuous()
             self._moving_owner = None
             result = self._launch_chassis_action(
-                action, self._stop_then_posture, action, state_name, already_stopped,
+                action, self._stop_then_stand_down, state_name, already_stopped,
                 stop_pending=not already_stopped)
             if result["accepted"]:
                 result.update(current_state=state_name, transition="stop_move_then_stand_down")
@@ -1593,8 +1597,9 @@ class LocoPlugin:
             "suggested_actions": [
                 "get_state", "retry_stop", "balance_stand"]})
 
-    def _stop_then_posture(self, action_id, action, state_name, already_stopped):
-        """Serialize StopMove before a posture command from a walking FSM."""
+    def _stop_then_stand_down(self, action_id, state_name, already_stopped):
+        """Serialize StopMove before StandDown from a walking FSM."""
+        action = "stand_down"
         with self.motion_lock:
             if self._chassis_action_id != action_id:
                 return

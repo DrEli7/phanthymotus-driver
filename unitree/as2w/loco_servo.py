@@ -377,9 +377,9 @@ class LocoServoPlugin:
             if not self._running or self._paused:
                 return False
             self._paused = True
-            self._hold()
+            held = self._hold()
         print(f"[loco_servo] paused by explicit command: {reason}", flush=True)
-        return not self._stop_error
+        return held
 
     def pause_for_posture(self, action):
         """Distinguish a successful StopMove from an inert dry-run pause."""
@@ -586,7 +586,7 @@ class LocoServoPlugin:
                 }
             if isinstance(command, dict):
                 self._last_command["seq"] = command.get("seq")
-            if outcome.applied and not self._stop_error:
+            if outcome.applied and self._last_command["verdict"] in ("APPLIED", "CLAMPED"):
                 self._last_command["output"] = list(self._last_output)
 
     def _tick(self, session=None):
@@ -627,11 +627,16 @@ class LocoServoPlugin:
                 vx = vy = 0.0
             if not (vx or vy or wz):
                 # Reached only after the normal seq, TTL and priority checks.
-                self._hold()
-                if not self._stop_error:
+                if self._hold():
                     self._applied += 1
+                elif not self._stop_error:
+                    self._refused += 1
                 return
             cmd, problem = self._pending if self._pending is not None else (None, self._posture_problem())
+            if self._loco is not None and self._loco.is_moving():
+                problem = self._loco.busy_reason()
+            elif self._other_owner():
+                problem = "其他控制器正在占用底盘"
             if not problem and cmd is not None:
                 # GetState is synchronous; a valid packet can expire mid-RPC.
                 now = int(time.time() * 1000)
@@ -673,11 +678,21 @@ class LocoServoPlugin:
 
     def _hold(self):
         with self._lock:
-            # A paused policy no longer owns the chassis. Its watchdog or
-            # shutdown must not stop a subsequent explicit loco movement.
-            if (self._loco is not None and self._loco.is_moving()) or self._other_owner():
-                return
             self._window = object()
+            owner = ("loco" if self._loco is not None and self._loco.owns_chassis()
+                     else self._other_owner())
+            if owner:
+                # Forget the old ramp without claiming the new writer stopped.
+                self._paused = True
+                self._last_output = ZERO
+                if self._sink is not None and self._pending is None:
+                    self._sink.rebase(ZERO)
+                self._last_command = {"verdict": "REFUSED", "at": time.time(),
+                                      "reason": f"{owner} 正在占用底盘，未发出伺服停车请求"}
+                return False
+            if self._loco is not None and self._loco.is_moving():
+                # A stop fault blocks movement, never this card's own brake.
+                self._paused = True
             self._holds += 1
             if not self._dry_run:
                 try:
@@ -692,8 +707,9 @@ class LocoServoPlugin:
                     self._stop_error = f"StopMove 返回 {ret}，未确认停止，请现场核实"
                     self._last_command = {"verdict": "SDK_ERROR", "reason": self._stop_error,
                                           "at": time.time()}
-                    return
+                    return False
                 self._stop_error = ""
             self._last_output = ZERO
             if self._sink is not None and self._pending is None:
                 self._sink.rebase(ZERO)
+            return True
