@@ -53,14 +53,17 @@ def s10_device(servo, monkeypatch):
 
 
 def command(plugin, values, seq=1, stamp=None):
+    stamp = plugin._barrier_ms + 1 if stamp is None else stamp
     return {'schema': 'motus.control/1', 'mode': 'twist', 'dof': 6,
             'source': 'test-policy', 'seq': seq, 'priority': 1,
-            'stamp_ms': getattr(plugin, '_barrier_ms', int(time.time() * 1000)) + 1 if stamp is None else stamp,
+            'stamp_ms': stamp, 'obs_stamp_ms': stamp,
             'ttl_ms': 500, 'values': list(values)}
 
 
 def submit(plugin, payload):
-    plugin._on_message(SimpleNamespace(data=json.dumps(payload)))
+    received_ns = time.monotonic_ns()
+    with plugin._lock:
+        plugin._receive(json.dumps(payload), received_ns)
 
 
 def test_default_start_and_restart_preserve_dry_run_without_native_calls(servo, monkeypatch):
@@ -1243,9 +1246,53 @@ def test_navi_expired_motion_brakes_before_next_input(servo, monkeypatch, zero_o
         assert servo.native.calls[count + 1][2]["X"] == pytest.approx(.03)
     else:
         assert p._paused and p._stop_pending and len(servo.native.calls) == count+1
+        elapsed[0] += 100
+        submit(p, command(p, twist, seq=3, stamp=stamp + elapsed[0]))
+        assert p._paused and p._stop_pending and len(servo.native.calls) == count+1
 
 
-@pytest.mark.parametrize("mount", ["packaged", "missing", "legacy", "off"])
+@pytest.mark.parametrize("source", ["mcp__actucore__navi", "external-vision", "test-policy"])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_s10_missing_observation_cannot_be_hidden_by_renaming_policy(servo, source, dry_run):
+    p = servo.plugin
+    assert p.dispatch("start", {"input_topic": "/nav/cmd", "dry_run": dry_run})["state"] == "ready"
+    count = len(servo.native.calls)
+    msg = {**command(p, [.2, 0, 0, 0, 0, .1]), "source": source}
+    msg.pop("obs_stamp_ms", None)
+    submit(p, msg)
+    assert p._last["verdict"] == "REJECTED" and "obs_stamp_ms" in p._last["reason"]
+    assert len(servo.native.calls) == count and p._applied == 0
+    submit(p, {**msg, "obs_stamp_ms": msg["stamp_ms"]})
+    assert p._last["verdict"] == "CLAMPED" and p._applied == 1
+    assert len(servo.native.calls) == count + (not dry_run)
+
+
+@pytest.mark.parametrize("field", ["topic_in", "input_bindings"])
+@pytest.mark.parametrize("declaration", [
+    {"mode": "relative"}, {"dof": 3}, {"schema": "motus.control/2"},
+    {"frame_id": "neck"}, {"units": {"angular": "degrees/s"}},
+    {"control_interface": {"format": "control/head_velocity"}},
+    {"control_interface": {"frame": "head_link"}},
+])
+def test_s10_rejects_inconsistent_binding_before_preparation(servo, field, declaration):
+    binding = {"topic": "/nav/cmd", "format": "control/velocity", **declaration}
+    result = servo.plugin.dispatch("start", {
+        "input_topic": "/nav/cmd", field: [binding], "dry_run": False})
+    assert result["state"] == "error"
+    assert not servo.native.calls and not servo.native.transport_checks
+
+
+@pytest.mark.parametrize("enabled", [1, "true", "false", None])
+def test_s10_malformed_enabled_is_reported_without_registering_servo(
+        servo, s10_device, monkeypatch, capsys, enabled):
+    from test_s10_pro_control import FakeNative
+    monkeypatch.setattr(s10_device, "BasicServerClient", FakeNative)
+    plugins = s10_device.build_plugins({"loco_servo": {"enabled": enabled}})
+    assert not any(isinstance(plugin, servo.module.S10LocoServoPlugin) for plugin in plugins)
+    assert "loco_servo.enabled" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mount", ["packaged", "missing", "legacy", "legacy-live", "off"])
 def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeypatch, mount):
     import yaml
     from common import logsafe
@@ -1262,8 +1309,10 @@ def test_navi_tool_registration_and_driver_entrypoint(servo, s10_device, monkeyp
     monkeypatch.setattr(s10_device, "BasicServerClient", lambda cfg: native)
     if mount == "missing":
         config.pop("loco_servo")
-    elif mount == "legacy":
+    elif mount in {"legacy", "legacy-live"}:
         config["loco_servo"].pop("enabled")
+        if mount == "legacy-live":
+            config["loco_servo"]["dry_run"] = False
     elif mount == "off":
         config["loco_servo"]["enabled"] = False
     plugins = main.build_plugins(config)
@@ -1295,11 +1344,11 @@ def test_navi_rechecks_lease_after_posture_and_at_the_socket(
     from deep_robotics.s10_pro.basic_server import BasicServerClient, decode_frame
     p = servo.plugin
     monkeypatch.setattr(p, "_read_loop", lambda: None)
-    assert p.dispatch("start", {"input_topic": "/nav/cmd", "dry_run": False})["state"] == "ready"
-    p._barrier_ms = 999
-    mono, wall = [1000], [1000]
-    monkeypatch.setattr(p, "_monotonic_ms", lambda: mono[0])
+    mono, wall = [1000], [999]
     monkeypatch.setattr(p, "_wall_ms", lambda: wall[0])
+    assert p.dispatch("start", {"input_topic": "/nav/cmd", "dry_run": False})["state"] == "ready"
+    wall[0] = 1000
+    monkeypatch.setattr(p, "_monotonic_ms", lambda: mono[0])
     sent, delays = [], []
     def delay():
         if not delays:
@@ -1336,6 +1385,7 @@ def test_navi_rechecks_lease_after_posture_and_at_the_socket(
 
 
 @pytest.mark.parametrize("fields", [
+    {"source": "  "}, {"source": "test-policy "},
     {"frame": "map"}, {"frame_id": "map"}, {"control_interface": {"frame": "map"}},
     {"source": "mcp__actucore__navi_head"}, {"source": "navi_head"},
 ])
@@ -1416,7 +1466,7 @@ def test_navi_cancelled_live_start_does_not_leak_into_a_new_config(servo, monkey
     {"control_interface": {"units": {"angular": "deg/s"}}},
     {"control_interface": {"mode": "position"}}, {"control_interface": {"dof": 3}},
     {"control_interface": {"joint_names": ["wz"] * 6}},
-    {"source": "mcp__actucore__other_head"}, {"source": "mcp__actucore__other"},
+    {"source": "mcp__actucore__other_head"}, {"source": "mcp__actucore__other", "obs_stamp_ms": None},
 ])
 def test_s10_declared_control_fields_must_match_body_twist(servo, fields):
     p = servo.plugin
@@ -1561,3 +1611,52 @@ def test_s10_wall_clock_rollback_does_not_weaken_config_barrier(servo, monkeypat
     wall[0] = 10001
     submit(p, command(p, [.2, 0, 0, 0, 0, 0], stamp=10001))
     assert p._last["verdict"] == "CLAMPED" and len(servo.native.calls) == sent + 1
+
+
+def test_s10_new_subscription_keeps_wall_floor_without_inheriting_sequence(servo, monkeypatch):
+    p = servo.plugin
+    wall = [10000]
+    monkeypatch.setattr(p, "_wall_ms", lambda: wall[0])
+    args = {"input_topic": "/nav/cmd", "dry_run": False}
+    assert p.dispatch("start", args)["state"] == "ready"
+    twist = [.2, 0, 0, 0, 0, 0]
+    submit(p, command(p, twist, seq=20, stamp=10001))
+    assert p._last["verdict"] == "CLAMPED"
+    assert p.dispatch("stop", {})["state"] == "idle"
+    wall[0] = 9900
+    assert p.dispatch("start", args)["state"] == "ready"
+    count = len(servo.native.calls)
+    submit(p, command(p, twist, seq=1, stamp=9901))
+    assert p._last["verdict"] == "DROPPED" and len(servo.native.calls) == count
+    assert p._last["reason"] == "command predates start/resume/config"
+    wall[0] = 10001
+    submit(p, command(p, twist, seq=1, stamp=10001))
+    assert p._last["verdict"] == "CLAMPED" and len(servo.native.calls) == count + 1
+
+
+def test_s10_expiry_during_apply_with_failed_brake_blocks_following_input(servo, monkeypatch):
+    p = servo.plugin
+    elapsed = [0]
+    monkeypatch.setattr(p, "_read_loop", lambda: None)
+    monkeypatch.setattr(p, "_wall_ms", lambda: 10000 + elapsed[0])
+    monkeypatch.setattr(p, "_monotonic_ms", lambda: 1000 + elapsed[0])
+    assert p.dispatch("start", {"input_topic": "/nav/cmd", "dry_run": False})["state"] == "ready"
+    twist = [.2, 0, 0, 0, 0, .1]
+    submit(p, command(p, twist))
+    assert p._applied == 1
+    count = len(servo.native.calls)
+    elapsed[0] = 100
+    def delay():
+        elapsed[0] += 201
+    def disabled(*args):
+        servo.native.calls.append(args)
+        return {"state": "disabled"}
+    with monkeypatch.context() as mp:
+        mp.setattr(servo.native, "send", disabled)
+        mp.setattr(p, "motion", SimpleNamespace(standing_problem=delay, is_moving=lambda: False))
+        submit(p, {**command(p, twist, seq=2, stamp=10100), "ttl_ms": 200})
+        assert p._last["verdict"] == "REFUSED" and "expired" in p._last["reason"]
+        assert not any(servo.native.calls[count][2].values())
+        submit(p, command(p, twist, seq=3, stamp=10301))
+        assert p._paused and p._stop_pending and p._applied == 1
+        assert len(servo.native.calls) == count + 1

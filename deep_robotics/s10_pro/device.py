@@ -1949,7 +1949,13 @@ def build_plugins(config, namespace=None, ros2=None):
     # The call-shaped cards also share the servo's chassis lifecycle lock.
     # Retain their arbitration even when the streaming card is not registered.
     servo_config = dict(config.get("loco_servo", {}))
-    servo_enabled = servo_config.pop("enabled", True) is True
+    if "enabled" not in servo_config and servo_config.get("dry_run") is False:
+        # Old mounts gain the card for inspection, never a live selection.
+        servo_config["dry_run"] = True
+    servo_enabled = servo_config.pop("enabled", True)
+    if type(servo_enabled) is not bool:
+        print("[s10] loco_servo.enabled 必须为布尔值 true 或 false，未注册底盘伺服卡", flush=True)
+        servo_enabled = False
     servo = S10LocoServoPlugin(native, ros2, motion, config=servo_config if servo_enabled else {})
     motion.attach_servo(servo)
     navigation = (S10NavigationPlugin(native)

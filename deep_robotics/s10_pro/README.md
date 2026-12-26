@@ -91,8 +91,10 @@ Dry-run loco_servo skips this transport handshake.
 ### 将 Navi 速度接到 S10 Pro
 
 1. 保留随包 `loco_servo.dry_run: true`，在画布搜索 `loco_servo`，把 Navi 的 `cmd`
-   （端口 0，`control/velocity`）接入本卡，只接一路。旧挂载缺少整段配置时默认注册并空跑，
-   `enabled: false` 则不注册。`driver.yaml` 是镜像支持的静态目录，禁用后目录中仍有
+   （端口 0，`control/velocity`）接入本卡，只接一路。旧挂载缺少整段配置或
+   `enabled` 时默认注册并空跑，即使旧文件里曾写入 `dry_run: false`。
+   `enabled: false` 则不注册，非布尔值也不注册并在启动日志提示配置错误。
+   `driver.yaml` 是镜像支持的静态目录，禁用后目录中仍有
    该名称，但运行时工具列表不再提供这张卡。底盘互斥仍然生效。
    画布通过 `input_topic` 或单元素 `input_topics` 传入话题，两者都指定时必须一致。
    未接线不会启动，也不会为错误接线准备模式或步态。
@@ -105,11 +107,14 @@ Dry-run loco_servo skips this transport handshake.
 3. 启动结果中的 `topic_in` 应与 `info.topic_in` 一致。查看 `control_interface`，核对 `motus.control/1` 速度帧
    `[vx, vy, vz, wx, wy, wz]`。仅前后 m/s 和偏航 rad/s 可动。先验证合法帧、单轴归零、
    全零，再检查超限、未来时间戳、过期与断流。空跑应只更新计数，不发送原厂速度。
-   头部输出、非 `base_link` 坐标系和不一致的接线均拒绝。帧中或回显的接口描述中写明的
+   头部端口、Core 的 `_head` 来源、非 `base_link` 坐标系和不一致的接线均拒绝。
+   仅连接可信的底盘速度源。没有附带端口信息、且伪装成底盘的直接 ROS 发布者无法靠名称识别。
+   接线绑定、帧中或回显的接口描述中写明的
    单位、模式和轴序须与底盘接口一致。用 `info.last_command` 的 `source`、`seq`
    核对同一来源和序号的处理结果。重新启动会清除上一订阅的末帧记录。
-4. Core 与驱动在同一主机，Unix 毫秒时间戳只允许 1 ms 取整差。Core 策略帧应携带
-   观测时间 `obs_stamp_ms`。启动、恢复或修改配置前已经到达订阅进程的排队帧会被丢弃，
+4. Core 与驱动在同一主机，Unix 毫秒时间戳只允许 1 ms 取整差。所有来源均须携带实际
+   观测时间 `obs_stamp_ms`，旧策略缺项也会拒绝，不能用发送时间掩盖过期观测。
+   启动、恢复或修改配置后从下一毫秒接收新指令。此前已经到达订阅进程的排队帧会被丢弃，
    即使二者在同一毫秒发生。先检查原始限值再限步，
    过期后的新帧也要先发零。姿态读取后与 TCP 写入前复核指令和观测期限，
    超过任一期限只请求停车。读取异常暂停输出并请求停车，
@@ -178,6 +183,10 @@ without an applied command. The reader polls every 50 ms. The descriptor caps
 command TTL at 1000 ms. The reader sends zero at the first poll after an applied
 command reaches its effective TTL or its observation reaches 1000 ms, whichever
 comes first. Time already elapsed before receipt counts against both limits.
+Every producer must supply `obs_stamp_ms` for the observation used to compute
+the command. An older mount without `loco_servo.enabled` starts in dry run,
+even if it previously selected live output. A non-boolean `enabled` is logged
+and prevents registration.
 The watchdog counts a strike after 1000 ms without an applied command. Incoming
 commands also have to pass sequence/priority arbitration and base ownership checks.
 Runtime permission revocation disarms the stream and sends zero.

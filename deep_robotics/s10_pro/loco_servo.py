@@ -350,9 +350,13 @@ class S10LocoServoPlugin:
         return int(time.time() * 1000)
 
     def _arm_stream(self):
-        # A wall-clock correction must not reopen a prior command window.
-        # The local receipt barrier also covers queued frames rounded 1 ms up.
+        # Keep the high-water mark across stop/start, which replaces the sink.
+        # Commands are stamped in whole ms. The first eligible stamp is the
+        # following millisecond, even when the wall clock moved backwards.
         self._barrier_ms = max(self._barrier_ms, self._wall_ms())
+        if self._sink is not None:
+            self._sink.rearm(min_stamp_ms=self._barrier_ms + 1)
+        # Independently reject payloads queued with a rounded-up timestamp.
         self._armed_ns = time.monotonic_ns()
 
     def _new_sink(self):
@@ -360,7 +364,7 @@ class S10LocoServoPlugin:
         self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
                                  on_abort=self._hold, hold_on_command_expiry=True,
                                  clock=lambda: self._monotonic_ms(), wall_clock=lambda: self._wall_ms(),
-                                 require_live_lease=True, reject_raw_bounds=True,
+                                 require_live_lease=True, require_observation=True, reject_raw_bounds=True,
                                  future_tolerance_ms=FUTURE_TOLERANCE_MS)
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
@@ -394,6 +398,9 @@ class S10LocoServoPlugin:
                             or not isinstance(bindings[0], dict)
                             or bindings[0].get("format") != "control/velocity"):
                         return {"state": "error", "message": f"{key} 必须为一路 control/velocity 绑定"}
+                    problem = self._contract_problem(bindings[0])
+                    if problem:
+                        return {"state": "error", "message": f"{key}: {problem}"}
                     topics = [*topics, bindings[0].get("topic")]
             if not all(isinstance(t, str) and t.strip() for t in topics):
                 return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
@@ -572,14 +579,17 @@ class S10LocoServoPlugin:
     def attach_navigation(self, plugin):
         self.navigation = plugin
 
-    def _on_message(self, message):
-        with self._lock:
-            if self._running and not self._paused and self._sink:
-                try: self._submit(json.loads(message.data))
-                except (TypeError, ValueError): self._refused += 1
-
-    def _submit(self, command):
-        if self._awaiting_standup:
+    def _receive(self, payload, received_ns):
+        """Consume a single subscriber payload under the lifecycle state lock."""
+        if not self._running or self._paused or not self._sink or self._awaiting_standup:
+            return
+        if received_ns <= self._armed_ns:
+            self._last = {"verdict": "DROPPED", "reason": "queued before start/resume/config"}
+            return
+        try:
+            command = json.loads(payload)
+        except (TypeError, ValueError):
+            self._refused += 1
             return
         self._admit(command)
         if isinstance(command, dict):
@@ -594,15 +604,14 @@ class S10LocoServoPlugin:
         interface = command.get("control_interface", {})
         if not isinstance(interface, dict):
             return "control_interface must be a descriptor"
-        # Most packets omit the descriptor. Any fields that are supplied
-        # must describe the same body twist, including periodic echoes.
-        # ControlSink checks mode, dof and schema on the outer packet.
-        for key, expected in (("mode", self._descriptor.mode), ("dof", self._descriptor.dof),
-                              ("schema", "motus.control/1"), ("control_interface", "motus.control/1")):
-            if key in interface and interface[key] != expected:
-                return f"expected descriptor {key}={expected}"
+        # Bindings and periodic descriptor echoes need the same checks as
+        # packets, but only packets go through ControlSink.
+        if interface.get("control_interface", "motus.control/1") != "motus.control/1":
+            return "expected descriptor control_interface=motus.control/1"
         for fields in (command, interface):
-            for key, expected in (("joint_names", AXES), ("frame", self._descriptor.frame),
+            for key, expected in (("mode", self._descriptor.mode), ("dof", self._descriptor.dof),
+                                  ("schema", "motus.control/1"), ("joint_names", AXES),
+                                  ("frame", self._descriptor.frame),
                                   ("frame_id", self._descriptor.frame), ("format", "control/velocity")):
                 if key in fields and fields[key] != expected:
                     return f"expected {key}={expected}"
@@ -610,16 +619,15 @@ class S10LocoServoPlugin:
             if (not isinstance(units, dict) or not units
                     or any(key not in UNITS or value != UNITS[key] for key, value in units.items())):
                 return "expected SI twist units (m/s, rad/s, s)"
-        # The transport carries JSON strings and direct ROS publishers can
-        # bypass canvas port matching. Honor the Core head-channel suffix
-        # and require observations across Core policies, independent of name.
+        # The declared port and frame are checked on both bindings and packets.
+        # Direct ROS frames can omit both. Block the known Core head source as
+        # an extra guard, never as proof that other senders are chassis inputs.
         source = command.get("source")
         if isinstance(source, str):
-            source = source.strip()
+            if not source or source.strip() != source:
+                return "expected a nonempty source without surrounding spaces"
             if source.endswith("_head"):
                 return "head command cannot drive chassis"
-            if source.startswith("mcp__actucore__") and command.get("obs_stamp_ms") is None:
-                return "Core policy requires obs_stamp_ms"
         return ""
 
     def _admit(self, command):
@@ -630,10 +638,6 @@ class S10LocoServoPlugin:
             self._last = {"verdict": "REFUSED", "reason": self._stop_error or "paused"}
             return
         if isinstance(command, dict):
-            stamp = command.get("stamp_ms")
-            if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
-                self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
-                return
             problem = self._contract_problem(command)
             if problem:
                 self._last = {"verdict": "REJECTED", "reason": problem}
@@ -665,6 +669,11 @@ class S10LocoServoPlugin:
             self._pending_frame = None
         if self._sink is sink:
             sink.rebase(self._last_output)
+        # Preserve the S10 diagnostic for pre-activation frames. ControlSink
+        # has already enforced the barrier; this translation never admits input.
+        if outcome.verdict.name == "REJECTED" and outcome.reason == "command predates the current start/resume":
+            self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+            return
         verdict = outcome.verdict.name if self._refused == refused else "REFUSED"
         if verdict == "REJECTED":
             self._refused += 1
@@ -729,15 +738,9 @@ class S10LocoServoPlugin:
                 # submit that old payload into a replacement subscription.
                 if stopped.is_set():
                     return
-                if (payload is not None and self._running and not self._paused
-                        and getattr(subscriber, "received_ns", read_started) <= self._armed_ns):
-                    self._last = {"verdict": "DROPPED", "reason": "queued before start/resume/config"}
-                    payload = None
-                if payload is not None and self._running and not self._paused and self._sink:
+                if payload is not None:
                     try:
-                        self._submit(json.loads(payload))
-                    except (TypeError, ValueError):
-                        self._refused += 1
+                        self._receive(payload, getattr(subscriber, "received_ns", read_started))
                     except Exception as exc:
                         self._last = {"verdict": "ERROR", "reason": str(exc)}
                         if self._running:
@@ -766,7 +769,7 @@ class S10LocoServoPlugin:
             return max(self._wall_ms(), origin + self._monotonic_ms() - received)
 
         verifier = ControlSink(self._descriptor, apply=None, wall_clock=effective_wall,
-                               require_live_lease=True, hold_on_command_expiry=True)
+                               require_live_lease=True, require_observation=True, hold_on_command_expiry=True)
 
         def check():
             if (self._monotonic_ms() - received >= self._descriptor.watchdog_ms
