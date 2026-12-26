@@ -88,6 +88,14 @@ def test_cancel_before_worker_starts_never_sets_motion_target():
     notify.assert_called_once_with("action-1", "cancelled", {})
 
 
+def test_explicit_base_stop_pauses_servo_and_uses_a_single_receipt():
+    device = _bare_device()
+    device.servo.running = True
+    result = device.dispatch("stop", {"_tool_name": "base_drive"})
+    assert result["state"] == "idle"
+    assert device.servo.paused and device.can.stops == 1
+
+
 def test_final_zero_failure_latches_and_cannot_report_a_completed_move():
     device = _bare_device()
     device._active_move_id = "failed-zero"
@@ -109,7 +117,7 @@ def test_move_worker_sets_target_and_reports_completion():
         device._run_move("action-2", threading.Event(), 0.1, -0.1, 0.05)
     assert device.can.targets == [(0.1, -0.1, 0.05)]
     assert device.can.stops == 1
-    notify.assert_called_once_with("action-2", "completed", {"state": "stopped"})
+    notify.assert_called_once_with("action-2", "completed", {"stop": {"state": "stopped"}})
 
 
 @pytest.mark.parametrize("reason", ["chassis feedback became stale",

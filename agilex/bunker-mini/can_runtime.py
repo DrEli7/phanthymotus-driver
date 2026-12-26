@@ -373,8 +373,11 @@ class BunkerCAN:
             sent = False
             if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
                 sent = self._send_motion(0.0, 0.0)
-        return {"state": "stopped", "zero_command_sent": sent,
-                "zero_command_required": was_active}
+        result = {"state": "stopped", "zero_command_sent": sent,
+                  "zero_command_required": was_active}
+        if was_active and (not fresh or state.get("control_mode") != protocol.CONTROL_CAN):
+            result["zero_skipped"] = "feedback stale" if not fresh else "not in CAN mode"
+        return result
 
     def move_for(self, linear: float, angular: float, duration_s: float) -> dict:
         if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) \

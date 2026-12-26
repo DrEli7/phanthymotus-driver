@@ -58,15 +58,44 @@ def command(values=None, **overrides):
 
 
 def start(d):
-    return d.servo.dispatch("start", {"input_topic": "/navi/control"})
+    # Ordinary flows send their first command on a later clock tick.
+    with patch("time.time", return_value=time.time() - .002):
+        return d.servo.dispatch("start", {"input_topic": "/navi/control"})
+
+
+def resume(d):
+    with patch("time.time", return_value=time.time() - .002):
+        return d.servo.dispatch("resume", {})
 
 
 def test_descriptor_and_card_match_navi_si_twist():
+    assert build_descriptor({})["groups"] == [
+        {"name": "base", "offset": 0, "count": 6, "resource": "base"}]
     descriptor = parse_descriptor(build_descriptor({}))
     assert descriptor.upper == (1, 0, 0, 0, 0, math.radians(60))
     d = device()
     assert d.servo.get_tool()["topic_in"][0]["format"] == "control/velocity"
     assert d.servo.dispatch("info", {})["control_interface"]["mode"] == "twist"
+
+
+def test_same_millisecond_queue_cannot_cross_start_or_resume():
+    d = device()
+    with patch("time.time", return_value=1_790_000_000.0):
+        queued = command()
+        d.servo.dispatch("start", {"input_topic": "/navi/control"})
+        d.servo.on_command(queued)
+        assert not d.can.targets
+    with patch("time.time", return_value=1_790_000_000.002):
+        d.servo.on_command(command(seq=2))
+        assert len(d.can.targets) == 1
+        d.servo.dispatch("pause", {})
+        queued = command(seq=3)
+        d.servo.dispatch("resume", {})
+        d.servo.on_command(queued)
+        assert len(d.can.targets) == 1
+    with patch("time.time", return_value=1_790_000_000.004):
+        d.servo.on_command(command(seq=4))
+        assert len(d.can.targets) == 2
 
 
 def test_start_consume_pause_resume_stop():
@@ -77,7 +106,7 @@ def test_start_consume_pause_resume_stop():
     d.servo.dispatch("pause", {})
     d.servo.on_command(command(seq=2))
     assert len(d.can.targets) == 1
-    d.servo.dispatch("resume", {})
+    resume(d)
     d.servo.on_command(command(seq=3))
     assert len(d.can.targets) == 2
     assert d.servo.dispatch("stop", {}) == {"state": "idle"}
@@ -127,7 +156,7 @@ def test_malformed_json_or_can_failure_pauses_and_stops():
     start(d)
     d.servo.on_command(SimpleNamespace(data="invalid JSON"))
     assert d.servo.paused
-    d.servo.dispatch("resume", {})
+    resume(d)
     d.can.set_target = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("fault"))
     d.servo.on_command(command())
     assert d.servo.paused
@@ -210,6 +239,24 @@ def test_one_wire_legacy_mount_explicit_disable_and_faulted_relative_move():
     assert d.servo.dispatch("start", {"input_topics": ["/navi"]})["input_topic"] == "/navi"
 
 
+def test_resume_rejects_duplicate_sequence_until_explicit_reconnect():
+    d = device()
+    start(d)
+    d.servo.on_command(command(seq=8))
+    d.servo.dispatch("pause", {})
+    resume(d)
+    d.servo.on_command(command(seq=8))
+    d.servo.on_command(command(seq=1))
+    assert len(d.can.targets) == 1
+    d.servo.on_command(command(seq=9))
+    assert d.can.targets[-1][0] == pytest.approx(.1)
+    assert len(d.can.targets) == 2
+    d.servo.dispatch("stop", {})
+    start(d)
+    d.servo.on_command(command(seq=1))
+    assert len(d.can.targets) == 3
+
+
 def test_old_subscription_and_pre_resume_commands_cannot_drive():
     d = device()
     start(d)
@@ -219,7 +266,7 @@ def test_old_subscription_and_pre_resume_commands_cannot_drive():
     old(command())
     d.servo.dispatch("pause", {})
     stamp = int(time.time() * 1000) - 10
-    d.servo.dispatch("resume", {})
+    resume(d)
     callback = d.servo.subscription[1]
     callback(command(stamp_ms=stamp))
     assert d.can.targets == []
@@ -233,6 +280,7 @@ def test_old_subscription_and_pre_resume_commands_cannot_drive():
 
 @pytest.mark.parametrize("invalid", [
     {"frame": "map"}, {"source": "mcp__actucore__navi_head"}, {"gripper": .1},
+    {"frame_id": "map"}, {"control_interface": {"frame_id": "odom"}},
     {"control_interface": {"frame": "map"}}, {"units": {"angular": "deg/s"}},
     {"control_interface": {"units": {"linear": "mm/s", "angular": "rad/s"}}},
 ])
@@ -298,6 +346,42 @@ def test_failed_servo_zero_blocks_both_moves_before_worker_and_stays_latched(rel
         worker.assert_not_called()
         d.dispatch("stop", {"_tool_name":"base_drive"})
         assert d.can._target is None and len(d.can._bus.sent) == 1
+
+
+def test_configured_competing_velocity_sources_are_arbitrated(capsys):
+    d = device()
+    d.config["bunker_servo_sources"] = ["navi", "pendant"]
+    d.servo = BunkerServo(d)
+    start(d)
+    d.servo.on_command(command())
+    d.servo.on_command(command(source="pendant", priority=10, values=[0.] * 6))
+    assert d.can.targets[-1][:2] == (0, 0)
+    for seq in (3, 4):
+        d.servo.on_command(command(source="camera", seq=seq))
+    assert len(d.can.targets) == 2
+    assert capsys.readouterr().out.count("IncompatibleNaviFrame") == 1
+    assert d.servo.dispatch("info", {})["accepted_sources"] == ["navi", "pendant"]
+
+
+@pytest.mark.parametrize("sources", ["navi", [], [None], [" x "], ["navi_head"]])
+def test_invalid_velocity_source_configuration(sources):
+    d = device()
+    d.config["bunker_servo_sources"] = sources
+    with pytest.raises(ValueError, match="sources"):
+        BunkerServo(d)
+
+
+def test_skipped_stop_due_to_lost_feedback_has_a_distinct_reason_and_latches():
+    d = bus_device()
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    d.can._system_state_at -= 10
+    with pytest.raises(RuntimeError, match="feedback stale"):
+        d.servo.dispatch("pause", {})
+    info = d.servo.dispatch("info", {})
+    assert info["stop_failed"] and info["last_error"] == "StopSkipped: feedback stale"
+    assert len(d.can._bus.sent) == 1
 
 
 def bus_device():

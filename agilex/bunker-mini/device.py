@@ -476,7 +476,7 @@ class BunkerMiniDevice:
                     try:
                         stopped = self.servo.stop_locked()
                         if not result:
-                            result = stopped
+                            result["stop"] = stopped
                     except Exception as exc:
                         status = "error"
                         result.setdefault("error", type(exc).__name__)
@@ -1011,11 +1011,12 @@ class BunkerMiniDevice:
             return {"state": "ready"}
         if tool_name == "base_drive" and action == "stop":
             with self._motion_lock:
-                self.servo.pause_locked()
+                result = self.servo.pause_locked()
                 if self._active_move_stop is not None:
                     self._active_move_stop.set()
                 self._direct_until = 0.0
-                result = self.servo.stop_locked()
+                if result is None:
+                    result = self.servo.stop_locked()
                 return {**result, "state": "idle"}
         if action == "info" and tool_name == "base_drive":
             return {"state": self.can.snapshot(),

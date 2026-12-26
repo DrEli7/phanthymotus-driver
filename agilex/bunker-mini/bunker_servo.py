@@ -8,6 +8,7 @@ from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 WATCHDOG_MS = 300
+DEFAULT_SOURCES = ["mcp__actucore__navi", "navi"]
 
 
 def _control_topic(args):
@@ -40,10 +41,7 @@ def build_descriptor(config):
                    "max_delta_per_step": [0.1, 1e-6, 1e-6, 1e-6, 1e-6, 0.2],
                    "zero_immediate": True},
         "frame": "base_link",
-        "groups": [{"name": "base_linear", "offset": 0, "count": 3,
-                    "unit": "m/s", "resource": "base"},
-                   {"name": "base_angular", "offset": 3, "count": 3,
-                    "unit": "rad/s", "resource": "base"}],
+        "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
         "rate": {"max_hz": 50, "expected_hz": 10,
                  "watchdog_ms": WATCHDOG_MS, "max_command_ttl_ms": WATCHDOG_MS,
                  "max_obs_age_ms": 500},
@@ -62,6 +60,12 @@ class BunkerServo:
         if type(self.enabled) is not bool:
             raise ValueError("bunker_servo_enabled must be a YAML boolean")
         self.descriptor = build_descriptor(device.config)
+        sources = device.config.get("bunker_servo_sources", DEFAULT_SOURCES)
+        if (not isinstance(sources, list) or not sources or any(
+                not isinstance(s, str) or not s or s != s.strip()
+                or s.lower().endswith("_head") for s in sources)):
+            raise ValueError("bunker_servo_sources must list chassis velocity sources")
+        self.sources = tuple(sources)
         self.running = False
         self.paused = False
         self.topic = ""
@@ -85,19 +89,22 @@ class BunkerServo:
             topic_in=[{"format": "control/velocity", "desc": "motus.control/1 twist，vx 为 m/s，wz 为 rad/s"}])
 
     def _new_sink(self):
+        # Integer millisecond timestamps cannot distinguish a queued command
+        # from a new command in the tick that opened the session.
         sink = ControlSink(self.descriptor, self._apply, reject_raw_bounds=True,
                            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
-                           min_stamp_ms=int(time.time() * 1000), future_tolerance_ms=0,
+                           min_stamp_ms=int(time.time() * 1000) + 1, future_tolerance_ms=0,
                            on_watchdog=self._hold, on_abort=self._hold)
         sink.rebase([0.0] * 6)
         return sink
 
     def _compatible(self, command):
         if (not isinstance(command, dict) or "gripper" in command
-                or command.get("source") not in ("navi", "mcp__actucore__navi")):
+                or command.get("source") not in self.sources):
             return False
         for metadata in (command, command.get("control_interface", {})):
-            if not isinstance(metadata, dict):
+            if (not isinstance(metadata, dict)
+                    or metadata.get("frame_id", "base_link") != self.descriptor["frame"]):
                 return False
             for key in ("frame", "mode", "dof", "joint_names", "units"):
                 if key in metadata and metadata[key] != self.descriptor[key]:
@@ -112,6 +119,9 @@ class BunkerServo:
         """Stop under _motion_lock, including a handoff to a reserved move."""
         try:
             result = self.device.can.stop_motion()
+            if result.get("zero_skipped"):
+                self.last_error = "StopSkipped: " + result["zero_skipped"]
+                raise RuntimeError(self.last_error)
             if (result.get("zero_command_required") and not result.get("zero_command_sent")
                     or self.device.can.target_status()["last_tx_error"]):
                 raise RuntimeError("CAN zero velocity transmission failed")
@@ -119,7 +129,8 @@ class BunkerServo:
         except Exception:
             self.paused = self.running
             self.stop_failed = True
-            self.last_error = "StopFailed"
+            if not self.last_error.startswith("StopSkipped:"):
+                self.last_error = "StopFailed"
             raise
 
     def _check_tx(self):
@@ -159,6 +170,8 @@ class BunkerServo:
                 sink.tick()
                 command = json.loads(message.data)
                 if not self._compatible(command):
+                    if self.last_error != "IncompatibleNaviFrame":
+                        print("[bunker_servo] IncompatibleNaviFrame: check source and velocity metadata", flush=True)
                     self.last_error = "IncompatibleNaviFrame"
                     return
                 was_holding = sink.holding
@@ -166,7 +179,9 @@ class BunkerServo:
                 outcome = sink.submit(command)
                 if not outcome.applied:
                     self.last_error = outcome.reason
-                elif was_holding:
+                else:
+                    self.last_error = ""
+                if outcome.applied and was_holding:
                     self.last_activity = {"event": "resumed", "stamp_ms": int(time.time() * 1000)}
                     print("[bunker_servo] resumed after hold on a fresh velocity command", flush=True)
             except Exception as exc:
@@ -185,7 +200,8 @@ class BunkerServo:
         if self.running:
             self.paused = True
             if self.device._active_move_id is None:
-                self.stop_locked()
+                return self.stop_locked()
+        return None
 
     def dispatch(self, action, args):
         with self.device._motion_lock:
@@ -194,6 +210,7 @@ class BunkerServo:
             if action == "info":
                 return {"state": "paused" if self.paused else "running" if self.running else "idle",
                         "input_topic": self.topic, "control_interface": self.descriptor,
+                        "accepted_sources": list(self.sources),
                         "topic_in": ([{"format": "control/velocity", "topic": self.topic}]
                                      if self.running and self.topic else []),
                         "last_error": self.last_error, "stop_failed": self.stop_failed,
@@ -240,7 +257,17 @@ class BunkerServo:
                 self.device.can.request_control_mode(None)
                 self.device.can.validate_target(0.0, 0.0)
                 self.stop_locked()
-                sink = self._new_sink()
+                if action == "start":
+                    sink = self._new_sink()
+                    self.last_activity = None
+                else:
+                    # A pause keeps the subscription and the Navi sequence.
+                    # Only a new subscription can start a new source session.
+                    sink = self.sink
+                    if sink.aborted:
+                        raise RuntimeError("servo aborted; inspect the chassis before reconnecting")
+                    sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
+                    sink.rebase([0.0] * 6)
             except Exception:
                 if subscription is not None:
                     self.device.bridge.unbind_control(subscription)
