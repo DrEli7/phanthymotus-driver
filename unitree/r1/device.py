@@ -1378,7 +1378,7 @@ class LocoPlugin:
         # is how a "safe" call becomes a fall.
         self._fsm_busy = threading.Lock()
         self._fsm_active: str | None = None
-        self._stop_move_ret: int | None = None
+        self._stop_unconfirmed = False
         # Whether a `move` is still in effect. `Move(..., True)` sets a velocity
         # that persists until StopMove, so "is this card driving the chassis"
         # is a fact only this plugin knows — and loco_servo has to ask it before
@@ -1395,7 +1395,27 @@ class LocoPlugin:
         self._servo = servo
 
     def is_moving(self) -> bool:
-        return self._moving or time.monotonic() < self._moving_until or self._fsm_busy.locked()
+        return (self._stop_unconfirmed or self._moving or time.monotonic() < self._moving_until
+                or self._fsm_busy.locked())
+
+    @property
+    def stop_unconfirmed(self):
+        return self._stop_unconfirmed
+
+    def _stop_base(self):
+        with self.base_lock:
+            try:
+                ret = self._client.StopMove()
+            except Exception as exc:
+                print(f"[loco] StopMove failed: {exc}", flush=True)
+                ret = None
+            self._stop_unconfirmed = type(ret) is not int or ret != 0
+            if self._stop_unconfirmed:
+                print(f"[loco] StopMove unconfirmed: ret={ret}", flush=True)
+            else:
+                self._moving = False
+                self._moving_until = 0.
+            return ret
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit `loco` action outranks a streaming policy.
@@ -1542,8 +1562,9 @@ class LocoPlugin:
         pass
 
     def stop(self) -> None:
-        self._client.StopMove()
-        self._moving = False
+        with self.base_lock:
+            self._preempt_servo("loco.shutdown")
+            self._stop_base()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         # Serialize handoff, RPC and lease publication with servo resume.
@@ -1562,6 +1583,13 @@ class LocoPlugin:
             return {"state": "idle"}
         if action == "info":
             return None
+        if action == "move" or (action == "switch_mode"
+                                and args.get("mode") in ("lie2standup", "standup2lie")):
+            if self._stop_unconfirmed:
+                return {"error": "底盘停车未确认，请检查现场并手动执行 loco.stop_move"}
+            if self._fsm_busy.locked():
+                return {"error": f"A posture change ({self._fsm_active}) is already running. "
+                                 f"Wait for its completion callback."}
         if action == "move":
             vx   = max(-1.0, min(1.0, float(args.get("vx",   0))))
             vy   = max(-1.0, min(1.0, float(args.get("vy",   0))))
@@ -1571,18 +1599,20 @@ class LocoPlugin:
             # Before touching the chassis, not after: otherwise this command and
             # the policy's next one race, and which one the robot ends up obeying
             # depends on timing nobody controls.
+            preempted = self._preempt_servo(f"loco.move({vx}, {vy}, {vyaw})")
             if self._servo is not None and self._servo.stop_fault:
                 return {"error": "loco_servo 停车未确认，先检查现场并手动停止伺服"}
-            preempted = self._preempt_servo(f"loco.move({vx}, {vy}, {vyaw})")
 
             if duration > 0:
                 ret = self._client.SetVelocity(vx, vy, vyaw, duration)
                 # A successful timed move still owns the base until its lease
                 # expires. An uncertain result requires a confirmed stop.
-                self._moving = type(ret) is not int or ret != 0
+                self._stop_unconfirmed = type(ret) is not int or ret != 0
+                self._moving = self._stop_unconfirmed
                 self._moving_until = time.monotonic() + duration
             else:
                 ret = self._client.Move(vx, vy, vyaw, True)
+                self._stop_unconfirmed = type(ret) is not int or ret != 0
                 # Persists until StopMove. Zero velocity is still a claim: the
                 # card is holding the chassis at rest, and a second writer would
                 # be fighting that just as much as a moving one.
@@ -1594,17 +1624,24 @@ class LocoPlugin:
             return out
         elif action == "stop_move":
             preempted = self._preempt_servo("loco.stop_move")
-            ret = self._client.StopMove()
-            self._moving = type(ret) is not int or ret != 0
-            if not self._moving:
-                self._moving_until = 0.
+            ret = self._stop_base()
             out = {"ret": ret}
+            if self._stop_unconfirmed:
+                out["error"] = "停车未确认，禁止新运动"
             if preempted:
                 out["preempted_loco_servo"] = True
             return out
         elif action == "switch_mode":
             mode = args.get("mode", "")
-            code, current_fsm = self._client.GetFsmId()
+            if mode in ("lie2standup", "standup2lie", "emergency_stop"):
+                self._preempt_servo(f"loco.switch_mode({mode})")
+                if mode != "emergency_stop" and self._servo is not None and self._servo.stop_fault:
+                    return {"error": "loco_servo 停车未确认，禁止切换姿态"}
+            if (mode not in ("lie2standup", "standup2lie", "emergency_stop")
+                    and self._servo is not None and hasattr(type(self._client), "GetFsmIdForServo")):
+                code, current_fsm = self._client.GetFsmIdForServo()
+            else:
+                code, current_fsm = self._client.GetFsmId()
             print(f"[fsm] switch_mode(mode={mode!r}): GetFsmId -> fsm={current_fsm} "
                   f"(code={code})", flush=True)
             if code != 0:
@@ -1615,7 +1652,6 @@ class LocoPlugin:
                                  f"Refusing to switch posture."}
 
             if mode == "emergency_stop":
-                self._preempt_servo("loco.emergency_stop")
                 print("[fsm] emergency_stop: Damp() regardless of state", flush=True)
                 ret = self._client.Damp()
                 print(f"[fsm] emergency_stop: Damp() -> ret={ret}", flush=True)
@@ -1634,11 +1670,6 @@ class LocoPlugin:
                                      f"{self._FSM_NAMES.get(current_fsm)}). "
                                      f"Wait for the current action to report完成 "
                                      f"before switching again."}
-                if self._fsm_busy.locked():
-                    print(f"[fsm] {mode}: REFUSED, a sequence is already running "
-                          f"({self._fsm_active})", flush=True)
-                    return {"error": f"A posture change ({self._fsm_active}) is already "
-                                     f"running. Wait for its completion callback."}
 
             if mode == "lie2standup":
                 if current_fsm == 811:
@@ -1708,7 +1739,7 @@ class LocoPlugin:
                                  f"if the robot must go limp immediately."}
 
             elif mode == "get_current_mode":
-                code, fsm_id = self._client.GetFsmId()
+                fsm_id = current_fsm
                 FSM_DESCRIPTIONS = {
                     0: "lying down, zero torque mode",
                     1: "lying down, damping mode",
@@ -1747,6 +1778,8 @@ class LocoPlugin:
         result = self._client.RunFsmSequence(steps, interval=1.0, step_timeout=15.0)
         if result is None:
             return {"error": "RPC timeout during sequence execution"}
+        if not isinstance(result, dict):
+            return {"error": "Invalid posture RPC result"}
         return result
 
     def _async_fsm(self, mode: str, steps: list, stop_first: bool = False) -> dict:
@@ -1772,7 +1805,6 @@ class LocoPlugin:
         print(f"[fsm] {action_id}: dispatching async, mode={mode} "
               f"steps={[s[2] for s in steps]} stop_first={stop_first}", flush=True)
         try:
-            self._preempt_servo(f"loco.switch_mode({mode})")
             threading.Thread(
                 target=self._acp_fsm_sequence,
                 args=(action_id, mode, steps, stop_first),
@@ -1796,20 +1828,13 @@ class LocoPlugin:
         t0 = time.monotonic()
         print(f"[fsm] {action_id}: worker started (thread={threading.current_thread().name})",
               flush=True)
+        stop_move_ret = None
         try:
             if stop_first:
-                ret = self._client.StopMove()
-                if ret != 0:
-                    # StopMove is what clears residual motion before the lie-down.
-                    # It is not fatal on its own (it returns non-zero on healthy runs
-                    # too), but "lie down while still moving" is the leading theory
-                    # for a controlled descent degrading into a collapse, so carry it
-                    # into the result rather than dropping it.
-                    print(f"[fsm] {action_id}: WARNING StopMove() -> ret={ret} (non-zero)",
-                          flush=True)
-                else:
-                    print(f"[fsm] {action_id}: StopMove() -> ret={ret}", flush=True)
-                self._stop_move_ret = ret
+                stop_move_ret = self._stop_base()
+                if type(stop_move_ret) is not int or stop_move_ret != 0:
+                    raise RuntimeError(f"StopMove 未确认，拒绝切换姿态，ret={stop_move_ret}")
+                print(f"[fsm] {action_id}: StopMove() -> ret={stop_move_ret}", flush=True)
                 time.sleep(1.0)
             print(f"[fsm] {action_id}: entering RunFsmSequence at t={time.monotonic()-t0:.2f}s",
                   flush=True)
@@ -1848,13 +1873,13 @@ class LocoPlugin:
                       flush=True)
 
         if stop_first:
-            result = {**result, "stop_move_ret": self._stop_move_ret}
+            result = {**result, "stop_move_ret": stop_move_ret}
+        if status == "completed" and (result.get("fsm_measured") is not True
+                                      or type(result.get("fsm_id")) is not int
+                                      or result.get("fsm_id") != steps[-1][1]):
+            status = "error"
+            result = {**result, "error": "姿态终态未确认，目标状态不能替代实际反馈"}
         print(f"[fsm] {action_id}: {status} after {elapsed:.2f}s -> {result}", flush=True)
-        if status == "completed" and not result.get("fsm_measured", True):
-            # The final FSM could not be read, so "completed" is the target we aimed
-            # at, not the state the robot is in. Say so rather than implying evidence.
-            print(f"[fsm] {action_id}: WARNING final FSM unreadable; "
-                  f"reporting target {result.get('fsm_target')} unverified", flush=True)
         _loco_acp_notify(action_id, status,
                          {"mode": mode, "elapsed_s": round(elapsed, 2), **result},
                          tool="switch_mode")

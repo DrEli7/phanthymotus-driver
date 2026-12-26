@@ -12,11 +12,19 @@ Proven to work in <1s by standalone test (docker exec).
 import multiprocessing
 import threading
 import time
+from queue import Full
+from types import SimpleNamespace
+
+
+# Finite walls for the active servo's IPC and SDK response waits. The worker
+# checks queue admission independently so a timed-out request cannot start late.
+SERVO_RPC_S = .1
+SERVO_SDK_S = .05
 
 
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
-                network_iface: str):
-    """Subprocess: holds dedicated RPC clients, processes commands sequentially."""
+                network_iface: str, auxiliary=None):
+    """One loco client and one ordered queue for all chassis commands."""
     # Spawned child: fresh interpreter, does not inherit the parent's sys.stdout.
     try:
         from common import logsafe
@@ -46,8 +54,21 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
     time.sleep(0.5)
     print("[RpcWorker] ready", flush=True)
 
-    clients = {"loco": loco, "arm": arm, "audio": audio}
+    clients = {"arm": arm, "audio": audio}
+    if auxiliary is None:
+        _serve(cmd_queue, result_queue, {**clients, "loco": loco})
+        return
+    # Optional when the streaming chassis is enabled: a long audio/arm RPC
+    # must not occupy the StopMove queue. Never split the chassis writers.
+    worker = threading.Thread(target=_serve, args=(*auxiliary, clients), daemon=True)
+    worker.start()
+    try:
+        _serve(cmd_queue, result_queue, {"loco": loco})
+    finally:
+        worker.join(timeout=1.)
 
+
+def _serve(cmd_queue, result_queue, clients):
     while True:
         try:
             cmd = cmd_queue.get()
@@ -63,7 +84,7 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
         seq = cmd.get("seq")
 
         try:
-            client = clients.get(client_name, loco)
+            client = clients[client_name]
 
             # Special: FSM sequence execution (runs entirely in subprocess, no GIL)
             if method == "__run_fsm_sequence":
@@ -142,16 +163,23 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                         "elapsed_s": round(time.monotonic() - t_seq, 2)}})
                 continue  # next cmd
 
-            deadline = cmd.get("deadline")
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    result_queue.put({"seq": seq, "error": "servo command expired in RPC queue"})
-                    continue
-                if client_name == "loco" and method == "SetVelocity":
-                    args = (*args[:3], min(args[3], remaining))
             fn = getattr(client, method)
-            result = fn(*args, **kwargs)
+            if cmd.get("servo"):
+                client.SetTimeout(SERVO_SDK_S)
+            try:
+                now = time.monotonic()
+                if now >= cmd.get("admit_by", float("inf")):
+                    raise TimeoutError("servo command expired in RPC queue")
+                deadline = cmd.get("deadline")
+                if deadline is not None:
+                    remaining = min(args[3], deadline - now)
+                    if not 0 < cmd.get("minimum", 0.) <= remaining:
+                        raise TimeoutError("servo lease expired or too short in RPC queue")
+                    args = (*args[:3], remaining)
+                result = fn(*args, **kwargs)
+            finally:
+                if cmd.get("servo"):
+                    client.SetTimeout(10.)
             result_queue.put({"seq": seq, "result": result})
         except Exception as e:
             print(f"[RpcWorker] {client_name}.{method} raised: {e}", flush=True)
@@ -162,37 +190,64 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
 class RpcProxy:
     """Proxy that forwards RPC calls to a subprocess, avoiding GIL contention."""
 
-    def __init__(self, network_iface: str = "eth0"):
+    _aux = None
+    _closed = False
+
+    def __init__(self, network_iface: str = "eth0", *, isolate_chassis=False):
         ctx = multiprocessing.get_context("spawn")
-        self._cmd_q = ctx.Queue()
+        # A disarmed or stalled SDK must not accumulate a backlog of retries.
+        # Calls are serial, with room for a stop behind a timed-out request.
+        self._cmd_q = ctx.Queue(maxsize=2)
         self._result_q = ctx.Queue()
+        auxiliary = None
+        if isolate_chassis:
+            auxiliary = ctx.Queue(maxsize=2), ctx.Queue()
+            self._aux = SimpleNamespace(_cmd_q=auxiliary[0], _result_q=auxiliary[1],
+                                        _seq=0, _lock=threading.Lock())
         self._proc = ctx.Process(
             target=_rpc_worker,
-            args=(self._cmd_q, self._result_q, network_iface),
+            args=(self._cmd_q, self._result_q, network_iface, auxiliary),
             daemon=True,
         )
-        self._proc.start()
         self._lock = threading.Lock()
         self._seq = 0
+        try:
+            self._proc.start()
+        except Exception:
+            self.stop()
+            raise
 
     def _call(self, client: str, method: str, *args, timeout: float = 15.0,
-              deadline: float | None = None, **kwargs):
-        # One lock over one command/result queue pair, shared by loco + arm + audio.
-        # A long call (RunFsmSequence holds it for the whole sequence) blocks every
-        # other plugin, so log the wait when it is long enough to matter.
+              deadline: float | None = None, minimum=None, servo=False, **kwargs):
+        channel = self._aux if self._aux is not None and client != "loco" else self
         t_want = time.monotonic()
-        with self._lock:
+        if not channel._lock.acquire(timeout=SERVO_RPC_S if servo else -1):
+            return None
+        try:
+            if self._closed or (getattr(self, "_proc", None) and not self._proc.is_alive()):
+                return None
             waited = time.monotonic() - t_want
             if waited > 0.5:
                 print(f"[RpcProxy] {client}.{method} waited {waited:.2f}s for the RPC lock",
                       flush=True)
-            if deadline is not None and time.monotonic() >= deadline:
+            admit_by = t_want + SERVO_RPC_S if servo else float("inf")
+            if time.monotonic() >= admit_by:
                 return None
-            self._seq += 1
-            seq = self._seq
-            self._cmd_q.put({"client": client, "method": method, "args": args,
-                             "kwargs": kwargs, "seq": seq, "deadline": deadline})
+            if deadline is not None and not 0 < minimum <= deadline - time.monotonic():
+                return None
+            channel._seq += 1
+            seq = channel._seq
+            try:
+                channel._cmd_q.put_nowait({
+                    "client": client, "method": method, "args": args,
+                    "kwargs": kwargs, "seq": seq, "deadline": deadline,
+                    "minimum": minimum, "servo": servo, "admit_by": admit_by,
+                })
+            except Full:
+                return None
             t0 = time.monotonic()
+            if servo:
+                timeout = admit_by - t0
             while True:
                 remaining = timeout - (time.monotonic() - t0)
                 if remaining <= 0:
@@ -205,11 +260,11 @@ class RpcProxy:
                           f"(seq={seq}); its late reply will be discarded", flush=True)
                     return None
                 try:
-                    r = self._result_q.get(timeout=remaining)
+                    r = channel._result_q.get(timeout=remaining)
                 except Exception:
                     continue  # re-check the deadline
                 r_seq = r.get("seq")
-                if r_seq is not None and r_seq != seq:
+                if r_seq != seq:
                     print(f"[RpcProxy] discarding stale reply seq={r_seq} "
                           f"while waiting for seq={seq}", flush=True)
                     continue
@@ -218,6 +273,8 @@ class RpcProxy:
                 print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
                 return None  # caller handles based on method type
             return r["result"]
+        finally:
+            channel._lock.release()
 
 
     def _call_code(self, client: str, method: str, *args, **kwargs) -> int:
@@ -235,11 +292,27 @@ class RpcProxy:
         return result
 
     def stop(self):
+        if self._closed:
+            return
+        self._closed = True
+        channels = [self] if self._aux is None else [self._aux, self]
         try:
-            self._cmd_q.put(None)
-            self._proc.join(timeout=3)
-        except Exception:
-            pass
+            if self._proc.is_alive():
+                for channel in channels:
+                    try:
+                        channel._cmd_q.put(None, timeout=.1)
+                    except Full:
+                        print("[RpcProxy] command queue stalled during shutdown", flush=True)
+                self._proc.join(timeout=3)
+                if self._proc.is_alive():
+                    print("[RpcProxy] worker did not exit, chassis stop unconfirmed", flush=True)
+                    self._proc.terminate()
+                    self._proc.join(timeout=1)
+        finally:
+            for channel in channels:
+                for q in (channel._cmd_q, channel._result_q):
+                    q.cancel_join_thread()
+                    q.close()
 
     # ── LocoClient interface (sport service — legs) ───────────────────────────
 
@@ -262,9 +335,16 @@ class RpcProxy:
     def SetVelocity(self, vx: float, vy: float, omega: float, duration: float = 1.0):
         return self._call_code("loco", "SetVelocity", vx, vy, omega, duration)
 
-    def SetVelocityBefore(self, vx, vy, omega, duration, *, deadline):
+    def GetFsmIdForServo(self):
+        return self._call_tuple("loco", "GetFsmId", servo=True)
+
+    def StopMoveForServo(self):
+        return self._call_code("loco", "StopMove", servo=True)
+
+    def SetVelocityBefore(self, vx, vy, omega, duration, *, deadline, minimum):
         """Keep a Navi frame's monotonic expiry across the process boundary."""
-        return self._call_code("loco", "SetVelocity", vx, vy, omega, duration, deadline=deadline)
+        return self._call_code("loco", "SetVelocity", vx, vy, omega, duration,
+                               deadline=deadline, minimum=minimum, servo=True)
 
     def Damp(self):
         return self._call_code("loco", "Damp")

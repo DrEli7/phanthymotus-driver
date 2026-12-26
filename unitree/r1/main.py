@@ -352,8 +352,6 @@ def _start_registration(mcp_port: int, name: str, category: str):
 
 
 def main():
-    global _bundle
-
     network_iface = sys.argv[1] if len(sys.argv) >= 2 else ""
     cfg           = _load_config()
     namespace     = _resolve_namespace(cfg)
@@ -395,9 +393,19 @@ def main():
     # reports which one that was, which is not necessarily the configured name
     # (the fallback scan may have found another, or auto-detect may have won).
     rpc_iface = _link.interface if _link.ready else network_iface
-    rpc_proxy = RpcProxy(network_iface=rpc_iface)
-    print("[bundle] RpcProxy subprocess started")
+    plugins = cfg.get("plugins", {})
+    isolate = (plugins.get("loco", {}).get("enabled", False)
+               and plugins.get("loco_servo", {}).get("enabled", True) is True)
+    rpc_proxy = RpcProxy(network_iface=rpc_iface, isolate_chassis=isolate)
+    try:
+        _run_bundle(cfg, namespace, mcp_port, rpc_proxy)
+    finally:
+        rpc_proxy.stop()
 
+
+def _run_bundle(cfg, namespace, mcp_port, rpc_proxy):
+    global _bundle
+    print("[bundle] RpcProxy subprocess started")
     # Aliases for plugin compatibility
     audio_client = rpc_proxy
     loco_client = rpc_proxy
@@ -432,9 +440,11 @@ def main():
     try:
         server.serve_forever()
     finally:
-        _bundle.stop_all()
-        executor.shutdown()
-        rclpy.shutdown()
+        try:
+            _bundle.stop_all()
+        finally:
+            executor.shutdown()
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

@@ -21,8 +21,10 @@ plugins:
     # 随包首次接线默认空跑。现场明确启用并关闭空跑时保留实控。
     # 旧挂载缺 enabled 或 dry_run 时，驱动按空跑注册。
     dry_run: true
+    # 只接受本部署指定的底盘速度来源。更换上游后须核实输出用途并重启驱动。
+    velocity_source: mcp__actucore__navi
     expected_hz: 10
-    # 非零速度指令要求 FSM=811 (loco_mode)，只在无底盘的台架上考虑关闭。
+    # 实控非零速度始终要求 FSM=811。仅台架空跑可关闭检查。
     require_standing: true
     # Turn in place only: vx/vy are zeroed before they reach the SDK, so the
     # robot cannot travel. Useful for a first real run — it can only spin where

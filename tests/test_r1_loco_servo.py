@@ -258,19 +258,14 @@ def test_dry_run_reaches_neither_move_nor_stop():
     assert card._applied == 1          # it still counted, so info() is truthful
 
 
-def test_dry_run_is_not_the_default():
-    """This test used to assert the opposite, on the argument that a newly
-    wired card must not drive a chassis the first time it is connected.
-
-    The argument does not hold for this card. `start()` is inert; it acts only
-    on a command stream somebody wired up, started a policy on, and gave a
-    target to — three deliberate acts, each with its own gate. What the old
-    default bought instead was a silently dead chassis on every freshly
-    deployed robot, reporting `applied: 33, refused: 0, sdk_errors: 0` while
-    standing still. That is indistinguishable from broken, and it cost an
-    afternoon on r1_sz immediately after a deploy."""
-    card = loco_servo.LocoServoPlugin({}, "r1", None, FakeClient())
-    assert card._dry_run is False
+def test_unconfigured_card_defaults_to_visible_dry_run():
+    client = FakeClient()
+    card = loco_servo.LocoServoPlugin({}, "r1", None, client)
+    assert card._dry_run is True
+    assert card.get_tool()["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert card._info()["control_interface"]["dry_run"] is True
+    _sink(card).submit(_command([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert not client.moves
 
 
 # ── the operator's switches, settable at runtime ─────────────────────────────
@@ -286,14 +281,9 @@ def test_the_three_toggles_are_declared_in_the_config_schema():
     assert all(field["type"] == "boolean" for field in schema.values())
 
 
-def test_the_declared_defaults_leave_the_robot_movable():
-    """A default that cannot move is the failure `dry_run` already caused once.
-
-    The schema's defaults are also what a form sends for a field nobody touched,
-    so a `dry_run: true` default here would silently kill every freshly wired
-    chassis — exactly what the old constructor default did.
-    """
-    schema = _card().get_tool()["configSchema"]["properties"]
+def test_schema_honours_explicit_live_setting():
+    """An intentional live mount must not be silently changed by the canvas."""
+    schema = _card(dry_run=False).get_tool()["configSchema"]["properties"]
     assert schema["dry_run"]["default"] is False
     assert schema["rotate_only"]["default"] is False
     assert schema["require_standing"]["default"] is True
@@ -452,11 +442,24 @@ def test_the_fsm_is_not_read_once_per_command():
     assert len(client.moves) == 5
 
 
-def test_require_standing_off_skips_the_check_entirely():
+def test_require_standing_off_cannot_drive_a_lying_chassis():
     client = FakeClient(fsm=1)
     card = _card(client, require_standing=False)
     _sink(card).submit(_command([0.3, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    assert client.moves == [(0.3, 0.0, 0.0)]
+    assert client.moves == []
+    assert client.fsm_reads == 1
+    assert card._info()["standing_check_active"] is True
+    assert "FSM=1" in card._info()["posture_problem"]
+
+
+def test_bench_preview_can_skip_posture_but_cannot_report_it_as_verified():
+    client = FakeClient(fsm=1)
+    card = _card(client, require_standing=False, dry_run=True)
+    _sink(card).submit(_command([0.3, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert card._info()["applied"] == 1
+    assert card._info()["standing_check_active"] is False
+    assert "未核实" in card._info()["posture_problem"]
+    assert client.moves == []
     assert client.fsm_reads == 0
 
 
@@ -633,17 +636,9 @@ def test_the_moving_floors_are_an_addition_the_sink_still_accepts():
     parse_descriptor(loco_servo.build_descriptor())
 
 
-def test_a_deployed_chassis_can_move():
-    """`dry_run` used to default on, so every freshly deployed robot had a
-    silently dead chassis: commands arrive, pass every check, report APPLIED,
-    and nothing moves — `applied: 33, refused: 0, sdk_errors: 0` while the robot
-    stands there. Indistinguishable from broken, and it cost an afternoon on
-    r1_sz right after a deploy.
-
-    The argument for the old default does not hold for this card: `start()` is
-    inert, and it acts only on a command stream somebody wired up, started a
-    policy on, and gave a target to."""
-    card = _card()
+def test_an_explicitly_live_chassis_can_move():
+    """Keep the original live fixture distinct from the shipped dry run."""
+    card = _card(dry_run=False)
     assert card._dry_run is False
     assert card._rotate_only is False
 

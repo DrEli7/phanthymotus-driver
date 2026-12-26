@@ -164,13 +164,16 @@ MAX_OBS_AGE_MS = 500
 # frame, the earlier command or observation expiry caps it again just before
 # sending, including time spent queued at RpcProxy.
 COMMAND_LEASE_S = 1.0
+# Conservative admission floor, not a claim about the R1 firmware. Never
+# round a shorter request up: the command and observation deadlines win.
+MIN_SERVO_LEASE_S = 0.15
 
 # FSM 811 — loco_mode. Anything else and the robot is on the ground, lying down,
 # or mid-transition.
 STANDING_FSM = 811
 
 # How long an FSM reading stays good for. See `_posture_problem`.
-FSM_CACHE_S = 1.0
+FSM_CACHE_S = 0.2
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DOF = 6
@@ -247,31 +250,32 @@ def _single_topic(args):
     return unique.pop() if len(unique) == 1 else ""
 
 
-def _wire_problem(command, descriptor, source, since_ms):
-    """Check the *requested* twist before the sink applies slew limiting."""
+def _wire_problem(command, source):
+    """Check the configured producer and any explicit coordinate metadata."""
     if not isinstance(command, dict) or command.get("gripper") is not None:
         return "只接受底盘 twist 对象"
     sender = command.get("source")
-    if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
-        return "来源缺失或变化，请停止后重新接线"
-    if sender in ("navi_head", "mcp__actucore__navi_head"):
-        return "Navi 头部速度不能接到底盘"
+    if sender != source:
+        return "来源不匹配，请核对底盘输出及 velocity_source"
     contract = command.get("control_interface", {})
-    if (not isinstance(contract, dict) or command.get("frame", "base_link") != "base_link"
-            or contract.get("frame", "base_link") != "base_link"
-            or contract.get("joint_names", AXIS_NAMES) != AXIS_NAMES):
+    if (not isinstance(contract, dict)
+            or contract.get("control_interface", "motus.control/1") != "motus.control/1"
+            or any(spec.get("frame", "base_link") != "base_link"
+                   or spec.get("frame_id", "base_link") != "base_link"
+                   or spec.get("joint_names", AXIS_NAMES) != AXIS_NAMES
+                   or spec.get("mode", "twist") != "twist"
+                   or spec.get("dof", DOF) != DOF
+                   or spec.get("format", "control/velocity") != "control/velocity"
+                   for spec in (command, contract))):
         return "底盘只接受 base_link 坐标系的标准 twist 轴序"
+    for spec in (command, contract):
+        units = spec.get("units", {})
+        if (not isinstance(units, dict) or units.get("linear", "m/s") != "m/s"
+                or units.get("angular", "rad/s") != "rad/s" or units.get("time", "s") != "s"):
+            return "底盘仅接受 m/s、rad/s 和 s"
     seq = command.get("seq")
     if type(seq) is not int or seq < 0 or seq.bit_length() > 1023:
         return "无效序号"
-    stamp = command.get("stamp_ms")
-    if type(stamp) in (int, float) and stamp < since_ms:
-        return "指令早于当前启动或恢复时间"
-    values = command.get("values")
-    if isinstance(values, list):
-        for name, value, lo, hi in zip(descriptor.joint_names, values, descriptor.lower, descriptor.upper):
-            if type(value) not in (int, float) or not lo <= value <= hi:
-                return f"{name} 无效或超出 [{lo}, {hi}]"
     return ""
 
 
@@ -294,9 +298,12 @@ class LocoServoPlugin:
         self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
         if not 0 < self._expected_hz <= MAX_HZ:
             raise ValueError(f"loco_servo.expected_hz must be in (0, {MAX_HZ}]")
-        # Retain R1's explicit deployment setting. The bundle selects dry run
-        # for legacy mounts, including the value shown in the canvas.
-        self._default_dry = self._dry_run = config.get("dry_run", False)
+        self._default_dry = self._dry_run = config.get("dry_run", True)
+        # Core's head stream also carries six twist values, often without an
+        # interface echo. Bind one expected producer even on the first frame.
+        self._expected_source = config.get("velocity_source", "mcp__actucore__navi")
+        if not isinstance(self._expected_source, str) or not self._expected_source.strip():
+            raise ValueError("loco_servo.velocity_source 必须是非空字符串")
         # Whether a command requires the robot to be standing. Checked per
         # command rather than at start — see `_posture_problem`. Configurable
         # only because a bench with no chassis attached cannot reach FSM 811.
@@ -330,6 +337,9 @@ class LocoServoPlugin:
         self._since_ms = 0
         self._epoch = 0
         self._source = ""
+        self._last_seq = None
+        self._last_stamp = 0
+        self._restart_pending = False
         self._command = None
         self._apply_error = ""
         self._last_twist = None
@@ -410,7 +420,7 @@ class LocoServoPlugin:
                     "dry_run": {
                         "type": "boolean",
                         "default": self._default_dry,
-                        "description": "空跑：照常接收、检查、计数，但不调用 SDK —— "
+                        "description": "空跑：照常接收、读取姿态、检查、计数，不发送运动指令。"
                                        "机器人不会动。第一次在真机上试一个新策略时"
                                        "先打开它，看它想发什么",
                     },
@@ -423,8 +433,8 @@ class LocoServoPlugin:
                     "require_standing": {
                         "type": "boolean",
                         "default": True,
-                        "description": "要求机器人处于站立状态才执行指令。"
-                                       "关掉它只在没有接底盘的台架上有意义",
+                        "description": "空跑也检查站立。只在无底盘台架空跑时考虑关闭，"
+                                       "实控始终要求站立。",
                     },
                 },
             },
@@ -484,7 +494,7 @@ class LocoServoPlugin:
                     return self._fault_reply()
             for key, value in changed.items():
                 setattr(self, "_" + key, value)
-            self._rearm()
+            self._rearm(strict_after=True)
             print(f"[loco_servo] config changed: {changed}", flush=True)
         if self._stop_fault:
             return self._fault_reply()
@@ -521,7 +531,7 @@ class LocoServoPlugin:
         self._sink = ControlSink(
             self._descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
-            max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=0,
+            max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=0, reject_raw_bounds=True,
         )
         try:
             self._open(topic)
@@ -529,9 +539,13 @@ class LocoServoPlugin:
             self._sink = None
             return {"state": "error", "message": f"启动失败: {exc}"}
         self._config(args)
+        reconnect = bool(self._input_topic)
         self._input_topic = topic
         self._source = ""
-        self._rearm()
+        self._last_seq = None
+        self._restart_pending = False
+        self._rearm(strict_after=reconnect or not self._dry_run)
+        self._last_stamp = 0
         self._running = True
         self._paused = False
         self._applied = self._holds = 0
@@ -547,11 +561,19 @@ class LocoServoPlugin:
             conflict = self._chassis_conflict()
             if conflict:
                 return {"state": "error", "message": conflict}
+            if self._restart_pending:
+                if self._sink.aborted:
+                    return {"state": "error", "message": "控制器已中止，禁止恢复"}
+                # A restart frame only requests a pause. Only explicit resume
+                # can open the new sequence, strictly after the resume instant.
+                self._sink.reset()
+                self._last_seq = None
+                self._restart_pending = False
         if self._paused != halted:
             self._paused = halted
             if halted and not self._hold():
                 return self._fault_reply()
-            self._rearm()
+            self._rearm(strict_after=not halted)
         return {"state": "paused" if halted else "running", "input": self._input_topic}
 
     def _stop(self):
@@ -584,6 +606,7 @@ class LocoServoPlugin:
                 # actually enforcing right now" must be readable from `info`
                 # rather than inferred from config.yaml.
                 "require_standing": self._require_standing,
+                "standing_check_active": not self._dry_run or self._require_standing,
                 "suppressed_translations": self._suppressed,
                 "applied": self._applied,
                 "holds": self._holds,
@@ -595,14 +618,18 @@ class LocoServoPlugin:
                 "last_ret": self._last_ret,
                 "stop_failures": self._stop_failures,
                 "stop_fault": self._stop_fault,
+                "loco_stop_unconfirmed": getattr(self._loco, "stop_unconfirmed", False) is True,
                 "source": self._source,
+                "velocity_source": self._expected_source,
+                "restart_pending": self._restart_pending,
+                "sink": self._sink.stats() if self._sink else None,
                 "last_twist": self._last_twist,
                 "last_stop_ret": self._last_stop_ret,
                 "command_lease_s": COMMAND_LEASE_S,
-                # Empty when the posture is fine. A card that is subscribed and
-                # running but refusing every command looks identical from the
-                # canvas to one that is working, and this is the difference.
-                "posture_problem": self._fsm_problem,
+                "minimum_lease_s": MIN_SERVO_LEASE_S,
+                "posture_problem": ("台架空跑跳过站立检查，姿态未核实"
+                                    if self._dry_run and not self._require_standing
+                                    else self._fsm_problem),
                 "last": self._last_command,
                 "control_interface": self._interface(),
             }
@@ -634,6 +661,8 @@ class LocoServoPlugin:
         if self._loco is None:
             return ""
         try:
+            if getattr(self._loco, "stop_unconfirmed", False) is True:
+                return "普通底盘控制停车未确认，请检查现场并手动执行 loco.stop_move"
             if self._loco.is_moving() is False:
                 return ""
         except Exception:
@@ -654,10 +683,10 @@ class LocoServoPlugin:
 
         Cached, because at `expected_hz` an RPC per command would put a
         round-trip to the robot's own controller in the path of every velocity.
-        The window is short enough that a posture change is noticed within a few
-        commands, which is far inside the driver's own reaction time.
+        A transition can still go unnoticed during the cache interval; do not
+        describe a successful read as evidence of settled motion.
         """
-        if not self._require_standing:
+        if self._dry_run and not self._require_standing:
             self._fsm_problem = ""
             return ""
 
@@ -667,7 +696,10 @@ class LocoServoPlugin:
 
         self._fsm_checked_at = now
         try:
-            code, fsm = self._client.GetFsmId()
+            if hasattr(type(self._client), "GetFsmIdForServo"):
+                code, fsm = self._client.GetFsmIdForServo()
+            else:
+                code, fsm = self._client.GetFsmId()
         except Exception as exc:                              # noqa: BLE001
             self._fsm_problem = f"读不到 FSM 状态（{exc}）"
         else:
@@ -678,7 +710,7 @@ class LocoServoPlugin:
             elif type(fsm) is not int or fsm != STANDING_FSM:
                 self._fsm_problem = (
                     f"机器人当前 FSM={fsm}，不是 loco_mode({STANDING_FSM})，"
-                    "不执行速度指令。请先用 switch_mode 的 lie2standup 让它站起来")
+                    "不执行速度指令。请检查现场，不能自动执行 lie2standup")
             else:
                 self._fsm_problem = ""
         return self._fsm_problem
@@ -693,7 +725,10 @@ class LocoServoPlugin:
             if not self._running or self._paused:
                 return False
             self._paused = True
-            self._active = False
+            # The explicit command may itself be queued or refused. Retire
+            # the last live lease before handing the chassis to its caller.
+            if self._active:
+                self._hold()
             self._rearm()
         print(f"[loco_servo] paused by an explicit loco command{': ' + reason if reason else ''}",
               flush=True)
@@ -729,11 +764,19 @@ class LocoServoPlugin:
             finally:
                 node.destroy_node()
 
-    def _rearm(self):
+    def _rearm(self, *, strict_after=False):
         self._epoch += 1
-        self._since_ms = int(time.time() * 1000)
+        # A packet queued just before a handover can share its Unix millisecond.
+        # Never authorize it, even if the callback runs after the mode switch.
+        now = int(time.time() * 1000)
+        floor = max(now, self._last_stamp) + 1 if strict_after else now
+        self._since_ms = max(self._since_ms, floor)
+        if not self._active and not self._stop_fault:
+            self._last_twist = [0., 0., 0.]
         self._fsm_checked_at = float("-inf")
+        self._fsm_problem = "等待下一帧核实姿态"
         if self._sink is not None:
+            self._sink.rearm(min_stamp_ms=self._since_ms)
             self._sink.rebase((0.,) * DOF)
 
     def _on_message(self, message, owner=None):
@@ -747,7 +790,7 @@ class LocoServoPlugin:
                 command = json.loads(message.data)
             except (ValueError, TypeError, RecursionError):
                 command = None
-            problem = _wire_problem(command, self._descriptor, self._source, self._since_ms)
+            problem = _wire_problem(command, self._expected_source)
             if problem:
                 self._reject(problem)
                 return
@@ -762,6 +805,20 @@ class LocoServoPlugin:
                 outcome = sink.submit(command)
             finally:
                 self._command = None
+            if outcome.applied:
+                self._last_seq = command["seq"]
+                self._last_stamp = max(self._last_stamp, command["stamp_ms"])
+            elif (self._last_seq is not None and command["seq"] < self._last_seq
+                  and type(command.get("stamp_ms")) in (float, int)
+                  and command["stamp_ms"] > self._last_stamp
+                  and sink.validate({**command, "seq": self._last_seq + 1}) is None):
+                # The ordinary sink has rejected this sequence. Screen all
+                # non-ordering fields without ever submitting a synthetic seq.
+                self._last_stamp = command["stamp_ms"]
+                self._paused = self._restart_pending = True
+                self._reject("序号回退，疑似上游重启。请核对接线和现场后手动恢复")
+                print("[loco_servo] source sequence restarted; explicit resume required", flush=True)
+                return
             if not outcome.applied or self._apply_error:
                 self._reject(self._apply_error or outcome.reason)
                 return
@@ -770,11 +827,18 @@ class LocoServoPlugin:
                                   "at": time.time(), "seq": command["seq"]}
 
     def _reject(self, reason):
-        self._refused += 1
+        self._record_refusal(reason)
         self._last_command = {"verdict": "REFUSED", "reason": reason, "at": time.time()}
-        if self._active and not self._stop_fault:
+        if self._dry_run:
+            self._last_twist = [0., 0., 0.]
+        elif self._active and not self._stop_fault:
             self._hold()
         self._sink.rebase((0.,) * DOF)
+
+    def _record_refusal(self, reason):
+        self._refused += 1
+        if self._refused == 1 or self._refused % 100 == 0:
+            print(f"[loco_servo] refused ({self._refused}): {reason}", flush=True)
 
     def _tick(self, owner=None):
         with self._lock:
@@ -796,17 +860,13 @@ class LocoServoPlugin:
         if self._rotate_only and (vx or vy):
             self._suppressed += 1
             vx = vy = 0.
-        if self._dry_run:
-            self._applied += 1
-            self._last_twist = [vx, vy, wz]
-            return
-        if not (vx or vy or wz):
+        if not self._dry_run and not (vx or vy or wz):
             self._hold()
             return
         problem = self._chassis_conflict() or self._posture_problem()
         if problem:
             if self._command is None:
-                self._refused += 1
+                self._record_refusal(problem)
             self._apply_error = problem
             return
 
@@ -818,15 +878,21 @@ class LocoServoPlugin:
             now = time.time() * 1000
             left = min(cmd["ttl_ms"] - (now - cmd["stamp_ms"]),
                        MAX_OBS_AGE_MS - (now - cmd["obs_stamp_ms"]))
-            if left <= 0 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
-                self._apply_error = "等待姿态反馈期间指令或观测过期"
+            if left < MIN_SERVO_LEASE_S * 1000 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
+                self._apply_error = "指令或观测剩余有效期不足，拒绝下发"
                 return
             deadline = time.monotonic() + left / 1000
+        if self._dry_run:
+            self._refused = 0
+            self._applied += 1
+            self._last_twist = [vx, vy, wz]
+            return
         duration = COMMAND_LEASE_S if deadline is None else min(COMMAND_LEASE_S, left / 1000)
         args = (vx, vy, wz, duration)
         try:
             if deadline is not None and hasattr(type(self._client), "SetVelocityBefore"):
-                ret = self._client.SetVelocityBefore(*args, deadline=deadline)
+                ret = self._client.SetVelocityBefore(
+                    *args, deadline=deadline, minimum=MIN_SERVO_LEASE_S)
             else:
                 ret = self._client.SetVelocity(*args)
         except Exception:
@@ -848,7 +914,10 @@ class LocoServoPlugin:
             self._last_twist = [0., 0., 0.]
             return True
         try:
-            ret = self._client.StopMove()
+            if hasattr(type(self._client), "StopMoveForServo"):
+                ret = self._client.StopMoveForServo()
+            else:
+                ret = self._client.StopMove()
         except Exception:
             ret = None
         self._last_stop_ret = ret
@@ -860,4 +929,5 @@ class LocoServoPlugin:
         self._stop_fault = True
         self._paused = self._running
         self._apply_error = f"StopMove 未确认，ret={ret}"
+        print(f"[loco_servo] {self._apply_error} ({self._stop_failures})", flush=True)
         return False
