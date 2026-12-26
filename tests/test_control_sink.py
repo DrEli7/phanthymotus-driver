@@ -329,6 +329,18 @@ def test_rearm_rejects_pre_resume_frames_without_renewing_or_resetting_admission
     assert sink.submit(message(clock, [.1, .1], seq=8)).applied
 
 
+def test_rearm_after_construction_survives_reset_even_when_sequences_restart():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, min_stamp_ms=clock.now)
+    frame = message(clock, [.1, .1])
+    assert sink.submit(frame).applied
+    clock.advance(1)
+    sink.rearm(min_stamp_ms=clock.now)
+    sink.reset()
+    assert sink.submit(frame).verdict is Verdict.REJECTED
+    assert sink.submit(message(clock, [.1, .1])).applied
+
+
 def test_rearm_invalid_barrier_preserves_existing_minimum():
     clock, apply = FakeClock(), Recorder()
     sink = make_sink(clock, apply, min_stamp_ms=clock.now)

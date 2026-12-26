@@ -129,6 +129,7 @@ class LocoServoPlugin:
         self._paused = False
         self._applied = 0
         self._holds = 0
+        self._dropped_while_paused = 0
         self._refused = 0
         self._sdk_errors = 0
         self._last_ret = 0
@@ -389,6 +390,19 @@ class LocoServoPlugin:
         print(f"[loco_servo] 显式指令暂停伺服 ({reason})，{result}", flush=True)
         return held
 
+    def pause_for_stop(self, action):
+        """Return (paused, SDK result). None means no brake was attempted."""
+        with self._lock:
+            if not self._running or self._paused:
+                return False, None
+            held = self.pause_for_explicit_command(f"loco.{action}")
+            if self._dry_run or (not held and not self._stop_error):
+                return self._paused, None
+            if held:
+                return True, 0
+            # Invalid or missing vendor results must never trigger a retry.
+            return self._paused, self._last_ret if type(self._last_ret) is int else 3104
+
     def pause_for_posture(self, action):
         """Distinguish a successful StopMove from an inert dry-run pause."""
         with self._lock:
@@ -415,10 +429,15 @@ class LocoServoPlugin:
         with self._lock:
             if (not self._running or self._paused or self._sink is not sink
                     or self._window is not window or not self._dry_run):
-                return {"ok": False, "code": "SESSION_CHANGED",
+                return {"ok": False, "code": "SESSION_CHANGED", "state": self._state(),
                         "message": "姿态查询期间会话已变化，本次未启用实时控制"}
             self._posture_error = posture
             return self._config_locked(args, posture)
+
+    def _state(self):
+        if not self._running:
+            return "idle"
+        return "paused" if self._paused else "running"
 
     def _config_locked(self, args, posture=None):
         """Return None only when a fresh posture query is required before commit."""
@@ -430,8 +449,7 @@ class LocoServoPlugin:
         if dangerous_transition and args.get("confirm") is not True:
             return {
                 "ok": False,
-                "state": ("paused" if self._running and self._paused else
-                          "running" if self._running else "idle"),
+                "state": self._state(),
                 "code": "CONFIRM_REQUIRED",
                 "message": (
                     "关闭 dry_run 或姿态保护会启用真实底盘运动或移除运动门，"
@@ -439,7 +457,7 @@ class LocoServoPlugin:
             }
         for name in ("dry_run", "rotate_only", "require_standing"):
             if name in args and args[name] is not True and args[name] is not False:
-                return {"ok": False, "code": "INVALID_ARGUMENT",
+                return {"ok": False, "code": "INVALID_ARGUMENT", "state": self._state(),
                         "message": f"{name} must be a boolean"}
         if self._stop_error:
             return {"ok": False, "state": "error", "message": self._stop_error}
@@ -461,9 +479,7 @@ class LocoServoPlugin:
             self._new_window()
         for name, value in changed.items():
             setattr(self, "_" + name, value)
-        state = ("paused" if self._running and self._paused else
-                 "running" if self._running else "idle")
-        return {"ok": True, "state": state,
+        return {"ok": True, "state": self._state(),
                 "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing}
@@ -483,7 +499,8 @@ class LocoServoPlugin:
         channel = getattr(type(self._proxy), "SPORT_TIMEOUT_S", None)
         sdk = getattr(type(self._proxy), "SPORT_SDK_TIMEOUT_S", None)
         return {
-            "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
+            "watchdog_ms": self._descriptor.watchdog_ms,
+            "max_obs_age_ms": self._descriptor.max_obs_age_ms,
             "tick_ms": int(TICK_S * 1000),
             "sport_timeout_ms": None if channel is None else int(channel * 1000),
             "sport_sdk_timeout_ms": None if sdk is None else int(sdk * 1000),
@@ -496,8 +513,7 @@ class LocoServoPlugin:
     def _info(self):
         with self._lock:
             return {
-                "state": ("paused" if self._running and self._paused else
-                          "running" if self._running else "idle"),
+                "state": self._state(),
                 "input": self._input_topic,
                 "topic_in": ([{"topic": self._input_topic, "format": "control/velocity"}]
                              if self._running else []),
@@ -509,6 +525,7 @@ class LocoServoPlugin:
                 "require_standing": self._require_standing,
                 "applied": self._applied,
                 "holds": self._holds,
+                "dropped_while_paused": self._dropped_while_paused,
                 "refused": self._refused,
                 "sdk_errors": self._sdk_errors,
                 "last_ret": self._last_ret,
@@ -547,9 +564,13 @@ class LocoServoPlugin:
         # expiry, restart or mode change invalidates its outstanding result.
         with self._lock:
             sink = self._sink
-            if sink is None or not self._running or self._paused:
+            if sink is None or not self._running:
                 return
             if session is not None and session is not sink:
+                return
+            if self._paused:
+                # Preserve the actual stop error or last processed sequence.
+                self._dropped_while_paused += 1
                 return
             # The next subscription callback may beat the timer to an expiry.
             # Do not let submit replace an expired lease before we brake.
@@ -674,8 +695,9 @@ class LocoServoPlugin:
             if not problem:
                 # GetState is synchronous; a valid packet can expire mid-RPC.
                 now = int(time.time() * 1000)
-                if (not 0 <= now - cmd["stamp_ms"] < min(cmd["ttl_ms"], WATCHDOG_MS)
-                        or not 0 <= now - cmd["obs_stamp_ms"] < MAX_OBS_AGE_MS):
+                ttl = min(cmd["ttl_ms"], self._descriptor.watchdog_ms)
+                if (not 0 <= now - cmd["stamp_ms"] < ttl
+                        or not 0 <= now - cmd["obs_stamp_ms"] < self._descriptor.max_obs_age_ms):
                     problem = "读取姿态后指令或观测已过期"
             if problem:
                 self._refused += 1

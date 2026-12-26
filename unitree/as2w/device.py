@@ -1114,13 +1114,27 @@ class LocoPlugin:
                     "balance_stand": {"params": [], "description": "Balance stand."}, "recovery_stand": {"params": [], "description": "Recovery stand."},
                     "speed_level": {"params": ["speed_preset"], "description": "Set speed limiter: slow, normal, or fast."}, "body_height": {"params": ["height"], "description": "Set the absolute AS2 body height target in meters (0.17-0.50)."},
                     "body_position": {"params": ["x", "y", "z", "yaw"], "description": "Set body position offset."},
-                    "switch_joystick": {"params": ["flag"], "description": "true hands control to the wireless joystick; false disables it."}, "left_side_gait": {"params": ["flag"], "description": "Enter or exit left-side gait; true enters, false exits."},
+                    "switch_joystick": {"params": ["flag"], "description": "true 请求交给无线手柄，false 禁用。停车故障时只允许明确传 true，不清除故障。"},
+                    "left_side_gait": {"params": ["flag"], "description": "Enter or exit left-side gait; true enters, false exits."},
                     "right_side_gait": {"params": ["flag"], "description": "Enter or exit right-side gait; true enters, false exits."}, "auto_recovery": {"params": ["flag"], "description": "Automatic fall recovery; true enables, false disables."},
                     "get_state": {"params": [], "description": "Read sport state."}}}}
     def start(self): pass
     def stop(self):
         with self.motion_lock:
             return self._dispatch("stop", {})
+
+    def _prepare_stop(self, action):
+        """Cancel writers under motion_lock. Share only this call's brake result."""
+        self._chassis_action_id = None
+        paused, ret = self._servo.pause_for_stop(action) if self._servo is not None else (False, None)
+        self._cancel_transition()
+        self._stop_continuous()
+        # Even a failed brake must revoke the old worker's right to stop a
+        # later owner, including an operator taking over with the joystick.
+        self._moving_owner = None
+        if ret is not None:
+            ret = self._record_stop_result(ret)
+        return paused, ret
 
     def _request_stop(self):
         """Caller holds motion_lock. A rejected stop must block the next owner."""
@@ -1129,6 +1143,9 @@ class LocoPlugin:
         except Exception as exc:
             self._stop_error = f"StopMove 异常，未确认停止：{exc}"
             return 3104
+        return self._record_stop_result(ret)
+
+    def _record_stop_result(self, ret):
         if type(ret) is not int or ret != 0:
             self._stop_error = f"StopMove 返回 {ret}，未确认停止，请现场核实"
             return ret if type(ret) is int else 3104
@@ -1246,23 +1263,24 @@ class LocoPlugin:
                 return {"state": "error", "stop_error": self._stop_error}
             return {"state": "ready"}
         if action == "stop":
-            self._chassis_action_id = None
-            self._preempt_servo("loco.stop")
-            self._cancel_transition()
-            self._stop_continuous()
-            ret = self._request_stop()
+            _, ret = self._prepare_stop(action)
+            if ret is None:
+                ret = self._request_stop()
             if self._stop_error:
                 return {"state": "error", "ret": ret, "reason": self._stop_error}
             return {"state": "idle", "ret": ret}
         if action != "get_state":
-            if self._stop_error and action != "stop_move":
+            # Omitted flags normally default to True. A stop fault requires
+            # an explicit handover, never an implicit switch or auto-recovery.
+            joystick_takeover = action == "switch_joystick" and args.get("flag") is True
+            if self._stop_error and action != "stop_move" and not joystick_takeover:
                 return {"ret": -1, "accepted": False, "action": action,
                         "error": "LOCO_STOP_FAILED", "reason": self._stop_error}
             if self._chassis_action_id is not None and action != "stop_move":
                 return {"ret": -1, "accepted": False, "action": action,
                         "error": "CHASSIS_IN_USE",
                         "reason": f"动作 {self._chassis_action_id} 正在占用底盘"}
-            if self._servo is not None and action not in ("stop_move", "move"):
+            if self._servo is not None and action not in ("stop_move", "move") and not joystick_takeover:
                 error = self._servo.handoff_error(action)
                 if error:
                     return error
@@ -1388,12 +1406,11 @@ class LocoPlugin:
                     "action": "move", "action_id": action_id,
                     "current_state": state_name, "duration": duration}
         if action == "stop_move":
-            self._chassis_action_id = None
-            preempted_servo = self._preempt_servo("loco.stop_move")
-            self._cancel_transition()
-            self._stop_continuous()
-            self._moving_owner = None  # cancelled workers may no longer issue StopMove
-            result = self._launch_chassis_action(action, self._stop_move_worker, stop_pending=True)
+            preempted_servo, ret = self._prepare_stop(action)
+            result = self._launch_chassis_action(
+                action, self._stop_move_worker, ret, stop_pending=ret is None, issued=ret == 0)
+            if not result["accepted"] and ret is not None:
+                result["stop_ret"] = ret
             if preempted_servo:
                 result["preempted_loco_servo"] = True
             return result
@@ -1625,11 +1642,12 @@ class LocoPlugin:
             self._state_override_until = 0.0
         return self._await_posture(action_id, action, "STAND_DOWN")
 
-    def _stop_move_worker(self, action_id):
+    def _stop_move_worker(self, action_id, ret=None):
         with self.motion_lock:
             if self._chassis_action_id != action_id:
                 return
-            ret = self._request_stop()
+            if ret is None:
+                ret = self._request_stop()
             if ret != 0:
                 return ("error", {"action": "stop_move", "ret": ret, "rpc_ret": ret,
                                   "error": "StopMove failed", "reason": self._stop_error,

@@ -2008,6 +2008,7 @@ with Unix milliseconds under the same lock as `submit`. Both `validate` and
 advance. Sequence and priority checks, the previous output, the abort latch
 and the original watchdog and lease deadlines survive a resume. Use
 `rebase` separately if the driver has confirmed a new output baseline.
+Even `reset()` retains the timestamp threshold while clearing sequence history.
 
 **DROPPED vs REJECTED matters.** Dropped is the network being a network — stale,
 out of order, outranked — and is counted, not reported. Rejected means somebody

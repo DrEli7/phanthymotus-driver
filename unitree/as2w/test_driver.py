@@ -2356,6 +2356,7 @@ class TestDriverContracts(unittest.TestCase):
                 interrupt.join(2)
         self.assertFalse(results[0]["ok"])
         self.assertEqual("SESSION_CHANGED", results[0]["code"])
+        self.assertEqual("paused", results[0]["state"])
         self.assertTrue(s.dispatch("info", {})["dry_run"])
         self.assertEqual("paused", s.dispatch("info", {})["state"])
         self.assertEqual(([], 0), (proxy.moves, proxy.stops))
@@ -2927,6 +2928,122 @@ class TestDriverContracts(unittest.TestCase):
                 start.call_args.args[0].run()
             self.assertEqual((result["action_id"], "error"), notify.call_args.args[:2])
             self.assertEqual(0, p.balance_stands)
+
+    def test_navi_joystick_only_explicit_enable_survives_latched_stop_errors(self):
+        for origin in ("loco", "servo", "both"):
+            with self.subTest(origin=origin):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                if origin == "loco":
+                    s.dispatch("pause", {})
+                with patch.object(proxy, "StopMove", return_value=3104):
+                    if origin != "loco":
+                        self.assertEqual("error", s.dispatch("pause", {})["state"])
+                    if origin != "servo":
+                        self.assertEqual("error", loco.dispatch("stop", {})["state"])
+                faults = (loco._stop_error, s._stop_error)
+                self.assertEqual((origin != "servo", origin != "loco"), tuple(map(bool, faults)))
+                with patch.object(proxy, "SwitchJoystick", create=True, return_value=0) as switch:
+                    for args in ({}, {"flag": False}, {"flag": 1}, {"flag": "true"}):
+                        self.assertFalse(loco.dispatch("switch_joystick", args)["accepted"])
+                    self.assertFalse(loco.dispatch("auto_recovery", {"flag": True})["accepted"])
+                    switch.assert_not_called()
+                    result = loco.dispatch("switch_joystick", {"flag": True})
+                    self.assertEqual(0, result["ret"])
+                    switch.assert_called_once_with(1)
+                    switch.return_value = 3104
+                    self.assertEqual(3104, loco.dispatch("switch_joystick", {"flag": True})["ret"])
+                self.assertEqual(faults, (loco._stop_error, s._stop_error))
+                self.assertEqual("error", s.dispatch("resume", {})["state"])
+                self.assertFalse(loco.dispatch("move", {"vx": .1, "vy": 0, "vyaw": 0})["accepted"])
+                s._on_message(self._velocity_message())
+                self.assertEqual([], proxy.moves)
+
+    def test_navi_joystick_never_bypasses_active_controller_or_action(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        loco._stop_error = "StopMove 返回 3104"
+        with patch.object(proxy, "SwitchJoystick", create=True) as switch:
+            loco._chassis_action_id = "pending"
+            self.assertFalse(loco.dispatch("switch_joystick", {"flag": True})["accepted"])
+            loco._chassis_action_id = None
+            loco.attach_special_motion(types.SimpleNamespace(is_running=lambda: True))
+            self.assertFalse(loco.dispatch("switch_joystick", {"flag": True})["accepted"])
+            loco.attach_special_motion(None)
+            loco.attach_controlled_spatial(types.SimpleNamespace(is_navigating=lambda: True))
+            self.assertFalse(loco.dispatch("switch_joystick", {"flag": True})["accepted"])
+            switch.assert_not_called()
+
+    def test_navi_joystick_cannot_be_interrupted_by_cancelled_move_cleanup(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        event = threading.Event()
+        loco._moving, loco._moving_owner, loco._stop = True, event, event
+        with patch.object(proxy, "StopMove", return_value=3104) as stop:
+            self.assertEqual("error", loco.dispatch("stop", {})["state"])
+            self.assertTrue(event.is_set())
+            with patch.object(proxy, "SwitchJoystick", create=True, return_value=0) as switch:
+                loco.dispatch("switch_joystick", {"flag": True})
+                switch.assert_called_once_with(1)
+            loco._release_move(event, stop=True)
+            stop.assert_called_once()
+        self.assertTrue(loco._stop_error)
+
+    def test_navi_shared_stop_uses_one_vendor_call_and_preserves_failure(self):
+        for action in ("stop", "stop_move"):
+            for ret in (0, 3104):
+                with self.subTest(action=action, ret=ret):
+                    proxy = _Proxy()
+                    loco = self.device.LocoPlugin({}, "test", None, proxy)
+                    s, _ = self._started_servo(proxy, loco)
+                    s._on_message(self._velocity_message())
+                    with patch.object(proxy, "StopMove", return_value=ret) as stop, \
+                            patch.object(threading.Thread, "start", autospec=True) as start, \
+                            patch.object(self.device, "_acp_notify") as notify:
+                        result = loco.dispatch(action, {})
+                        if action == "stop_move":
+                            self.assertTrue(result["preempted_loco_servo"])
+                            start.call_args.args[0].run()
+                            self.assertEqual((result["action_id"], "error" if ret else "completed"),
+                                             notify.call_args.args[:2])
+                        else:
+                            self.assertEqual(ret, result["ret"])
+                        stop.assert_called_once()
+                    self.assertEqual(bool(ret), bool(loco._stop_error))
+                    self.assertEqual(bool(ret), bool(s._stop_error))
+                    self.assertEqual("paused", s.dispatch("info", {})["state"])
+
+    def test_navi_shared_stop_handles_empty_reply_dry_pause_and_worker_failure(self):
+        for dry_run, ret in ((True, 0), (False, 0), (False, None), (False, False), (False, 3104)):
+            with self.subTest(dry_run=dry_run, ret=ret):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                if dry_run:
+                    s.dispatch("config", {"dry_run": True})
+                with patch.object(proxy, "StopMove", return_value=ret) as stop, \
+                        patch.object(threading.Thread, "start", side_effect=RuntimeError("unavailable")):
+                    result = loco.dispatch("stop_move", {})
+                    stop.assert_called_once()
+                self.assertFalse(result["accepted"])
+                self.assertEqual(ret if type(ret) is int else 3104, result["stop_ret"])
+                self.assertIsNone(loco._chassis_action_id)
+                self.assertEqual(not dry_run, bool(loco._stop_error))
+                self.assertEqual(type(ret) is not int or ret != 0, bool(s._stop_error))
+
+    def test_navi_paused_messages_count_without_hiding_the_stop_failure(self):
+        s, proxy = self._started_servo()
+        with patch.object(proxy, "StopMove", return_value=3104):
+            s.dispatch("pause", {})
+        s._on_message(self._velocity_message(), object())
+        s._on_message(self._velocity_message())
+        s._on_message(self._velocity_message(2))
+        info = s.dispatch("info", {})
+        self.assertEqual(2, info["dropped_while_paused"])
+        self.assertEqual("SDK_ERROR", info["last"]["verdict"])
+        self.assertIn("3104", info["stop_error"])
+        self.assertEqual([], proxy.moves)
 
     def test_navi_explicit_pause_log_distinguishes_stop_refusal_and_dry_run(self):
         for mode, text, stops in (("owned", "未发出伺服停车请求", 0),
