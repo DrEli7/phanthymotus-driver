@@ -21,10 +21,14 @@ def _input_topic(args, default):
     topics = args.get('input_topics', [])
     if not isinstance(topics, list) or len(topics) > 1:
         raise ValueError('one_navi_velocity_topic_required')
-    topic = args.get('input_topic', topics[0] if topics else default)
+    topic = args.get('input_topic')
+    if topic is None:
+        topic = topics[0] if topics else default
     if (not isinstance(topic, str) or not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', topic)
             or (topics and topics[0] != topic)):
         raise ValueError('one_absolute_input_topic_required')
+    if topic.endswith('/head_cmd'):
+        raise ValueError('navi_head_cmd_is_not_base_velocity')
     return topic
 
 
@@ -39,7 +43,7 @@ def descriptor(config, drive):
               'units':{'linear':'m/s','angular':'rad/s','time':'s'}, 'force_torque':None,
               'limits':{'lower':[-vx,-vx,0,0,0,-wz], 'upper':[vx,vx,0,0,0,wz],
                         'max_delta_per_step':[.3/hz,.3/hz,1e-6,1e-6,1e-6,.6/hz], 'zero_immediate':True},
-              'groups':[{'name':'base','offset':0,'count':6,'unit':'m/s','resource':'base'}],
+              'groups':[{'name':'base','offset':0,'count':6,'resource':'base'}],
               'rate':{'max_hz':20.,'expected_hz':hz,'watchdog_ms':300,'max_obs_age_ms':500,
                       'max_command_ttl_ms':300},
               'description':f'前后与横移合速度不得超过 {vx:g} m/s，转向上限 {wz:g} rad/s，超限整帧拒绝。'}
@@ -58,7 +62,7 @@ def descriptor(config, drive):
 
 
 class BaseServoPlugin:
-    def __init__(self, config, drive_config, namespace, ros2, worker, gate):
+    def __init__(self, config, drive_config, namespace, ros2, worker, gate, *, live_enabled=True):
         self.worker,self.gate,self.ros2,self.namespace=worker,gate,ros2,namespace
         # Control paths must not inherit the general 50-second camera/skill
         # timeout. Custom transports in offline tests retain their fake worker.
@@ -67,6 +71,7 @@ class BaseServoPlugin:
             self.worker = WorkerClient(worker.base_url, timeout_s=1., transport=transport)
         self.io_lock = threading.Lock()
         self.hold_pending = False
+        self.brake_error = None
         self.raw=descriptor(config,drive_config)
         watchdog = drive_config.get('watchdog_ms', 100)
         if type(watchdog) is not int or not 20 <= watchdog <= 1000:
@@ -83,6 +88,7 @@ class BaseServoPlugin:
         self.running=self.paused=False
         self.owner=None
         self.topic=''
+        self.live_enabled = live_enabled is True
         self.dry_run=config.get('dry_run',True)
         if type(self.dry_run) is not bool:
             raise ValueError('dry_run_must_be_boolean')
@@ -128,16 +134,16 @@ class BaseServoPlugin:
         self.last_submit=0
         with self.inbox_lock:
             self.inbox=None
-        self.barrier=time.time()*1000
-        self.sink = self._make_sink(self.raw)
-        self.sink.rebase(ZERO)
-
-    def _make_sink(self, description):
-        return ControlSink(description, lambda values,gripper:None,
+        # The sink's lower bound is inclusive. A command stamped in the
+        # activation millisecond could predate start/resume. Fail closed.
+        self.barrier=max(getattr(self,'barrier',0), int(time.time()*1000)+1)
+        self.sink = ControlSink(self.raw, lambda values,gripper:None,
                            on_watchdog=self._hold, on_abort=self._hold,
+                           reject_raw_bounds=True,
                            max_ttl_ms=500, future_tolerance_ms=50, require_observation=True,
                            min_stamp_ms=self.barrier, require_live_lease=True, hold_on_command_expiry=True,
                            clock=lambda: time.monotonic()*1000, wall_clock=lambda: time.time()*1000)
+        self.sink.rebase(ZERO)
 
     def _hold(self):
         # ControlSink invokes this under the control lock. Only mutate local
@@ -161,10 +167,19 @@ class BaseServoPlugin:
         if not self.io_lock.acquire(timeout=.15):
             raise RuntimeError('base_servo_io_busy; stop_outcome_unconfirmed')
         try:
-            with self.lock:
-                needed = self.hold_pending or bool(self.owner and self.hardware_active and not self.dry_run)
-            if not needed:
+            self._brake_while_owned()
+        finally:
+            self.io_lock.release()
+
+    def _brake_while_owned(self):
+        """Caller owns io_lock. A waiter must not retry a failed first brake."""
+        with self.lock:
+            if self.brake_error is not None:
+                raise _BrakeFailed(self.brake_error)
+            if not (self.hold_pending or (self.owner and self.hardware_active and not self.dry_run)):
                 return
+            self.stop_confirmed = False
+        try:
             result=self._write('chassis.stop',if_driver_owned=True)
             confirmed=(result.get('accepted') is True and
                        self.worker.call('chassis.status').get('moving') is False)
@@ -176,8 +191,10 @@ class BaseServoPlugin:
                     self.hold_pending=False
             if not confirmed:
                 raise RuntimeError('base_servo_physical_stop_unconfirmed')
-        finally:
-            self.io_lock.release()
+        except Exception as exc:
+            with self.lock:
+                self.brake_error = str(exc)
+            raise _BrakeFailed(str(exc)) from exc
 
     def _admit(self,args):
         if args.get('confirm_motion') is not True:
@@ -199,16 +216,28 @@ class BaseServoPlugin:
         if not isinstance(raw, dict):
             raise ValueError('navi_message_object_required')
         source = raw.get('source')
-        if source not in ('mcp__actucore__navi', 'navi') or self.source not in (None, source):
+        # Priority arbitration alone would admit head_cmd on a rewired topic.
+        if source != 'mcp__actucore__navi':
             raise ValueError('unexpected_navi_source')
         if type(raw.get('seq')) is not int or raw['seq'] < 0:
             raise ValueError('invalid_navi_seq')
+        if self.last_seq is not None and raw['seq'] <= self.last_seq:
+            self.rejected += 1
+            self.last = {'verdict':'dropped','reason':'non_increasing_seq','seq':raw['seq'],
+                         'hint':'若 Navi 已重启，请先 stop 再 start 重新建立序号。'}
+            return None
+        _finite_number(raw.get('priority',0),'priority')
         echo = raw.get('control_interface', {})
         if not isinstance(echo, dict) or echo.get('control_interface','motus.control/1') != 'motus.control/1':
             raise ValueError('invalid_navi_interface')
         for metadata in (raw, echo):
             if metadata.get('format', 'control/velocity') != 'control/velocity':
                 raise ValueError('control_velocity_required')
+            if metadata.get('frame_id', self.raw['frame']) != self.raw['frame']:
+                raise ValueError('navi_frame_id_mismatch')
+            header = metadata.get('header', {})
+            if not isinstance(header, dict) or header.get('frame_id',self.raw['frame']) != self.raw['frame']:
+                raise ValueError('navi_header_frame_id_mismatch')
             for key in ('frame', 'mode', 'dof', 'joint_names'):
                 if key in metadata and metadata[key] != self.raw[key]:
                     raise ValueError(f'navi_{key}_mismatch')
@@ -219,11 +248,12 @@ class BaseServoPlugin:
         values = raw.get('values')
         if not isinstance(values, list) or len(values) != 6 or raw.get('gripper') is not None:
             raise ValueError('six_twist_axes_required')
-        for axis, value, limit in zip(self.raw['joint_names'], values, self.raw['limits']['upper']):
-            if abs(_finite_number(value, axis)) > limit:
-                raise ValueError(f'{axis}_outside_limits')
-        # The shared sink checks hard limits *after* its slew limiter. Enforce
-        # the original Y1 circular velocity envelope before the first step.
+        # Screen pending candidates without advancing sequence, slew or lease.
+        # submit() rechecks the command at consumption time.
+        rejected = self.sink.validate(raw, record_rejection=True)
+        if rejected is not None:
+            raise ValueError(rejected.reason)
+        # Y1 also constrains the norm, not only the per-axis bounds.
         if math.hypot(*values[:2]) > self.raw['limits']['upper'][0]:
             raise ValueError('linear_speed_outside_limits')
         return values
@@ -233,10 +263,7 @@ class BaseServoPlugin:
 
     def _submit(self, raw, receipt, receipt_wall=None, early_cancel=False):
         try:
-            self._check_input(raw)
-            if self.last_seq is not None and raw['seq'] <= self.last_seq:
-                self.rejected += 1
-                self.last = {'verdict':'dropped','reason':'non_increasing_seq','seq':raw['seq']}
+            if self._check_input(raw) is None:
                 return
             out = self.sink.submit(raw)
         except (ValueError, OverflowError, TypeError) as exc:
@@ -284,6 +311,8 @@ class BaseServoPlugin:
             self.received += 1
             try:
                 values = self._check_input(raw)
+                if values is None:
+                    return
             except (ValueError, OverflowError) as exc:
                 self._reject(str(exc))
                 return
@@ -297,12 +326,6 @@ class BaseServoPlugin:
                     if self.applied > passed:
                         self.inbox = None
                 else:
-                    # Check the queued candidate without advancing the actual
-                    # sink's sequence, slew state or watchdog. Recheck at use.
-                    preview = self._make_sink(sink.descriptor).submit(raw)
-                    if not preview.applied:
-                        self._reject(preview.reason)
-                        return
                     if self.inbox:
                         previous = self.inbox[0]
                         if raw['source'] == previous.get('source') and raw['seq'] <= previous['seq']:
@@ -368,7 +391,14 @@ class BaseServoPlugin:
                     self.accepted += 1
                     self.measured = reply.get('measured')
             finally:
-                self.io_lock.release()
+                try:
+                    # A pause/stop waiter can time out while Drive owns this
+                    # lane. The loop exits on event, so finish the first brake
+                    # here, before any waiting writer can take the lane.
+                    if self.event.is_set():
+                        self._brake_while_owned()
+                finally:
+                    self.io_lock.release()
 
     def _run(self):
         try:
@@ -411,10 +441,18 @@ class BaseServoPlugin:
             self.error = None
         return {'state':'idle' if stop else 'paused','terminal_confirmed':self.stop_confirmed}
 
+    def _dry_setting(self, dry):
+        if type(dry) is not bool:
+            raise ValueError('dry_run_must_be_boolean')
+        if not dry and not self.live_enabled:
+            raise ValueError('base_servo_explicit_enabled_true_required')
+        return dry
+
     def _activate(self, action, args, generation):
         resume = action == 'resume'
         if self.owner or self.hardware_active or self.thread or self.subscription is not None:
             raise RuntimeError('pause_or_stop_base_servo_first')
+        topic, dry = self.topic, self.dry_run
         if resume:
             if not self.running or not self.paused:
                 raise RuntimeError('pause_active_servo_before_resume')
@@ -423,13 +461,10 @@ class BaseServoPlugin:
         else:
             if self.running:
                 raise RuntimeError('stop_before_servo_restart')
-            self.topic = _input_topic(args, DEFAULT_TOPIC)
-            dry = args.get('dry_run', self.dry_run)
-            if type(dry) is not bool:
-                raise ValueError('dry_run_must_be_boolean')
-            self.dry_run = dry
+            topic = _input_topic(args, DEFAULT_TOPIC)
+            dry = self._dry_setting(args.get('dry_run', self.dry_run))
         self.measured = None
-        if not self.dry_run:
+        if not dry:
             self.gate.claim('cruzr_servo')
             self.owner = 'cruzr_servo'
         try:
@@ -448,7 +483,8 @@ class BaseServoPlugin:
                 self._new_sink(resume=resume)
                 sink = self.sink
                 self.subscription = self.node.create_subscription(
-                    String, self.topic, lambda message: self._receive(message, sink), qos_profile_sensor_data)
+                    String, topic, lambda message: self._receive(message, sink), qos_profile_sensor_data)
+                self.topic, self.dry_run = topic, dry
                 self.event = threading.Event()
                 self.paused, self.running, self.error = False, True, None
                 thread = threading.Thread(target=self._run, daemon=True)
@@ -465,9 +501,10 @@ class BaseServoPlugin:
             return copy.deepcopy({
                 'state':'error' if self.error else 'idle' if not self.running else 'paused' if self.paused else 'ready',
                 'error':self.error,'dry_run':self.dry_run,'input_topic':self.topic,
+                'running':self.running, 'paused':self.running and self.paused,
                 'received':self.received,'applied':self.applied,'rejected':self.rejected,
                 'accepted_drive_calls':self.accepted,'last_measured':self.measured,
-                'validated':self.applied,'last_drive':self.last_drive,
+                'last_drive':self.last_drive,
                 'output':self.output,'owner':self.gate.owner,'hardware_active':self.hardware_active,
                 'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed})
 
@@ -477,6 +514,9 @@ class BaseServoPlugin:
         halt = action in ('stop','pause')
         with self.lock:
             if halt:
+                if action == 'stop':
+                    # Only an explicit stop after a failed attempt permits retry.
+                    self.brake_error = None
                 self.paused = True
                 self.event.set()
                 self.stopping += 1
@@ -487,13 +527,16 @@ class BaseServoPlugin:
                 if halt:
                     return self._halt(action == 'stop')
                 if action == 'config':
+                    if 'confirm_motion' in args:
+                        raise ValueError('confirm_motion_only_on_start_or_resume')
                     if 'dry_run' not in args:
                         return self._info()
-                    if type(args.get('dry_run')) is not bool:
-                        raise ValueError('dry_run_must_be_boolean')
+                    self._dry_setting(args['dry_run'])
                     if self.running or self.owner or self.hardware_active:
-                        if self.running and not self.error and args['dry_run'] == self.dry_run:
-                            return self._info()  # Core may replay shared settings
+                        if self.running and args['dry_run'] == self.dry_run:
+                            # Core replays shared config before operator calls.
+                            # Leave any failure in info until activation succeeds.
+                            return {'state':'paused' if self.paused else 'ready','dry_run':self.dry_run}
                         raise ValueError('stop_before_servo_config')
                     self.dry_run = args['dry_run']
                     return {'state':'idle','dry_run':self.dry_run}
@@ -503,8 +546,10 @@ class BaseServoPlugin:
                     raise RuntimeError('base_servo_activation_cancelled')
                 return self._activate(action, args, generation)
             except Exception as exc:
-                if halt or not self.running:
-                    self.error = str(exc)
+                with self.lock:
+                    # Keep the original brake fault until an explicit stop succeeds.
+                    if halt or not (self.error and self.hardware_active and self.paused):
+                        self.error = str(exc)
                 return {'state':'error','error':str(exc),'terminal_confirmed':False}
             finally:
                 if halt:

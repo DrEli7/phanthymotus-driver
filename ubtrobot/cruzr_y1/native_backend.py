@@ -11,15 +11,16 @@ from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
-from telemetry import header_stamp_ns, source_timing
+from telemetry import header_stamp_ns, odom_motion, source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
 
 
 class NativeBackend:
-    def __init__(self, snapshots, rpc=None, factory=None):
+    def __init__(self, snapshots, rpc=None, factory=None, *, odom_clock_error_bound_ms=None):
         self.snapshots = snapshots
+        self.odom_clock_error_bound_ms = odom_clock_error_bound_ms
         self.rpc = rpc or FirmwareRpc()
         self.factory = factory or FactorySensors()
         self.skills = NativeSkills(self.rpc)
@@ -122,32 +123,43 @@ class NativeBackend:
         # /odom is nav_msgs/Odometry. Its twist is SI in child_frame_id, not
         # the pose frame in header.frame_id. Require both receipt and source.
         sample, receipt_age, max_age = self.snapshots.servo_snapshot(after[0] if after else None)
-        if sample.get('child_frame_id') not in ('base_link', 'base_footprint'):
+        motion = odom_motion(sample)
+        if motion['frame'] not in ('base_link', 'base_footprint'):
             raise RuntimeError('base_servo_unknown_odometry_body_frame')
         stamp = header_stamp_ns(sample.get('header'))
         if stamp is None:
             raise RuntimeError('base_servo_invalid_odometry_stamp age_ms=unknown')
-        if after and stamp <= after[1]:
-            raise RuntimeError('base_servo_pre_stop_odometry')
+        # A source timestamp alone does not establish a common time base.
+        # Only a deployment with verified synchronized clocks may declare a
+        # residual error bound. Never infer an offset from packet arrivals.
+        bound = self.odom_clock_error_bound_ms
+        if type(bound) not in (float,int) or not 0 <= bound < max_age:
+            raise RuntimeError('base_servo_odom_clock_unverified age_ms=unknown '
+                               f'receive_age_ms={receipt_age:.2f} stamp_ns={stamp} '
+                               f'require external_ros.odom_clock_error_bound_ms in [0,{max_age})')
+        if after and stamp - after[1] <= bound*1e6:
+            raise RuntimeError(f'base_servo_pre_stop_odometry stamp_ns={stamp} '
+                               f'brake_ns={after[1]} clock_error_bound_ms={bound}')
         age = (time.time_ns() - stamp) / 1e6
-        twist = (sample.get('twist') or {}).get('twist') or {}
-        linear = twist.get('linear') or {}
-        vx, vy, wz = linear.get('x'), linear.get('y'), (twist.get('angular') or {}).get('z')
+        vx, vy, wz = motion['vx'], motion['vy'], motion['wz']
         speed, angular = (0.,0.) if stationary else limits
         detail = (f'vx={vx} vy={vy} m/s wz={wz} rad/s age_ms={age:.2f} receive_age_ms={receipt_age:.2f} '
-                  f'linear_limit={speed} angular_limit={angular}')
+                  f'clock_error_bound_ms={bound} linear_limit={speed} angular_limit={angular}')
         if any(v is None for v in (vx,vy,wz)):
             raise RuntimeError('base_servo_missing_speed ' + detail)
         if any(type(v) not in (float,int) or not math.isfinite(v) for v in (vx,vy,wz)):
             raise RuntimeError('base_servo_invalid_speed ' + detail)
-        if min(age,receipt_age) < 0 or max(age,receipt_age) >= max_age:
+        if age < bound:
+            raise RuntimeError('base_servo_odom_clock_conflict possible_future_sample ' + detail)
+        if not (0 <= receipt_age < max_age and age + bound < max_age):
             raise RuntimeError(f'base_servo_stale_speed max_age_ms={max_age} ' + detail)
         if math.hypot(vx,vy) > speed or abs(wz) > angular:
             reason = 'stationary_feedback_conflict' if stationary else 'measured_speed_exceeded'
             raise RuntimeError('base_servo_' + reason + ' ' + detail)
         return {'vx':vx, 'vy':vy, 'wz':wz, 'stamp_ns':stamp, 'age_ms':age, 'receive_age_ms':receipt_age,
                 'units':{'linear':'m/s','angular':'rad/s'}, 'source':'/odom',
-                'clock_verified':False, 'frame':sample['child_frame_id']}
+                'clock_error_bound_ms':bound, 'max_sample_age_ms':age + bound,
+                'clock_mapping':'deployment_declared', 'frame':sample['child_frame_id']}
 
     def _servo_conditions(self, status, limits):
         if (status.get('mode') != 'CHASSIS_MODE_AUTONOMOUS' or status.get('estop') is not False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import ssl
@@ -1001,7 +1002,10 @@ def build_plugins(config: dict, namespace: str, ros2):
         # cannot inherit an opt-in to physical control from a missing switch.
         if 'enabled' not in servo:
             servo = dict(servo, dry_run=True)
-        cards.append(BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+        cards.append(BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
+                                     live_enabled='enabled' in servo))
+    elif not isinstance(servo,dict) or servo.get('enabled') is not False:
+        logging.getLogger(__name__).warning('plugins.base_servo.enabled must be a boolean; card disabled')
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'):

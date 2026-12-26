@@ -15,6 +15,7 @@ from cards import MotionGate
 from common.vendor_runtime import DriverBundle
 from external_ros import SnapshotBackend
 from native_backend import NativeBackend
+from reader_process import ReaderProcess
 
 
 def command(seq, x=.1, y=0., w=.1, **kwargs):
@@ -32,7 +33,9 @@ class CanvasTests(unittest.TestCase):
         for settings, visible in ((cfg,True), ({},True),
                                   ({'plugins':{'base_servo':{'dry_run':False}}},True),
                                   ({'plugins':{'base_servo':{'enabled':False}}},False),
-                                  ({'plugins':{'base_servo':{'enabled':'false'}}},False)):
+                                  ({'plugins':{'base_servo':{'enabled':'false'}}},False),
+                                  ({'plugins':{'base_servo':{'enabled':'true'}}},False),
+                                  ({'plugins':{'base_servo':{'enabled':1}}},False)):
             bundle = DriverBundle(canvas_plugins(settings,'test',None))
             tools = [item for item in bundle.get_all_tools() if item['name']=='base_servo']
             self.assertEqual(int(visible), len(tools))
@@ -44,6 +47,12 @@ class CanvasTests(unittest.TestCase):
                 self.assertFalse({'confirm_motion','dry_run'}.intersection(spec['params']))
             self.assertEqual('control/velocity', tools[0]['topic_in'][0]['format'])
             self.assertEqual(300, tools[0]['control_interface']['rate']['max_command_ttl_ms'])
+            self.assertNotIn('unit', tools[0]['control_interface']['groups'][0])
+            if settings is not cfg:
+                for action in ('start', 'config'):
+                    result = bundle.dispatch('base_servo',dict(action=action,dry_run=False))
+                    self.assertIn('enabled',result['error'])
+                self.assertTrue(bundle.dispatch('base_servo',{'action':'info'})['dry_run'])
 
     def test_synthetic_footprint_requires_source_and_consistent_geometry(self):
         self.assertNotIn('footprint', descriptor({},{}))
@@ -70,15 +79,84 @@ class CanvasTests(unittest.TestCase):
         self.addCleanup(context.stop)
 
     def activate(self, action='start', **args):
-        with patch('base_servo.threading.Thread') as thread:
+        # Normal fixtures publish in a later millisecond. Test the boundary separately.
+        with patch('base_servo.threading.Thread') as thread, patch('time.time',return_value=time.time()-.002):
             thread.return_value.is_alive.return_value=False
             result = self.card.dispatch(action, args)
         self.assertEqual('ready',result['state'],result)
         return self.node.create_subscription.call_args.args[2]
 
+    def test_config_replay_cannot_confirm_or_start_motion(self):
+        from canvas_lifecycle import CanvasCard
+        bundle = DriverBundle([CanvasCard(self.card)])
+        def send(action, **params):
+            return bundle.dispatch('base_servo',dict(action=action,**params))
+        self.assertEqual('error',send('config',dry_run=False,confirm_motion=True)['state'])
+        self.assertEqual('idle',send('config',dry_run=False)['state'])
+        for confirm in (None, 1, 'true', False):
+            result = send('start',input_topic='/cmd',confirm_motion=confirm)
+            self.assertIn('confirm_motion',result['error'])
+        self.worker.call.assert_not_called()
+        self.node.create_subscription.assert_not_called()
+        with patch('base_servo.threading.Thread') as thread:
+            thread.return_value.is_alive.return_value=False
+            ready = send('start',input_topic=None,input_topics=['/cmd'],confirm_motion=True)
+            self.assertEqual('ready',ready['state'],ready)
+            self.assertEqual('/cmd',ready['input_topic'])
+            self.assertFalse(ready['dry_run'])
+            self.assertEqual('ready',send('config',dry_run=False)['state'])
+            duplicate = send('start')
+            self.assertIn('error',duplicate)
+            self.assertEqual(duplicate['error'],send('info')['error'])
+            self.assertTrue(send('info')['running'])
+            self.assertFalse(send('info')['paused'])
+            self.assertEqual('paused',send('pause')['state'])
+            self.worker.reset_mock()
+            denied = send('resume')
+            self.assertIn('confirm_motion',denied['error'])
+            self.assertEqual(denied['error'],send('info')['error'])
+            self.worker.call.assert_not_called()
+            self.worker.call.side_effect = RuntimeError('vendor_admission_failed')
+            self.assertEqual('error',send('resume',confirm_motion=True)['state'])
+            info = send('info')
+            self.assertEqual('vendor_admission_failed',info['error'])
+            self.assertTrue(info['paused'])
+            self.assertEqual('paused',send('config',dry_run=False)['state'])
+            self.assertEqual('vendor_admission_failed',send('info')['error'])
+            self.assertIsNone(info['owner'])
+            self.assertNotIn('validated',info)
+            self.assertEqual('idle',send('stop')['state'])
+
+    def test_session_rejects_same_millisecond_and_resume_rejects_sequence_reset(self):
+        with patch('time.time',return_value=1700000000.) as clock, patch('base_servo.threading.Thread') as thread:
+            thread.return_value.is_alive.return_value=False
+            for action in ('start','resume','start'):
+                old = command(101)
+                self.assertEqual('ready',self.card.dispatch(action,{})['state'])
+                callback = self.node.create_subscription.call_args.args[2]
+                callback(old)
+                self.card._tick()
+                self.assertEqual(ZERO,self.card.output)
+                self.assertEqual('rejected',self.card.last['verdict'])
+                clock.return_value += .01
+                callback(command(1))
+                self.card._tick()
+                if action == 'resume':
+                    self.assertEqual(ZERO,self.card.output)
+                    self.assertEqual('non_increasing_seq',self.card.last['reason'])
+                    self.assertIn('stop',self.card.last['hint'])
+                    self.assertIn('start',self.card.last['hint'])
+                    self.card.dispatch('stop',{})
+                else:
+                    self.assertGreater(self.card.output[0],0)
+                    self.card.dispatch('pause',{})
+                clock.return_value += .01
+        self.worker.call.assert_not_called()
+
     def test_multiple_topics_or_disagreement_denied_before_admission(self):
         for settings in ({'input_topics':['/t','/t2']}, {'input_topics':['/t1'],'input_topic':'/t2'},
-                         {'input_topic':'/bad/3a'}, {'input_topics':'/t'}, {'input_topic':'/bad/'}):
+                         {'input_topic':'/bad/3a'}, {'input_topics':'/t'}, {'input_topic':'/bad/'},
+                         {'input_topic':'/actucore/navi/head_cmd'}):
             out = self.card.dispatch('start',dict(settings,dry_run=False,confirm_motion=True))
             self.assertEqual('error',out['state'])
         self.worker.call.assert_not_called()
@@ -104,6 +182,11 @@ class CanvasTests(unittest.TestCase):
         callback = self.activate(dry_run=False, confirm_motion=True)
         self.worker.reset_mock()
         for edit in ({'x':99.}, {'x':.7,'y':.7}, {'w':1.}, {'frame':'map'},
+                     {'frame':'base_link','frame_id':'map'}, {'frame_id':None},
+                     {'header':{'frame_id':'map'}},
+                     {'control_interface':{'frame_id':'map'}}, {'control_interface':{'mode':'position'}},
+                     {'mode':'velocity'}, {'units':{'linear':'mm/s','angular':'rad/s'}},
+                     {'source':'navi'}, {'units':{'linear':'m/s','angular':'rad/s','time':'ms'}},
                      {'control_interface':{'units':{'linear':'m/s','angular':'deg/s'}}},
                      {'source':'mcp__actucore__navi_head'}, {'source':'other','priority':200},
                      {'values':[0,0,1,0,0,0]}, {'x':True}, {'y':float('nan')}, {'gripper':0}):
@@ -189,6 +272,7 @@ class CanvasTests(unittest.TestCase):
         self.assertIn('drive_expired', info['error'])
         self.assertIsNotNone(self.card.gate.owner)
         self.assertEqual('error',self.card.dispatch('resume',{'confirm_motion':True})['state'])
+        self.assertIn('drive_expired',self.card.dispatch('info',{})['error'])
         self.worker.call.return_value = {'accepted':True, 'moving':False}
         self.assertEqual('idle',self.card.stop()['state'])
         self.assertIsNone(self.card.gate.owner)
@@ -254,6 +338,7 @@ class ReaderTests(unittest.TestCase):
                     'GetBatteryStatus':{'value':self.battery}}[method]
         self.rpc.call.side_effect = call
         self.backend = NativeBackend(self.snapshots,self.rpc,Mock())
+        self.backend.odom_clock_error_bound_ms = 0  # Both ends share the test clock.
         self.backend.spatial.idle = Mock()
         self.admit = dict(servo_id=15, confirm_motion=True,linear_limit=.8,angular_limit=1.)
         self.target = dict(servo_id=15,write_seq=1,vx=.05,vy=0,wz=0,watchdog_ms=100,
@@ -264,6 +349,90 @@ class ReaderTests(unittest.TestCase):
         sec,nsec = divmod(time.time_ns() - age_ms*1000000,10**9)
         self.snapshots.receive('odom',dict(header=dict(stamp=dict(sec=sec,nanosec=nsec)),
                  child_frame_id=frame,twist=dict(twist=dict(linear=dict(x=x,y=y),angular=dict(z=w)))))
+
+    def test_unknown_or_impossible_clock_mapping_prevents_motion(self):
+        self.sample(age_ms=10)
+        for bound in (None, '0', False, float('nan'), float('inf'), -1, 500):
+            self.backend.odom_clock_error_bound_ms = bound
+            with self.assertRaisesRegex(RuntimeError,'clock_unverified.*age_ms=unknown'):
+                self.backend.call('chassis.servo_admit',self.admit)
+        self.backend.odom_clock_error_bound_ms = 11
+        with self.assertRaisesRegex(RuntimeError,'clock_conflict'):
+            self.backend.call('chassis.servo_admit',self.admit)
+        self.backend.odom_clock_error_bound_ms = 3
+        result = self.backend.call('chassis.servo_admit',self.admit)
+        self.assertEqual(3,result['measured']['clock_error_bound_ms'])
+        self.assertEqual(13,result['measured']['max_sample_age_ms'])
+        self.source_clock.return_value += 487_000_000
+        with self.assertRaisesRegex(RuntimeError,'stale_speed'):
+            self.backend.call('chassis.drive',self.target)
+        self.assertFalse(self.actions)
+
+    def test_stop_needs_source_time_after_brake_including_clock_uncertainty(self):
+        self.backend.odom_clock_error_bound_ms = 3
+        self.sample(age_ms=10)
+        now = self.source_clock.return_value
+        for delta in (0,3):
+            with self.assertRaisesRegex(RuntimeError,'pre_stop_odometry'):
+                self.backend._servo_speed((.8,1),True,(0,now-(10+delta)*1_000_000))
+        self.assertEqual(0,self.backend._servo_speed((.8,1),True,(0,now-14_000_000))['vx'])
+        self.assertFalse(self.actions)
+
+    def test_reader_receives_only_explicit_clock_error_declaration(self):
+        key = 'CRUZR_Y1_ODOM_CLOCK_ERROR_BOUND_MS'
+        cfg = yaml.safe_load((Path(__file__).resolve().parents[1]/'config.yaml').read_text())
+        with patch.dict('os.environ',{key:'0'}):
+            for settings in (cfg,{}):
+                self.assertIsNone(json.loads(ReaderProcess(settings).env[key]))
+            cfg['external_ros']['odom_clock_error_bound_ms'] = 2.5
+            self.assertEqual(2.5,json.loads(ReaderProcess(cfg).env[key]))
+
+    def test_same_stamp_conflict_blocks_drive_until_strictly_new_valid_feedback(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        seq = 0
+        for x in (2., None, False):
+            with self.subTest(x=x):
+                self.sample()
+                stamp = self.source_clock.return_value
+                prior = self.snapshots.samples['odom']
+                self.source_clock.return_value = stamp-1_000_000
+                self.sample()
+                self.assertEqual(prior,self.snapshots.samples['odom'])
+                self.assertEqual(0,self.backend._servo_speed((.8,1),True)['vx'])
+                if x is None:
+                    incomplete = json.loads(json.dumps(prior[2]))
+                    del incomplete['twist']['twist']['linear']['x']
+                    self.snapshots.receive('odom',incomplete)
+                else:
+                    self.source_clock.return_value = stamp-1_000_000
+                    self.sample(x=x)
+                self.assertEqual(prior,self.snapshots.samples['odom'])
+                for age in (0,1):
+                    self.source_clock.return_value = stamp-1_000_000
+                    self.sample(age_ms=age)
+                    seq += 1
+                    with self.assertRaisesRegex(RuntimeError,'conflicting_odometry'):
+                        self.backend.call('chassis.drive',dict(self.target,write_seq=seq))
+                self.assertFalse(self.actions)
+                self.sample(y=None)
+                seq += 1
+                with self.assertRaisesRegex(RuntimeError,'missing_speed'):
+                    self.backend.call('chassis.drive',dict(self.target,write_seq=seq))
+                self.assertFalse(self.actions)
+        self.sample()
+        self.assertTrue(self.backend.call('chassis.drive',dict(self.target,write_seq=seq+1))['accepted'])
+        self.assertEqual(['Drive'],[method for method,_ in self.actions])
+
+    def test_same_stamp_conflict_blocks_admission_and_stop_confirmation(self):
+        self.sample()
+        self.source_clock.return_value -= 1_000_000
+        self.sample(w=.5)
+        with self.assertRaisesRegex(RuntimeError,'conflicting_odometry'):
+            self.backend.call('chassis.servo_admit',self.admit)
+        with self.assertRaisesRegex(RuntimeError,'conflicting_odometry'):
+            self.backend._servo_speed((.8,1),True,(0,self.source_clock.return_value-1))
+        self.assertFalse(self.actions)
 
     def test_invalid_missing_conflicting_stale_or_unknown_feedback_never_drives(self):
         for changes, error in ((None,'missing_odometry'), ({'age_ms':700},'stale_speed'),

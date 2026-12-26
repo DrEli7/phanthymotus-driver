@@ -29,14 +29,14 @@
 
 ### base_servo · 用 Navi 控制 Y1 底盘速度
 
-保留既有画布卡名 `base_servo`，用途对应 `loco_servo`。这张卡只消费速度流，规划和避障由 Navi 处理。随包和缺少开关的旧挂载默认可搜索、空跑。明确配置 `plugins.base_servo.enabled: false` 后不注册。空跑不申请底盘、不查原厂服务、不发运动或停车请求。
+保留既有画布卡名 `base_servo`，用途对应 `loco_servo`。这张卡只消费速度流，规划和避障由 Navi 处理。随包和缺少开关的旧挂载默认可搜索、空跑。旧挂载缺开关时只能空跑，实控必须显式启用 `plugins.base_servo.enabled`。开关只接受布尔值，类型错误时记录告警并禁用。明确配置 `plugins.base_servo.enabled: false` 后不注册。空跑不申请底盘、不查原厂服务、不发运动或停车请求。
 
 1. 将目标检测和深度接入 Navi，推荐同时把 `loco_state` 的 `state/odom` 输出接至 Navi。将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到 Y1 底盘伺服。请勿接头部控制或显示端口。画布传入 `input_topic` 或单元素 `input_topics`，两者并存须一致。未指定时沿用 `/actucore/navi/cmd`。
-2. 先在卡片设置中保持 `dry_run=true`，启动后查看 `info`。核对话题、空跑标志、`last.seq`、`last.source`、`last.verdict` 和限步后的 `output`。空跑时 `accepted_drive_calls` 不增长。按顺序检查非零、分轴归零、全零、断流、暂停和恢复。暂停退订，恢复后只接收本次新帧。切换空跑须先停止，相同设置可重放。
+2. 先在卡片设置中保持 `dry_run=true`，启动后查看 `info`。核对话题、空跑标志、`last.seq`、`last.source`、`last.verdict` 和限步后的 `output`。空跑时 `accepted_drive_calls` 不增长。按顺序检查非零、分轴归零、全零、断流、暂停和恢复。启动和恢复均拒绝同毫秒及更早的帧。暂停退订，恢复后仍要求序号递增。若 Navi 在暂停期间重启，`last.reason=non_increasing_seq` 时按 `last.hint` 先 `stop` 再重新 `start`。切换空跑须先停止，相同设置可重放。
 3. 在随包 `config.yaml` 或部署挂载的 `plugins.base_servo` 修改频率和车身数据，驱动重启后重新启动 Navi 协商。平移、转向限速复用 `plugins.base_drive`，随包分别为合速度 0.8 m/s、角速度 1 rad/s。未查到可核实的 Y1 整车尺寸，`footprint` 默认留空。Navi 会提示使用通用估值，不能据此认定有足够净距。核定导航姿态、双臂和载荷最外缘后，可填 `half_width`、`half_length`、`turn_radius_m`（半宽、半长、旋转包络半径，米）及 `source`（`measured` 实测或 `vendor-spec` 厂商规格）。未标定的死区不声明。
-4. 只有经授权、核对场地和急停准备后，才可由操作员直接调用 `start` 或 `resume`。关闭空跑时两者均须本次显式传布尔值 `confirm_motion=true`。画布连线、配置重放和模型参数均不能替代确认。没有支持本次确认的操作入口时保持空跑。底盘控制权冲突、原厂导航忙、底盘未处于正常自主模式、急停或故障、系统急停状态未知、正在充电、电量字段无效或为空、静止反馈不足均拒绝实控。电量检查要求 1–100% 且未充电，未获得厂商低电阈值。卡片不改模式、不自动解除保护，不执行重定位。
-5. 实控时由镜像内原有 reader 自动读取原厂 `/odom`，无需另启里程计卡。每次 Drive 前复核底盘状态、系统急停、电池及真实速度。检查 `nav_msgs/Odometry` 车体坐标系、前后/横移/转向三轴、原始时间戳和接收年龄，两种年龄均须小于 500 毫秒及现场更短限制。时间戳缺失、超前、过期、非数值、实测超限或与静止状态冲突均拒绝。没有实测静止容差，静止确认严格要求三轴为零。跨板时钟未标定，时间不一致会拒绝，不能把接收时刻冒充采样时刻。
-6. `pause` 或 `stop` 后若曾发速度，检查 Stop 受理、停车后新采样及原厂 `moving=false`。未确认会保留控制权并报错，先核对现场，再显式重试停止。查看 `last_measured` 的采样时间和测量值、`last_drive` 的请求序号和受理状态、`stop_confirmed` 及 `error`。原 `applied` 与 `validated` 统计软件通过帧，`accepted_drive_calls` 含重复刷新，看见受理不能认定实际运动或停稳。
+4. 操作员经授权并核对场地和急停准备后，才可通过受控的 Core 工具调用入口 `POST /api/mcp/{mcp_id}/call` 调用 `base_servo`。`mcp_id` 为现场注册的驱动 ID。Core 先下发 `action=config` 设置共享的 `dry_run`，再单独传 `action=start` 和 `input_topic`。实控时操作员须在当次请求的 `arguments` 中随 `start` 或 `resume` 明确提交布尔值 `confirm_motion=true`。禁止把确认保存到配置或由模型代填。该值表达当次授权意图，不能验证调用人身份。无受控入口时保持空跑。底盘控制权冲突、原厂导航忙、底盘未处于正常自主模式、急停或故障、系统急停状态未知、正在充电、电量字段无效或为空、静止反馈不足均拒绝实控。电量检查要求 1–100% 且未充电，未获得厂商低电阈值。卡片不改模式、不自动解除保护，不执行重定位。
+5. 实控时由镜像内 reader 自动读取原厂 `/odom`。每次 Drive 前复核底盘状态、系统急停、电池、`nav_msgs/Odometry` 车体坐标系和前后、横向、偏航三轴实测速度。跨板时钟未核定时，保持 `external_ros.odom_clock_error_bound_ms: null`，实控将返回 `base_servo_odom_clock_unverified`。仅当原厂时间戳和 Jetson 已同步到 Unix 时间且有持续有效的最大误差依据时，在部署配置填入这个上界（毫秒）并重启驱动。不可从收包时刻反推偏移。按本卡观测时限，采样年龄加误差、单调时钟接收年龄均必须严格小于 500 毫秒和现场 `max_age_s` 限制。扣除误差后可能位于未来、停车后采样无法判明先后、时间戳缺失、数据无效或速度超限均拒绝。静止确认严格要求三轴为零。 同一 `odom` 时间戳的车体坐标系或任一速度轴前后矛盾会报 `base_servo_conflicting_odometry`。重复帧不会刷新时效或解除冲突，须接收到严格更新且有效的新采样。
+6. `pause` 或 `stop` 后若曾发速度，检查 Stop 受理、停车后新采样及原厂 `moving=false`。若 Drive 仍在途，等候 150 毫秒超时会返回 `base_servo_io_busy` 并保留控制权。Drive 返回后会补发尚未发出的首次 Stop。已经尝试过的制动若失败，系统不自动重试。先核对现场，再显式调用 `stop` 确认或重试，确认前不释放资源。查看 `last_measured` 的采样时间和测量值、`last_drive` 的请求序号和受理状态、`stop_confirmed` 及 `error`。重复启动或恢复失败后可查 `error`、`running` 与 `paused`。`applied` 统计软件通过帧，`accepted_drive_calls` 含重复刷新，看见受理不能认定实际运动或停稳。
 
 **协议与验证边界**　使用共享 ControlSink 校验 `motus.control/1`、`twist`、`base_link` 六轴 `[vx,vy,vz,wx,wy,wz]`，只允许 vx、vy（m/s）和 wz（rad/s）。原始轴或合速度越界整帧拒绝。命令 TTL 超过 500 毫秒拒绝，实际有效期不超过 300 毫秒，观测年龄上限 500 毫秒，未来容差 50 毫秒。默认 10 Hz 限步，至多 20 Hz 刷新。有效零帧立即撤销待发速度。提前到达的分轴归零先整车停，下一个有效周期再从零限步。硬件看门狗至多 100 毫秒，按剩余有效期缩短。驱动与 reader 都串行化底盘写入，超时的旧请求不能越过同一会话后来的停车序号。
 

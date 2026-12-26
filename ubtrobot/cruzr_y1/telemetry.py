@@ -17,6 +17,16 @@ def header_stamp_ns(header):
     return None
 
 
+def odom_motion(sample):
+    """Extract exactly the body frame and three axes used for Y1 servo checks."""
+    def field(obj, name):
+        return obj.get(name) if isinstance(obj, dict) else None
+    twist = field(sample.get('twist'), 'twist')
+    linear = field(twist, 'linear')
+    return {'frame':sample.get('child_frame_id'), 'vx':field(linear,'x'), 'vy':field(linear,'y'),
+            'wz':field(field(twist,'angular'),'z')}
+
+
 def source_timing(value, receipt_ns=None):
     existing = value.get('timing')
     if isinstance(existing, dict):
