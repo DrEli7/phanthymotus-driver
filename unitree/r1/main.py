@@ -71,6 +71,12 @@ def _resolve_namespace(cfg: dict) -> str:
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
 class R1DeviceBundle:
+    @staticmethod
+    def servo_enabled(plugins):
+        """Use one decision for both card registration and RPC isolation."""
+        return (plugins.get("loco", {}).get("enabled", False)
+                and plugins.get("loco_servo", {}).get("enabled", True) is True)
+
     def __init__(self, cfg: dict, namespace: str, executor,
                  audio_client,
                  loco_client):
@@ -110,7 +116,7 @@ class R1DeviceBundle:
             # looks it up by PREFIX and would otherwise interrupt only half the
             # ways this robot can be moving.
             servo_cfg = plugins_cfg.get("loco_servo", {})
-            if servo_cfg.get("enabled", True) is True:
+            if self.servo_enabled(plugins_cfg):
                 if "enabled" not in servo_cfg or "dry_run" not in servo_cfg:
                     servo_cfg = {**servo_cfg, "dry_run": True}
                 from loco_servo import LocoServoPlugin
@@ -394,8 +400,7 @@ def main():
     # (the fallback scan may have found another, or auto-detect may have won).
     rpc_iface = _link.interface if _link.ready else network_iface
     plugins = cfg.get("plugins", {})
-    isolate = (plugins.get("loco", {}).get("enabled", False)
-               and plugins.get("loco_servo", {}).get("enabled", True) is True)
+    isolate = R1DeviceBundle.servo_enabled(plugins)
     rpc_proxy = RpcProxy(network_iface=rpc_iface, isolate_chassis=isolate)
     try:
         _run_bundle(cfg, namespace, mcp_port, rpc_proxy)

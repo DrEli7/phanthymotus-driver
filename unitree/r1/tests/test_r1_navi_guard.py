@@ -86,6 +86,62 @@ def test_invalid_start_does_not_enable_live_stream(args):
     client.SetVelocity.assert_not_called()
 
 
+@pytest.mark.parametrize("args", [None, [], "bad", {"input_topic": TOPIC, "dry_run": None}])
+def test_invalid_first_start_has_no_subscription(args):
+    client = Mock()
+    card = servo.LocoServoPlugin({}, "r1", Mock(), client)
+    card._open = Mock()
+    assert card.dispatch("start", args)["state"] == "error"
+    card._open.assert_not_called()
+    assert card._sink is None and card._dry_run
+    assert not client.method_calls
+
+
+@pytest.mark.parametrize("failure", ["reject", "exception", "invalid", "cleanup"])
+def test_failed_start_rolls_back_toggles_and_removes_subscription(failure, clock, monkeypatch):
+    client, executor, node = Mock(), Mock(), Mock()
+    client.GetFsmId.return_value = (0, 811)
+    card = servo.LocoServoPlugin({}, "r1", executor, client)
+    original_config = card._config
+    ticker = object()
+    stale = []
+
+    def bind(_topic):
+        card._sub_node, card._ticker = node, ticker
+        stale.append(card._sink)
+
+    def reject(args):
+        original_config(args)
+        if failure == "exception":
+            raise RuntimeError("config interrupted")
+        if failure == "invalid":
+            return None
+        return {"ok": False, "state": "error", "message": "configuration rejected"}
+
+    monkeypatch.setattr(card, "_open", bind)
+    monkeypatch.setattr(card, "_config", reject)
+    if failure == "cleanup":
+        node.destroy_timer.side_effect = RuntimeError("timer cleanup failed")
+    result = card.dispatch("start", {"input_topic": TOPIC, "dry_run": False, "rotate_only": True})
+    assert result["state"] == "error" and result["ok"] is False
+    if failure == "cleanup":
+        assert "timer cleanup failed" in result["message"]
+    node.destroy_timer.assert_called_once_with(ticker)
+    executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    assert card._sink is card._sub_node is card._ticker is None
+    assert card._info()["state"] == "idle" and not client.method_calls
+    monkeypatch.setattr(card, "_config", original_config)
+    retry = card.dispatch("start", {"input_topic": TOPIC})
+    assert retry["dry_run"] and not retry["rotate_only"]
+    clock.advance(2)
+    card._on_message(frame(), stale[0])
+    assert not client.method_calls
+    card._on_message(frame())
+    assert card._info()["applied"] == 1
+    client.SetVelocity.assert_not_called()
+
+
 def test_slew_from_rest_valid_zero_axis_then_stop():
     card, client = open_card()
     for i in range(1, 5):
@@ -199,6 +255,7 @@ def test_bundle_registration_and_dispatch(monkeypatch):
         sdk.StopMove.return_value = sdk.SetVelocity.return_value = 0
         sdk.GetFsmId.return_value = (0, 811)
         driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), sdk)
+        assert bundle.servo_enabled(plugins) is (dry_run is not None)
         tools = [t for t in driver.get_all_tools() if t["name"] == "loco_servo"]
         if dry_run is None:
             assert tools == []
@@ -223,6 +280,7 @@ def test_bundle_registration_and_dispatch(monkeypatch):
     plugins = {"loco": {"enabled": False}, "loco_servo": actual["loco_servo"],
                "smart_motion": {"enabled": False}}
     driver = bundle({"plugins": plugins}, "test", Mock(), Mock(), Mock())
+    assert not bundle.servo_enabled(plugins)
     assert "loco_servo" not in {tool["name"] for tool in driver.get_all_tools()}
 
 
@@ -245,6 +303,24 @@ def test_late_fsm_read_cannot_revive_command(clock):
     card._on_message(frame())
     client.SetVelocity.assert_not_called()
     assert card._info()["last"]["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize("delay", [49, 50, 51])
+def test_posture_read_consumes_the_frame_budget(delay, clock):
+    card, client = open_card()
+
+    def read():
+        clock.advance(delay)
+        return 0, 811
+
+    client.GetFsmId.side_effect = read
+    card._on_message(frame())
+    if delay <= 50:
+        assert client.SetVelocity.call_args.args[3] == pytest.approx((200 - delay) / 1000)
+    else:
+        client.SetVelocity.assert_not_called()
+        reason = card._info()["last"]["reason"]
+        assert "149.0 ms" in reason and "150 ms" in reason and "51.0 ms" in reason
 
 
 def loco_plugin(client):

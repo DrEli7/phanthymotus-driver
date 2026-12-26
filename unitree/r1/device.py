@@ -1409,6 +1409,9 @@ class LocoPlugin:
             except Exception as exc:
                 print(f"[loco] StopMove failed: {exc}", flush=True)
                 ret = None
+            # Historical R1 notes mention nonzero StopMove on apparently
+            # healthy runs. No captured code or measured stop confirms it;
+            # keep it unconfirmed until a successful explicit stop.
             self._stop_unconfirmed = type(ret) is not int or ret != 0
             if self._stop_unconfirmed:
                 print(f"[loco] StopMove unconfirmed: ret={ret}", flush=True)

@@ -240,6 +240,8 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
 
 
 def _single_topic(args):
+    if not isinstance(args, dict):
+        return ""
     topics = args.get("input_topics", [])
     if not isinstance(topics, list) or len(topics) > 1:
         return ""
@@ -484,6 +486,8 @@ class LocoServoPlugin:
                 "last_stop_ret": self._last_stop_ret}
 
     def _toggle_error(self, args):
+        if not isinstance(args, dict):
+            return {"ok": False, "state": "error", "message": "配置必须是对象"}
         for name in self._TOGGLES:
             if name in args and not isinstance(args[name], bool):
                 return {"ok": False, "state": "error", "message": f"{name} 必须是布尔值"}
@@ -542,18 +546,33 @@ class LocoServoPlugin:
             require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=0, reject_raw_bounds=True,
         )
+        previous = {key: getattr(self, "_" + key) for key in self._TOGGLES}
         try:
             self._open(topic)
+            configured = self._config(args)
+            if not isinstance(configured, dict) or configured.get("ok") is not True:
+                reason = configured.get("message") if isinstance(configured, dict) else None
+                raise RuntimeError(reason or "启动配置未确认")
+            self._rearm(strict_after=bool(self._input_topic) or not self._dry_run)
         except Exception as exc:
+            # Never leave a rejected start subscribed or let an interrupted
+            # config silently arm the following start. Keep any fault latch.
+            self._epoch += 1
             self._sink = None
-            return {"state": "error", "message": f"启动失败: {exc}"}
-        self._config(args)
-        reconnect = bool(self._input_topic)
+            for key, value in previous.items():
+                setattr(self, "_" + key, value)
+            node, ticker = self._sub_node, self._ticker
+            self._sub_node = self._ticker = None
+            message = f"启动失败: {exc}"
+            try:
+                self._close(node, ticker)
+            except Exception as cleanup:
+                message += f"，订阅清理失败: {cleanup}"
+            return {"ok": False, "state": "error", "message": message}
         self._input_topic = topic
         self._source = ""
         self._last_seq = None
         self._restart_pending = False
-        self._rearm(strict_after=reconnect or not self._dry_run)
         self._last_stamp = 0
         self._running = True
         self._paused = False
@@ -880,6 +899,7 @@ class LocoServoPlugin:
         if not self._dry_run and not (vx or vy or wz):
             self._hold()
             return
+        check_started = time.monotonic()
         problem = self._chassis_conflict() or self._posture_problem()
         if problem:
             if self._command is None:
@@ -894,8 +914,14 @@ class LocoServoPlugin:
             cmd = self._command
             now = time.time() * 1000
             left = _lease_end_ms(cmd) - now
-            if left < MIN_SERVO_LEASE_S * 1000 or now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
-                self._apply_error = "指令或观测剩余有效期不足，拒绝下发"
+            if now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
+                self._apply_error = "检查期间时钟回退，拒绝下发"
+                return
+            if left < MIN_SERVO_LEASE_S * 1000:
+                check_ms = (time.monotonic() - check_started) * 1000
+                self._apply_error = (f"指令或观测剩余有效期 {left:.1f} ms，"
+                                     f"要求至少 {MIN_SERVO_LEASE_S * 1000:g} ms，"
+                                     f"控制权及姿态检查耗时 {check_ms:.1f} ms")
                 return
             deadline = time.monotonic() + left / 1000
         if self._dry_run:
