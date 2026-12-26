@@ -1,0 +1,410 @@
+"""TRON2 WF only. Real discovery and reader, captured DDS and WebSocket traffic."""
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+import yaml
+
+from device import Adapter
+from main import load_settings
+from wf_odom import now_ms
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOPIC = '/actucore/navi/cmd'
+WF = 'WF_TRON2A_TEST'
+STATUS = dict(status='WALK', working_mode='developer_mode', working_mode_valid=True,
+              imu='OK', motor='OK', battery='91', sw_version='robot-tron2-r-2.8.7.20261214000000',
+              collision_enable=True, collision_enable_valid=True,
+              compliant_enable=False, compliant_enable_valid=True)
+ODOM = {'pose_position':[1.,2.,0.], 'pose_orientation':[0.,0.,.7071,.7071],
+        'twist_linear':[.31,.02,0.], 'twist_angular':[0.,0.,-.12]}
+
+
+def settings(**entries):
+    cfg = yaml.safe_load((ROOT/'config.yaml').read_text())
+    for key, value in entries.items():
+        if value is None:
+            del cfg['plugins'][key]
+        else:
+            cfg['plugins'][key] = value
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)/'config.yaml'
+        path.write_text(yaml.safe_dump(cfg))
+        with patch.dict(os.environ, CONFIG_PATH=str(path), TRON2_SERIAL='', TRON2_ROBOT_URL='ws://127.0.0.1:5000'):
+            return load_settings()
+
+
+def frame(seq=1):
+    now = now_ms()
+    return json.dumps({'schema':'motus.control/1', 'seq':seq, 'stamp_ms':now, 'obs_stamp_ms':now,
+                       'ttl_ms':200, 'mode':'twist', 'source':'mcp__actucore__navi',
+                       'priority':50, 'dof':6, 'values':[.4,0.,0.,0.,0.,.4]})
+
+
+class Bus:
+    def __init__(self):
+        self.active = {}
+
+    def subscribe_json(self, topic, receive):
+        self.active[topic] = receive
+        return topic
+
+    def unsubscribe(self, topic):
+        del self.active[topic]
+
+
+class PreviewTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.make()
+
+    def make(self, config=None, serial=WF, **updates):
+        self.adapter = Adapter(lambda *_:None, config or settings())
+        self.r = self.adapter.reader
+        self.bus = Bus()
+        if self.adapter.loco_servo:
+            self.adapter.loco_servo.publisher = self.bus
+        self.ws = self.r.ws = SimpleNamespace(closed=False, send_json=AsyncMock())
+        self.r.accept_info({'accid':serial, 'data':{**STATUS, **updates}})
+
+    async def call(self, action, **kwargs):
+        return await self.adapter.execute_tool('loco_servo', {'action':action, **kwargs})
+
+    async def start(self):
+        return await self.call('start', input_topic=TOPIC, input_topics=[TOPIC])
+
+    async def packet(self, title, data, guid='test', serial=WF, stamp=None):
+        payload = {'title':title, 'data':data, 'accid':serial, 'guid':guid,
+                   'timestamp':now_ms() if stamp is None else stamp}
+        self.ws.receive = AsyncMock(return_value=SimpleNamespace(type=aiohttp.WSMsgType.TEXT,
+                                                                 data=json.dumps(payload)))
+        await self.r.receive(self.ws, time.monotonic()+1)
+
+    async def ack(self, result='success'):
+        req = self.ws.send_json.await_args.args[0]
+        self.assertEqual((req['title'], req['data']), ('request_enable_odom', {'enable':True}))
+        await self.packet('response_enable_odom', {'result':result}, guid=req['guid'])
+
+    async def feedback(self):
+        return (await self.call('info'))['feedback']
+
+    def test_no_extra_motion_options_in_config(self):
+        for entry in [{'enabled':True,'dry_run':False}, {'enabled':'false'},
+                      {'enabled':True,'subscribe_odom':'true'}, {'enabled':True,'subscribe_odom':1}]:
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                settings(loco_servo=entry)
+
+    async def test_packaged_defaults_and_old_mount(self):
+        manifest = yaml.safe_load((ROOT/'driver.yaml').read_text())
+        self.assertIn({'name':'loco_servo', 'type':'actuator'}, manifest['cards'])
+        for config in [settings(), settings(loco_servo=None)]:
+            self.make(config)
+            tools = {t['name']:t for t in self.adapter.tools()}
+            self.assertEqual(tools['loco_servo']['topic_in'][0]['format'], 'control/velocity')
+            self.assertEqual(tools['loco_servo_arm']['topic_in'][0]['format'], 'control/joint')
+            self.assertEqual((await self.start())['state'], 'ready')
+            self.bus.active[TOPIC](frame())
+            result = await self.call('info')
+            self.assertTrue(result['dry_run'])
+            self.assertFalse(result['physical_output'])
+            self.assertFalse(result['motion_sent'])
+            self.assertGreater(result['preview'][0], 0)
+            self.assertEqual(result['feedback']['state'], 'disabled')
+            self.assertIsNone(result['feedback']['axes']['vx']['value'])
+            self.assertEqual(result['feedback']['battery_percent'], 91)
+            self.assertEqual(result['control_interface']['limits']['upper'][1], 0)
+            self.assertEqual(result['control_interface']['footprint']['half_width'], .239)
+            await self.call('stop')
+            self.ws.send_json.assert_not_called()
+
+    async def test_disabled_or_no_lower_body(self):
+        for config in [settings(loco_servo={'enabled':False}), settings(loco_leg={'enabled':False}),
+                       settings(loco_servo=None, loco_leg=None)]:
+            self.make(config)
+            self.assertNotIn('loco_servo', [t['name'] for t in self.adapter.tools()])
+            with self.assertRaises(ValueError):
+                await self.start()
+            self.ws.send_json.assert_not_called()
+
+    async def test_wrong_identity_or_disconnected(self):
+        for serial in ['DACH_TRON2A_TEST', 'SF_TRON2A_TEST', 'WF_OTHER', 'UNKNOWN']:
+            self.make(serial=serial)
+            self.assertNotIn('loco_servo', [t['name'] for t in self.adapter.tools()])
+            with self.assertRaises(ValueError):
+                await self.start()
+            self.assertFalse(self.bus.active)
+            self.ws.send_json.assert_not_called()
+        self.r.disconnect('offline')
+        with self.assertRaises(ValueError):
+            await self.start()
+
+    async def test_refused_ros_cleanup_requires_explicit_stop_before_restart(self):
+        self.assertEqual('ready', (await self.start())['state'])
+        unsubscribe = self.bus.unsubscribe
+        self.bus.unsubscribe = lambda topic: False
+        with self.assertRaisesRegex(ValueError, '订阅清理失败'):
+            await self.call('stop')
+        with self.assertRaisesRegex(ValueError, '先停止并清理'):
+            await self.start()
+        self.bus.unsubscribe = unsubscribe
+        self.assertEqual('idle', (await self.call('stop'))['state'])
+        self.assertFalse(self.bus.active)
+
+    async def test_refusals_before_subscription(self):
+        for args in [{}, {'input_topics':[TOPIC,TOPIC]}, {'input_topic':TOPIC,'input_topics':['/other']},
+                     {'input_topic':TOPIC,'dry_run':False}, {'input_topic':TOPIC,'vx':.2}]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                await self.call('start', **args)
+        self.adapter.walk.state = 'unconfirmed'
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.adapter.walk.state = 'idle'
+        self.r._pose_servo = {}
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.r._pose_servo = None
+        self.r.info['working_mode_valid'] = False
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.assertFalse(self.bus.active)
+        self.ws.send_json.assert_not_called()
+
+    async def test_preempt_generation_and_reconnect(self):
+        await self.start()
+        old = self.bus.active[TOPIC]
+        old(frame())
+        await self.adapter.execute_tool('loco_leg', {'action':'stop'})
+        self.assertEqual((await self.call('info'))['state'], 'paused')
+        self.r.disconnect('offline')
+        self.assertFalse(self.bus.active)
+        self.r.ws = self.ws
+        self.r.accept_info({'accid':WF, 'data':STATUS})
+        self.assertEqual((await self.call('info'))['state'], 'idle')
+        await self.start()
+        old(frame(4))
+        self.assertEqual((await self.call('info'))['accepted'], 0)
+        self.bus.active[TOPIC](frame(5))
+        self.assertEqual((await self.call('info'))['accepted'], 1)
+        await self.call('stop')
+        self.ws.send_json.assert_not_called()
+
+    async def test_abnormal_status_pauses_without_automatic_resume(self):
+        await self.start()
+        self.bus.active[TOPIC](frame())
+        await self.packet('notify_robot_info', {**STATUS,'status':'ERROR_FALLOVER'})
+        self.assertEqual((await self.call('info'))['state'], 'paused')
+        with self.assertRaises(ValueError):
+            await self.call('resume')
+        await self.packet('notify_robot_info', STATUS)
+        self.assertEqual((await self.call('info'))['state'], 'paused')
+        await self.call('stop')
+        self.ws.send_json.assert_not_called()
+
+
+    def opt_in(self, **status):
+        self.make(settings(loco_servo={'enabled':True,'subscribe_odom':True}), **status)
+
+    async def test_odom_old_firmware(self):
+        for version in [None, 'robot-tron2-r-2.4.6.20260901211405', 'unknown-2.8.7']:
+            self.opt_in(sw_version=version)
+            await self.start()
+            self.assertEqual((await self.feedback())['state'], 'firmware_unverified')
+            await self.call('stop')
+            self.ws.send_json.assert_not_called()
+
+    async def test_odom_ack_and_feedback_only(self):
+        self.opt_in()
+        await self.start()
+        await self.start()
+        self.ws.send_json.assert_awaited_once()
+        await self.packet('response_enable_odom', {'result':'success'}, guid='wrong')
+        await self.packet('notify_odom', ODOM)
+        self.assertEqual((await self.feedback())['state'], 'pending')
+        await self.ack()
+        await self.packet('notify_odom', ODOM, serial='WF_TRON2A_OTHER')
+        self.assertEqual((await self.feedback())['state'], 'missing')
+        await self.packet('notify_odom', ODOM)
+        feedback = await self.feedback()
+        self.assertEqual(feedback['state'], 'fresh')
+        self.assertEqual(feedback['orientation_xyzw'], ODOM['pose_orientation'])
+        axes = feedback['axes']
+        self.assertEqual([v['value'] for v in axes.values()], [.31,.02,-.12])
+        self.assertEqual([v['unit'] for v in axes.values()], ['m/s','m/s','rad/s'])
+        self.assertTrue(axes['vy']['outside_command_range'])
+        self.assertIsNone(feedback['estop'])
+        self.assertFalse(feedback['physical_stop_verified'])
+        with patch('wf_odom.now_ms', return_value=feedback['message_stamp_ms']+500):
+            self.assertEqual((await self.feedback())['state'], 'stale')
+        await self.packet('notify_odom', ODOM, stamp=feedback['message_stamp_ms'])
+        self.assertEqual((await self.feedback())['state'], 'conflict')
+        await self.call('stop')
+        await self.call('stop')
+        writes = [c.args[0] for c in self.ws.send_json.await_args_list]
+        self.assertEqual([(p['title'],p['data']) for p in writes],
+                         [('request_enable_odom',{'enable':value}) for value in (True,False)])
+        self.assertFalse(self.r._pose_feedback_leases)
+
+    async def test_malformed_feedback_never_becomes_zero(self):
+        self.opt_in()
+        await self.start()
+        await self.ack()
+        for field,value in [('twist_linear',[True,0,0]), ('twist_angular',[0,0]),
+                            ('pose_orientation',[0,0,0,0]), ('pose_position',None)]:
+            await asyncio.sleep(.003)
+            await self.packet('notify_odom', {**ODOM,field:value})
+            feedback = await self.feedback()
+            self.assertEqual(feedback['state'], 'invalid')
+            self.assertIn(field, feedback['field'])
+            self.assertIsNone(feedback['axes']['wz']['value'])
+        await self.packet('notify_odom', ODOM, stamp=now_ms()+30000)
+        self.assertEqual((await self.feedback())['field'], 'timestamp')
+        await self.call('stop')
+
+    async def test_rejected_timeout_and_disconnect(self):
+        self.opt_in()
+        await self.start()
+        await self.ack('fail_unsupported_robot')
+        await self.packet('notify_odom', ODOM)
+        self.assertEqual((await self.feedback())['state'], 'rejected')
+        self.assertFalse(self.r._pose_feedback_leases)
+        await self.call('stop')
+        self.ws.send_json.assert_awaited_once()
+        await self.start()
+        self.adapter.loco_servo.odom.started -= 10
+        await self.ack()
+        self.assertEqual((await self.feedback())['state'], 'ack_timeout')
+        self.assertFalse(self.r._pose_feedback_leases)
+        self.r.disconnect('lost')
+        self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+        self.assertEqual(self.ws.send_json.await_count, 2)
+
+    async def test_send_failure_releases_local_subscriptions(self):
+        self.opt_in()
+        self.ws.send_json.side_effect = asyncio.TimeoutError
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+        self.assertEqual((await self.call('info'))['state'], 'idle')
+        self.assertEqual((await self.feedback())['state'], 'send_unconfirmed')
+        self.ws.send_json.assert_awaited_once()
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.ws.send_json.assert_awaited_once()
+        self.ws.send_json.side_effect = None
+        await self.call('stop')
+        self.assertEqual(self.writes(), [True, False])
+
+    def writes(self):
+        return [c.args[0]['data']['enable'] for c in self.ws.send_json.await_args_list]
+
+    async def test_failed_start_closes_and_requires_matching_disable_ack(self):
+        self.opt_in()
+        async def become_busy(packet):
+            await asyncio.sleep(0)
+            self.r.move_pending = True
+        self.ws.send_json.side_effect = become_busy
+        with self.assertRaisesRegex(ValueError, '占用'):
+            await self.start()
+        self.assertEqual(self.writes(), [True, False])
+        self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+        self.r.move_pending = None
+        self.ws.send_json.side_effect = None
+        first, close = [c.args[0] for c in self.ws.send_json.await_args_list]
+        await self.packet('response_enable_odom', {'result':'success'}, guid=first['guid'])
+        with self.assertRaises(ValueError):
+            await self.start()
+        await self.call('stop')
+        self.assertEqual(self.writes(), [True, False])
+        await self.packet('response_enable_odom', {'result':'success'}, guid=close['guid'])
+        await self.start()
+        self.assertEqual(self.writes(), [True, False, True])
+        await self.call('stop')
+
+    async def test_disable_failure_blocks_start_even_after_timeout(self):
+        self.opt_in()
+        await self.start()
+        self.ws.send_json.side_effect = asyncio.TimeoutError
+        with self.assertRaises(ValueError):
+            await self.call('stop')
+        self.ws.send_json.side_effect = None
+        with self.assertRaises(ValueError):
+            await self.start()
+        await self.call('stop')
+        self.adapter.loco_servo.odom.started -= 10
+        self.assertEqual((await self.feedback())['state'], 'disable_unconfirmed')
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.assertEqual(self.writes(), [True, False, False])
+
+    async def test_timeout_without_packet_releases_polling_on_info(self):
+        self.opt_in()
+        await self.start()
+        self.adapter.loco_servo.odom.started -= 10
+        self.assertEqual((await self.feedback())['state'], 'ack_timeout')
+        self.assertFalse(self.r._pose_feedback_leases)
+        await self.call('stop')
+
+    async def test_timeout_without_packet_or_info_releases_polling(self):
+        self.opt_in()
+        self.r.settings['response_timeout_seconds'] = .04
+        await self.start()
+        await asyncio.sleep(.08)
+        self.assertFalse(self.r._pose_feedback_leases)
+        self.assertEqual(self.adapter.loco_servo.odom.state, 'ack_timeout')
+        await self.call('stop')
+
+    async def test_disconnect_during_start_never_disables_another_connection(self):
+        self.opt_in()
+        old = self.ws
+        async def change_connection(packet):
+            self.r.disconnect('changed')
+            self.ws = self.r.ws = SimpleNamespace(closed=False, send_json=AsyncMock())
+            self.r.accept_info({'accid':WF, 'data':STATUS})
+        old.send_json.side_effect = change_connection
+        with self.assertRaises(ValueError):
+            await self.start()
+        old.send_json.assert_awaited_once()
+        self.ws.send_json.assert_not_called()
+        self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+        await self.start()
+        self.assertEqual(self.writes(), [True])
+        await self.call('stop')
+
+    async def test_cancel_and_early_disable_ack(self):
+        self.opt_in()
+        in_flight = asyncio.Event()
+        async def send(packet):
+            if packet['data']['enable']:
+                in_flight.set()
+                await asyncio.Event().wait()
+            else:
+                await self.packet('response_enable_odom', {'result':'success'}, guid=packet['guid'])
+        self.ws.send_json.side_effect = send
+        task = asyncio.create_task(self.start())
+        await asyncio.wait_for(in_flight.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.writes(), [True, False])
+        self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+        self.assertEqual((await self.feedback())['state'], 'disable_confirmed')
+
+    async def test_malformed_enable_and_negative_disable_keep_ownership(self):
+        self.opt_in()
+        await self.start()
+        await self.ack(None)
+        self.assertEqual((await self.feedback())['state'], 'pending')
+        await self.call('stop')
+        await self.packet('response_enable_odom', {'result':'fail'},
+                          guid=self.ws.send_json.await_args.args[0]['guid'])
+        self.assertEqual((await self.feedback())['state'], 'disable_unconfirmed')
+        with self.assertRaises(ValueError):
+            await self.start()
+        self.assertEqual(self.writes(), [True, False])

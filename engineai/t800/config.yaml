@@ -81,6 +81,8 @@ plugins:
     enabled: true
   locomotion:
     enabled: true
+  loco_servo:
+    enabled: true  # 仅预览 Navi 输入并读取已有 Odin2 缓存，没有实动开关。
   safe_motion_mode:
     enabled: true
   dance:

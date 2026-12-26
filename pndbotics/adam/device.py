@@ -32,6 +32,7 @@ import numpy as np
 
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
+from loco_feedback import AdamFeedback
 from battery_status import BatteryStatusReceiver
 try:
     from common import lifecycle as _lifecycle
@@ -699,6 +700,7 @@ class _StatePublisherNode(Node):
         )
 
         self._battery_receiver = None
+        self._motion = AdamFeedback()
         self._latest_state = None
         self._latest_state_at_ms = None
         self._active = False
@@ -720,25 +722,21 @@ class _StatePublisherNode(Node):
         with self._lock:
             self._latest_state = state
             self._latest_state_at_ms = now_ms
-            leg_odom_active = self._active and self._leg_odom_active
-        if leg_odom_active and self._leg_odom is not None and state is not None:
-            motors = getattr(state, "motor_state", None)
-            imu = getattr(state, "imu_state", None)
-            if motors is not None and len(motors) >= 12 and imu is not None:
-                try:
-                    motor_q = [float(motors[i].q) for i in range(12)]
-                    quat = tuple(float(v) for v in list(imu.quaternion)[:4])
-                    gyro = tuple(float(v) for v in list(imu.gyroscope)[:3])
-                    self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
-                except Exception:
-                    pass
+            if self._active:
+                self._motion.update(state, now_s, now_ms,
+                                    self._leg_odom if self._leg_odom_active else None)
+
+    def motion_feedback(self):
+        with self._lock:
+            return self._motion.snapshot(time.monotonic(), active=self._active)
 
     def set_leg_odom_active(self, active: bool):
         """Enable or pause leg odometry acquisition/publishing while preserving pose."""
         with self._lock:
             self._leg_odom_active = bool(active)
-        if not active and self._leg_odom is not None:
-            self._leg_odom.pause()
+            if not active and self._leg_odom is not None:
+                self._leg_odom.pause()
+                self._motion.clear_linear()
 
     def _publish_leg_odom(self):
         with self._lock:
@@ -761,8 +759,10 @@ class _StatePublisherNode(Node):
     def set_active(self, active: bool):
         with self._lock:
             self._active = bool(active)
-        if not active and self._leg_odom is not None:
-            self._leg_odom.pause()
+            if not active:
+                self._motion = AdamFeedback()
+                if self._leg_odom is not None:
+                    self._leg_odom.pause()
 
     def _publish(self):
         with self._lock:
@@ -894,6 +894,9 @@ class StatePlugin:
 
         # DDS subscribers (pre-created in main.py before rclpy.init to avoid conflict)
         self._lowstate_sub = dds_lowstate_sub
+
+    def motion_feedback(self):
+        return dict(self._node.motion_feedback(), dds_reader_available=self._lowstate_sub is not None)
 
     def _poll_dds(self, stop_event: threading.Event):
         """Poll DDS subscribers in a background thread."""
@@ -5118,6 +5121,7 @@ class AdamDeviceBundle:
         )
 
         # StatePlugin
+        state_plugin = None
         if plugins_cfg.get("state", {}).get("enabled", True) and self._ros2_enabled:
             p = StatePlugin(
                 plugins_cfg.get("state", {}), namespace, executor,
@@ -5127,6 +5131,7 @@ class AdamDeviceBundle:
                 pac_url=plugins_cfg.get("estop", {}).get("pac_url") or
                     "http://{}:8626".format(os.environ.get("GRPC_HOST", config.get("grpc_host", "localhost"))),
             )
+            state_plugin = p
             self._plugins.append(p)
 
         # Physical emergency-stop sensor. This is intentionally read-only and
@@ -5148,6 +5153,17 @@ class AdamDeviceBundle:
                 grpc_client=grpc_client,
             )
             self._plugins.append(p)
+
+            # The RL interface labels SetVelocity as reserved. Only the
+            # Core ROS executor and a read-only snapshot reach the preview.
+            preview_cfg = plugins_cfg.get("loco_servo", {})
+            if (state_plugin is not None and isinstance(preview_cfg, dict)
+                    and preview_cfg.get("enabled", True) is True):
+                from common.control.navi_preview import NaviPreview, ros_subscription
+                self._plugins.append(NaviPreview(
+                    "PNDbotics Adam", subscribe=ros_subscription(executor),
+                    feedback=state_plugin.motion_feedback, lateral=False,
+                ))
 
         # RL execution is also exposed as focused cards.  ``loco`` remains
         # available as a backwards-compatible aggregate card, while these

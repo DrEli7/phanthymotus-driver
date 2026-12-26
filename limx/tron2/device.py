@@ -55,7 +55,7 @@ class Adapter:
         self.publish = publish
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -91,6 +91,11 @@ class Adapter:
         self.camera = self.cameras['camera']
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
+        self.loco_servo = None
+        if {'loco_servo', 'loco_leg'} <= set(self.enabled):
+            from loco_servo import WheelPreview
+            self.loco_servo = WheelPreview(self, settings.get('subscribe_odom', False))
+            self.reader.wf_preview = self.loco_servo
 
     async def _report_lower_completion(self, tool, action_id, status, result):
         # Core associates each instance with the unique action_id returned to it.
@@ -188,6 +193,8 @@ class Adapter:
 
     def tools(self):
         tools = []
+        if 'loco_servo' in self.enabled and self.loco_servo and self.loco_servo.visible():
+            tools.append(self.loco_servo.preview.get_tool())
         if 'loco_servo_arm' in self.enabled:
             tools.append(self.arm_servo.get_tool())
         if 'loco_leg' in self.enabled:
@@ -214,7 +221,7 @@ class Adapter:
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name in ({'loco_servo', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -280,7 +287,7 @@ class Adapter:
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
-        if name == 'loco_servo_arm':
+        if name in ('loco_servo_arm', 'loco_servo'):
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
             allowed |= {'input_topic','input_topics','non_follow_action','speed'}
@@ -304,6 +311,14 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name == 'loco_servo':
+            if name not in self.enabled or not self.loco_servo:
+                raise ValueError('Unknown tool')
+            if args.get('action', 'info') not in ('start','stop','pause','resume','info'):
+                raise ValueError('只读 Navi 校验不支持动作或配置请求')
+            if args.get('dry_run', True) is not True:
+                raise ValueError('只读 Navi 校验不能关闭空跑')
+            return {'status':'validated','motion_sent':False}
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')
@@ -517,12 +532,18 @@ class Adapter:
                     break
                 await asyncio.sleep(.05)
         data = self.call(name, args)
+        if name == 'loco_servo':
+            return await self.loco_servo.call(args)
         if name == 'loco_leg':
+            if getattr(self, 'loco_servo', None) and args.get('action', 'info') not in ('start', 'info'):
+                self.loco_servo.interrupt()
             if args.get('action') == 'stop':
                 return await self.close_lower()
             if self._lower_stopping and args.get('action') != 'info':
                 raise ValueError('下肢任务正在停止，暂不接受新动作')
         if name == 'loco_servo_arm' and name in self.enabled:
+            if self.loco_servo and args.get('action') in ('start','resume'):
+                self.loco_servo.interrupt()
             return await self.arm_servo.call(args)
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
@@ -644,6 +665,7 @@ class Adapter:
             ready = all(info['available'] for info in cameras.values())
         return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
             'loco_servo_arm': self.arm_servo.info(),
+            'wf_feedback': self.loco_servo.feedback() if self.loco_servo and self.loco_servo.visible() else None,
             'arm_motion': self.motion.summary(),
             'head_motion': self.head.summary(),
             'pose_motion': self.pose.motion_summary(),

@@ -1,0 +1,246 @@
+"""A3 bundle, Core bridge and raw leg odometry. All transports are fakes."""
+import json
+import math
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch
+
+import pytest
+
+import test_device as td
+import domain_bridge
+from agibot.A3.loco_servo import ODOMETRY_TOPIC
+from common.vendor_runtime import DriverBundle
+
+
+TOPIC = "/actucore/navi/cmd"
+
+
+def build(**plugins):
+    config = json.loads(json.dumps(td.BASE_CONFIG))
+    config["plugins"] = {"loco": {"enabled": True}, **plugins}
+    return td.build_bundle_plugins(config)
+
+
+def test_shipped_and_legacy_config_with_core_bridge():
+    config = td.yaml.safe_load((td.DEVICE_DIR / "config.yaml").read_text(encoding="utf8"))
+    assert config["plugins"]["loco_servo"]["enabled"] is True
+    assert td.load_driver_yaml_cards()["loco_servo"] == "actuator"
+    assert config["ros"]["core_bridge"] is True
+    with patch.object(td.device, "CoreBridge") as factory:
+        plugins, transport = td.build_bundle_plugins(config)
+        bundle = DriverBundle(plugins)
+        card = plugins["loco_servo"]
+        bridge = factory.return_value
+        nodes = plugins["loco"].nodes
+        assert card.get_tool()["topic_in"][0]["format"] == "control/velocity"
+        assert bundle.dispatch("loco_servo", {"action": "info"})["state"] == "idle"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": TOPIC})["state"] == "ready"
+        bridge.subscribe.assert_called_once_with(TOPIC, nodes._String, ANY, 1, on_lost=ANY)
+        assert TOPIC not in dict(nodes.robot.subscriptions)
+        assert bundle.dispatch("loco_servo", {"action": "stop"})["state"] == "idle"
+        bridge.unsubscribe.assert_called_once_with(bridge.subscribe.return_value)
+        assert transport.calls == [] and not nodes.locomotion_pub.published
+    assert "loco_servo" in build()[0]
+    assert "loco_servo" in build(loco_servo={})[0]
+
+
+def _bridge_worker(messages, stop, profile, domain, topic, msg_type, qos, *, monitored):
+    """Actual spawn/pipe lifecycle without a DDS participant."""
+    assert monitored and qos == 1
+    if topic == "/bad_init":
+        return
+    if topic == "/timeout":
+        time.sleep(20)
+        return
+    messages.send_bytes(b"ready")
+    while not stop.is_set():
+        time.sleep(.01)
+
+
+@pytest.fixture
+def monitored(monkeypatch):
+    config = json.loads(json.dumps(td.BASE_CONFIG))
+    config["ros"]["core_bridge"] = True
+    config["plugins"] = {"loco": {"enabled": True}}
+    monkeypatch.setitem(sys.modules, "rclpy.serialization",
+                        SimpleNamespace(deserialize_message=lambda payload, cls: cls()))
+    with (patch.object(td.device.CoreBridge, "start"),
+          patch.object(domain_bridge, "_run_subscription", _bridge_worker)):
+        # The disabled publisher workers need no queues or OS semaphores.
+        # Restore the real context before starting the monitored subscriber.
+        with patch.object(domain_bridge.mp.get_context("spawn"), "Queue"):
+            plugins, transport = td.build_bundle_plugins(config)
+        preview = plugins["loco_servo"]
+        nodes = plugins["loco"].nodes
+        try:
+            yield preview, nodes.core_bridge
+        finally:
+            preview.stop()
+            nodes.core_bridge.stop()
+        assert not nodes.locomotion_pub.published and transport.calls == []
+
+
+@pytest.mark.parametrize("topic", ["/bad_init", "/timeout"])
+def test_bridge_start_requires_worker_confirmation(monitored, topic, monkeypatch):
+    card, bridge = monitored
+    if topic == "/timeout":
+        monkeypatch.setattr(domain_bridge._BridgeSubscription, "START_TIMEOUT_S", .1)
+    assert card.dispatch("start", {"input_topic": topic})["state"] == "error"
+    assert not bridge._subscriptions
+    info = card.dispatch("info", {})
+    assert info["state"] == "idle" and info["topic_in"] == []
+    assert info["preview"] == [0.] * 6
+
+
+def test_bridge_exit_clears_preview_and_requires_fresh_subscription(monitored):
+    card, bridge = monitored
+    assert card.dispatch("start", {"input_topic": TOPIC})["topic_in"] == [
+        {"topic": TOPIC, "format": "control/velocity"}]
+    handle, = bridge._subscriptions
+    time.sleep(.01)
+    now = time.time_ns() // 1_000_000
+    handle._callback(SimpleNamespace(data=json.dumps({
+        "schema": "motus.control/1", "seq": 1, "source": "mcp__actucore__navi", "ttl_ms": 200,
+        "stamp_ms": now, "obs_stamp_ms": now, "mode": "twist", "dof": 6,
+        "values": [.05, 0, 0, 0, 0, .1]})))
+    assert card.dispatch("info", {})["preview"][0] == .05
+    handle._process.terminate()
+    handle._thread.join(timeout=2)
+    assert not handle._thread.is_alive()
+    lost = card.dispatch("info", {})
+    assert lost["state"] == "error" and lost["reason"] == "subscription lost"
+    assert lost["preview"] == [0.] * 6 and lost["topic_in"] == []
+    assert card.dispatch("resume", {})["state"] == "error"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not bridge._subscriptions and not handle._process.is_alive()
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "ready"
+    replacement, = bridge._subscriptions
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not replacement._process.is_alive() and not replacement._thread.is_alive()
+    assert card.dispatch("info", {})["state"] == "idle"
+
+
+@pytest.mark.parametrize("settings", [
+    {"loco_servo": {"enabled": False}}, {"loco_servo": {"enabled": "false"}},
+    {"loco_servo": None}, {"loco": {"enabled": False}, "loco_servo": {"enabled": True}},
+])
+def test_preview_respects_disablement(settings):
+    assert "loco_servo" not in build(**settings)[0]
+
+
+def test_preview_respects_missing_wrapper():
+    with td.missing_ros_module("ros2_plugin_proto.msg"):
+        assert "loco_servo" not in build()[0]
+
+
+def test_core_input_is_exclusive_and_cannot_enable_live_motion(monkeypatch):
+    plugins, transport = build()
+    bundle = DriverBundle(plugins)
+    nodes = plugins["loco"].nodes
+    now = 10000
+    monkeypatch.setattr(time, "time_ns", lambda: now * 1_000_000)
+    monkeypatch.setattr(time, "time", lambda: now / 1000)
+    monkeypatch.setattr(time, "monotonic", lambda: now / 1000)
+
+    def call(action="info", **args):
+        return bundle.dispatch("loco_servo", {"action": action, **args})
+
+    def message(seq, **fields):
+        payload = {"schema": "motus.control/1", "mode": "twist", "dof": 6, "seq": seq,
+                   "source": "mcp__actucore__navi", "priority": 50, "stamp_ms": now,
+                   "obs_stamp_ms": now, "ttl_ms": 100, "values": [.04, .02, 0, 0, 0, .1],
+                   **fields}
+        return SimpleNamespace(data=json.dumps(payload))
+
+    assert call("start", input_topics=[TOPIC, "/second/cmd"])["state"] == "error"
+    assert call("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert TOPIC not in dict(nodes.core.subscriptions)
+    assert call("start", input_topics=[TOPIC])["state"] == "ready"
+    assert call()["control_interface"]["footprint"] == {
+        "shape": "box", "half_width": .26, "half_length": .15, "height": 1.74, "source": "estimate"}
+    receive = dict(nodes.core.subscriptions)[TOPIC]
+    now += 10
+    receive(message(1, frame="map"))
+    assert call()["rejected"] == 1 and call()["preview"] == [0.] * 6
+    receive(message(2))
+    assert call()["preview"] == [.04, .02, 0, 0, 0, .1]
+    assert call()["feedback"]["status"] == "missing"
+    now += 150
+    assert call()["preview"] == [0.] * 6
+    assert call("stop")["state"] == "idle"
+    assert TOPIC in nodes.core.destroyed_subscriptions
+    assert call("start", input_topic=TOPIC)["state"] == "ready"
+    now += 10
+    receive(message(3))
+    assert call()["accepted"] == 0
+    assert call()["physical_output"] is False and call()["dry_run"] is True
+    assert nodes.locomotion_pub.published == [] and transport.calls == []
+    assert call("stop")["state"] == "idle"
+
+
+@pytest.fixture
+def odometry():
+    plugins, transport = build()
+    nodes = plugins["loco"].nodes
+    assert [name for name, _ in nodes.robot.subscriptions].count(ODOMETRY_TOPIC) == 1
+    callback = dict(nodes.robot.subscriptions)[ODOMETRY_TOPIC]
+    nodes.robot.get_clock = Mock()
+    nodes.robot.get_clock.return_value.now.return_value.nanoseconds = 2_000_000_000
+
+    def receive(*, stamp_ns=1_950_000_000, vx=.1, vy=-.08, wz=.2):
+        msg = td.FakeMsg()
+        msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+        q = msg.pose.pose.orientation
+        q.w, q.x, q.y, q.z = 1., 0., 0., 0.
+        msg.twist.twist.linear.x, msg.twist.twist.linear.y = vx, vy
+        msg.twist.twist.angular.z = wz
+        callback(msg)
+        feedback = plugins["loco_servo"].dispatch("info", {})["feedback"]
+        json.dumps(feedback, allow_nan=False)
+        return feedback
+
+    yield receive, nodes
+    assert transport.calls == [] and nodes.locomotion_pub.published == []
+
+
+def test_feedback_preserves_units_and_legacy_turn_state(odometry):
+    receive, nodes = odometry
+    sample = receive()
+    assert sample["status"] == "fresh" and sample["child_frame"] == "pelvis"
+    assert 50 <= sample["age_ms"] < sample["max_age_ms"] == 400
+    assert sample["standstill"] is None
+    axes = sample["axes"]
+    assert [(axes[k]["value"], axes[k]["unit"]) for k in ("vx", "vy", "wz")] == [
+        (.1, "m/s"), (-.08, "m/s"), (.2, "rad/s")]
+    assert nodes.loco_odometry.rate_deg_s == pytest.approx(math.degrees(.2))
+
+
+@pytest.mark.parametrize(("fields", "status"), [
+    ({"stamp_ns": 1_500_000_000}, "stale"), ({"stamp_ns": 2_010_000_000}, "invalid"),
+    ({"stamp_ns": 0}, "invalid"), ({"vx": None}, "missing"),
+    ({"vx": float("nan")}, "invalid"), ({"vy": float("inf")}, "invalid"),
+    ({"wz": float("nan")}, "invalid"), ({"wz": 1.}, "over_limit"),
+])
+def test_bad_odometry_is_not_zero_or_standstill(odometry, fields, status):
+    receive, _ = odometry
+    sample = receive(**fields)
+    assert sample["status"] == status and sample["standstill"] is None
+    if "stamp_ns" not in fields:
+        axis = sample["axes"][next(iter(fields))]
+        assert axis["status"] == status
+        if status == "over_limit":
+            assert axis["value"] == 1. and axis["card_limits"][1] == pytest.approx(math.pi / 4)
+        else:
+            assert axis["value"] is None
+
+
+def test_replayed_or_conflicting_feedback_does_not_become_fresh(odometry):
+    receive, _ = odometry
+    assert receive()["status"] == "fresh"
+    assert receive(vx=-.2)["status"] == "conflict"
+    assert receive()["status"] == "conflict"
+    assert receive(stamp_ns=1_940_000_000)["status"] == "conflict"
+    assert receive(stamp_ns=1_970_000_000)["status"] == "fresh"

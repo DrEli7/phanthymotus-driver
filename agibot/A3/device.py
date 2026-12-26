@@ -48,6 +48,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.loco_servo import LegVelocityFeedback, ODOMETRY_TOPIC, build_preview
 from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
@@ -832,8 +833,10 @@ class A3Nodes:
                     return BridgePublisher(self._bridge, topic, msg_type)
                 return self._node.create_publisher(msg_type, topic, qos)
 
-            def create_subscription(self, msg_type, topic, callback, qos):
+            def create_subscription(self, msg_type, topic, callback, qos, *, on_lost=None):
                 if self._bridge is not None:
+                    if on_lost is not None:
+                        return self._bridge.subscribe(topic, msg_type, callback, qos, on_lost=on_lost)
                     return self._bridge.subscribe(topic, msg_type, callback, qos)
                 return self._node.create_subscription(msg_type, topic, callback, qos)
 
@@ -896,10 +899,15 @@ class A3Nodes:
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
         self.loco_odometry = None
-        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+        self.leg_velocity = None
+        loco_enabled = config.get("plugins", {}).get("loco", {}).get("enabled")
+        if loco_enabled:
+            servo = config["plugins"].get("loco_servo", {})
+            if loco_enabled is True and isinstance(servo, dict) and servo.get("enabled", True) is True:
+                self.leg_velocity = LegVelocityFeedback(LocoPlugin.CARD_LIMITS, LocoOdometry.MAX_AGE_S)
             try:
                 from nav_msgs.msg import Odometry
-                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                self.robot.create_subscription(Odometry, ODOMETRY_TOPIC,
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
@@ -1874,7 +1882,10 @@ class A3Nodes:
         return self._wrapper_msg_type
 
     def _on_loco_odometry(self, msg):
-        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        now_ns = self.robot.get_clock().now().nanoseconds
+        self.loco_odometry = LocoOdometry.from_odometry(msg, now_ns)
+        if self.leg_velocity is not None:
+            self.leg_velocity.update(msg, now_ns)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -7454,6 +7465,8 @@ def build_plugins(config, namespace, ros2):
     wrapper_cmds = nodes.wrapper_available
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
+        if nodes.leg_velocity is not None:
+            plugins["loco_servo"] = build_preview(nodes)
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))

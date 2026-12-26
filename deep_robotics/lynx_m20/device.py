@@ -201,6 +201,8 @@ class M20Nodes:
         value = _state_json_value(value)
         with self.lock:
             self.values[key] = value
+            if key == "motion_info":
+                self._motion_received_ns = time.time_ns()
             if received_at is not None:
                 self._received_at[key] = received_at
         return value
@@ -885,6 +887,10 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        preview = config.get("loco_servo", {})
+        if isinstance(preview, dict) and preview.get("enabled", True) is True:
+            from deep_robotics.lynx_m20.loco_servo import build_preview
+            plugins.append(build_preview(nodes))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 

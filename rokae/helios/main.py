@@ -18,7 +18,7 @@ from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .depth import create_depth_card
 from .imu import HeliosImu
-from .odometry import HeliosOdometry, chassis_feedback
+from .odometry import chassis_feedback, odometry_cards
 from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
@@ -51,7 +51,8 @@ def main():
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),
-               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               *odometry_cards(config, namespace, ros2, client=chassis["speed_feedback"],
+                               lateral=base_drive.allow_lateral),
                relative_move,
                base_drive,
                HeliosJointMove(config, controller=arm_control),

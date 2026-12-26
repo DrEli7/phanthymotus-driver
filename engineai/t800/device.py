@@ -1722,6 +1722,7 @@ class OdometerPlugin:
 
     def _on_odometry(self, msg) -> None:
         received_at = time.monotonic()
+        received_wall = time.time()
         try:
             pose = msg.pose.pose
             twist = msg.twist.twist
@@ -1768,7 +1769,20 @@ class OdometerPlugin:
         header = getattr(msg, "header", None)
         frame_id = str(getattr(header, "frame_id", ""))
         child_frame_id = str(getattr(msg, "child_frame_id", ""))
+        stamp = getattr(header, "stamp", None)
+        if stamp is not None and (
+            type(getattr(stamp, "sec", None)) is not int
+            or type(getattr(stamp, "nanosec", None)) is not int
+            or not 0 <= stamp.nanosec < 1_000_000_000
+        ):
+            self._record_invalid("invalid_timestamp")
+            return
         source_stamp = _ros_stamp_seconds(header)
+        # Reject before touching the pose or timestamp baseline. Waiting for
+        # wall time to catch up must never make this packet valid.
+        if source_stamp is not None and source_stamp > received_wall:
+            self._record_invalid("future_stamp")
+            return
         source_timestamp_ms = None if source_stamp is None else int(source_stamp * 1000.0)
 
         with self._lock:
@@ -1776,6 +1790,9 @@ class OdometerPlugin:
             baseline = self._baseline
             jump_rejected = False
             baseline_reset = baseline is None
+            if baseline is None:
+                # The first valid sample supersedes any rejected startup packets.
+                self._last_rejection = None
 
             if baseline is not None and frame_id != baseline["frame_id"]:
                 self._frame_reset_count += 1
@@ -2031,6 +2048,66 @@ class OdometerPlugin:
         message = UInt8MultiArray()
         message.data = array("B", self._visual_payload())
         self._visual_publisher.publish(message)
+
+
+def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) -> dict:
+    """Compare Navi with cached Odin2 twist only, never with commands or joystick estimates."""
+    mode = state.dispatch("motion_state", {}) if state is not None else {}
+    result = {
+        "available": False,
+        "velocity": {"x": None, "y": None, "yaw": None},
+        "units": {"x": "m/s", "y": "m/s", "yaw": "rad/s"},
+        "motion_task": None if mode.get("stale", True) else mode.get("current_motion_task") or None,
+        "motion_receive_age_sec": mode.get("age_sec"),
+        "source_age_ms": None,
+        "receive_age_sec": None,
+    }
+    if odometer is None:
+        return {**result, "reason": "odometer_unavailable"}
+    sample = odometer.dispatch("status", {})
+    result["source_topic"] = odometer._config["topics"]["odometry"]
+    result["timeout_sec"] = odometer._timeout
+    # The dashboard retains the previous valid pose when it rejects an input.
+    # Do not expose that cached twist as the latest Navi measurement.
+    if sample["last_rejection"]:
+        return {**result, "reason": sample["last_rejection"]}
+    if sample["state"] == "no_data":
+        return {**result, "reason": "no_data"}
+
+    stamp = sample["source_timestamp_ms"]
+    age = sample["timestamp_ms"] - stamp if stamp is not None else None
+    values = {
+        "x": sample["linear_velocity_m_s"]["x"],
+        "y": sample["linear_velocity_m_s"]["y"],
+        "yaw": sample["angular_velocity_rad_s"]["z"],
+    }
+    result.update(
+        frame_id=sample["frame_id"], child_frame_id=sample["child_frame_id"],
+        source_timestamp_ms=stamp, source_age_ms=age, receive_age_sec=sample["age_sec"],
+        raw_velocity=values,
+    )
+    if sample["frame_id"] and sample["frame_id"] == sample["child_frame_id"]:
+        return {**result, "reason": "frame_conflict"}
+    if not sample["frame_id"].strip() or sample["child_frame_id"] != "base_link":
+        return {**result, "reason": "unverified_frame"}
+    if age is None or age < 0:
+        return {**result, "reason": "missing_stamp" if age is None else "future_stamp"}
+    if sample["stale"] or age >= odometer._timeout * 1000:
+        return {**result, "reason": "stale"}
+
+    # Configured driver command bounds are a comparison aid, not a safety
+    # certification of the measured speed or a stationary threshold.
+    control = odometer._config.get("control", {})
+    limits = {}
+    for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
+        limit = control.get(key)
+        if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
+            limits[axis] = limit
+    exceeded = [axis for axis, limit in limits.items() if abs(values[axis]) > limit]
+    return {
+        **result, "velocity": values, "available": True, "control_limits": limits,
+        "outside_control_limits": exceeded, "reason": "outside_control_limits" if exceeded else "",
+    }
 
 
 class MotionEventsPlugin:

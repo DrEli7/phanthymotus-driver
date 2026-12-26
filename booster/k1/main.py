@@ -64,9 +64,11 @@ class K1DeviceBundle:
         self._plugins: list = []
         plugins_cfg = cfg.get("plugins", {})
 
+        state = None
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin
-            self._plugins.append(StatePlugin(plugins_cfg["state"], namespace, executor, robot))
+            state = StatePlugin(plugins_cfg["state"], namespace, executor, robot)
+            self._plugins.append(state)
             print("[bundle] StatePlugin loaded")
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
@@ -78,6 +80,19 @@ class K1DeviceBundle:
             from device import LocoPlugin
             self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, robot))
             print("[bundle] LocoPlugin loaded")
+
+        # Older mounted configs have no loco_servo entry. Explicit opt-outs win.
+        preview = plugins_cfg.get("loco_servo", {})
+        if (isinstance(preview, dict) and preview.get("enabled", True) is True
+                and plugins_cfg.get("loco", {}).get("enabled", True) is True):
+            from common.control.navi_preview import NaviPreview, ros_subscription
+            from k1_feedback import K1Feedback
+            feedback = state.feedback if state else K1Feedback("state_disabled").info
+            self._plugins.append(NaviPreview(
+                "Booster K1", subscribe=ros_subscription(executor),
+                feedback=feedback, lateral=True, footprint=None,
+            ))
+            print("[bundle] K1 loco_servo loaded (read-only)")
 
         if plugins_cfg.get("upper_body", {}).get("enabled", False):
             from device import UpperBodyPlugin

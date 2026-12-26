@@ -1,5 +1,19 @@
 # A3 Ultra
 
+## Navi 底盘速度联调（`loco_servo`，仅预览）
+
+在画布中搜索 `loco_servo`，对照 Navi 的速度指令和腿部里程计。该卡固定空跑，不能接管底盘、发速度、制动或切换姿态。原有 `loco.move` 仍会驱动机器人。请勿用它测试预览。
+
+1. 驱动启动时读取 `config.yaml` 或 `CONFIG_PATH` 指向的配置。随包已开 `plugins.loco_servo.enabled`，旧挂载缺此开关也显示。关闭 `loco`、关闭本卡或缺失 `ros2_plugin_proto` 时不注册。改配置后下次启动生效，画布不能把预览改为实动。
+2. 将同一相机的 VOP 检测结果和深度图或深度摘要接入 Navi。只将 Navi 的 `cmd` 输出（`control/velocity`）接到本卡。不要接 `head_cmd`。未接、接多路或请求 `dry_run: false` 均应报错。
+3. 启动画布后查看 `info`，应看到 `state=ready`、`dry_run=true`、`physical_output=false`。查 `topic_in` 确认接线。A3 通过现有 Core 域订阅接收 `motus.control/1` 的 `twist`，检查来源、时效、序号和限值后更新 `accepted` 与 `preview`。依次为 vx、vy、vz（m/s）和 wx、wy、wz（rad/s）。预览的限幅和限步仅用于联调。
+4. 对照 `feedback` 中的 `/legged_odometry_node/legged_odometry` 原始反馈。三轴取自 `twist.twist.linear.x/y` 和 `angular.z`，按 `child_frame` 解释，不做坐标变换。`age_ms` 从采样时间算起，超过 400 ms 即过期。缺失、无效、同时间戳冲突、时间倒退及超出原 `loco` 卡限值分别报告。未标定三轴停稳阈值，`standstill` 始终未知。预览和反馈互不替代。
+5. 用保存的离线输入核对全零、单轴归零、坏帧和超时。归零后对应预览轴应为零，拒绝或过期后查看 `reason`。暂停清空预览，恢复后等待新帧，停止释放订阅。上述操作都不改变机器人状态。
+
+随包使用独立的 Core 域桥。子进程成功创建订阅后才返回 `ready`，初始化失败或 3 秒内未确认会报错。DDS 发现对端仍可能需要时间，重启后首帧也可能到达时已经过期。请用 `accepted` 核实收到的有效帧数。子进程意外退出时 `info` 显示 `state=error` 和 `reason=subscription lost`，清空 `topic_in` 和速度预览。确认原因后先停止本卡，再重新启动。暂停、恢复不能修复断开的订阅。
+
+[AimDK A3 Ultra v3.2 §1.2](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/01-a3_overview) 给出的静态宽度为 52 cm、长度 30 cm、高度 174 cm。协商中按静态箱体估计半宽 0.26 m、半长 0.15 m，标为 `estimate`。摆臂和行走时的实际占用空间、控制权、断流后的制动时间和距离均未实测。该卡没有真机行走或停稳结论。
+
 ## PICO 双臂遥操与示教（两张卡片）
 
 A3 的**两张独立卡片**共用 T3D0 双臂跟踪，只控制左右臂各 7 个关节，不控制手指。

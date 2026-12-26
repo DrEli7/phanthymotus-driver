@@ -118,6 +118,55 @@ class DeploymentTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
+    def test_preview_registration_legacy_and_explicit_disables(self):
+        from common.vendor_runtime import DriverBundle
+        for options, expected in [({}, True), ({"loco_servo": {}}, True),
+                                  ({"loco_servo": {"enabled": False}}, False),
+                                  ({"loco_servo": {"enabled": "false"}}, False)]:
+            nodes = Mock(is_pro=False, streams={}, rtsp_streams={})
+            with patch.object(device, "M20Nodes", return_value=nodes):
+                plugins = device.build_plugins({"battery": {"enabled": False}, **options}, "m20", Mock())
+                tools = DriverBundle(plugins).get_all_tools()
+                self.assertEqual(expected, "loco_servo" in {tool["name"] for tool in tools})
+                nodes.native.send_velocity.assert_not_called()
+
+    def test_motion_feedback_preserves_age_conflict_and_missing_axes(self):
+        import threading
+        from deep_robotics.lynx_m20.loco_servo import feedback
+        nodes = object.__new__(device.M20Nodes)
+        nodes.variant = "pro"
+        nodes.streams = {"motion_info": {"robot_topic": "/MOTION_INFO"}}
+        nodes.lock, nodes.robot = threading.Lock(), Mock()
+        nodes.values, nodes._received_at = {}, {}
+        nodes.robot.count_publishers.return_value = 1
+        self.assertEqual("missing", feedback(nodes)["status"])
+        data = {"vel_x": 0.02, "vel_y": 0, "vel_yaw": 0}
+        stamp = {"sec": 100, "nanosec": 0}
+        sample = {"header": {"stamp": stamp}, "data": data}
+        with patch("time.monotonic", return_value=10.1), patch("time.time_ns", return_value=100100000000):
+            nodes._record_stream("motion_info", sample, 10.)
+            report = feedback(nodes)
+            self.assertEqual("fresh", report["status"])
+            self.assertEqual("above_still_limit", report["axes"]["vel_x"]["comparison"])
+            self.assertFalse(report["motion_authorized"])
+            nodes.robot.count_publishers.return_value = 2
+            self.assertEqual("conflict", feedback(nodes)["status"])
+            nodes.robot.count_publishers.return_value = 1
+            nodes._record_stream("motion_info", sample, 9.8)
+            self.assertEqual("stale", feedback(nodes)["status"])
+            sample["data"] = {"vel_y": float("nan"), "vel_x": True}
+            nodes._record_stream("motion_info", sample, 10.)
+            report = feedback(nodes)
+            self.assertEqual("incomplete_velocity", report["status"])
+            self.assertEqual("missing", report["axes"]["vel_yaw"]["comparison"])
+            self.assertEqual("invalid", report["axes"]["vel_y"]["comparison"])
+            self.assertIsNone(report["axes"]["vel_x"]["value"])
+            sample["data"] = data
+            stamp["nanosec"] = 150000000
+            nodes._record_stream("motion_info", sample, 10.1)
+        with patch("time.monotonic", return_value=10.2), patch("time.time_ns", return_value=100200000000):
+            self.assertEqual("future", feedback(nodes)["status"])
+
     def test_factory_retains_manifest_and_pro_capabilities(self):
         from common.vendor_runtime import DriverBundle
 
@@ -165,6 +214,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 with self.subTest(card=name):
                                     if name == "model":
                                         self.assertIn("urdf", bundle.dispatch(name, {}))
+                                        continue
+                                    if name == "loco_servo":
+                                        self.assertFalse(bundle.dispatch(name, {"action": "info"})["physical_output"])
+                                        self.assertEqual("error", bundle.dispatch(name, {"action": "start"})["state"])
+                                        card_plugin = next(p for p in plugins if hasattr(p, "_subscribe"))
+                                        with patch.object(card_plugin, "_subscribe", return_value=Mock()) as listen:
+                                            start = bundle.dispatch(name, {"action": "start", "input_topic": "/navi/cmd"})
+                                            self.assertEqual("ready", start["state"])
+                                            self.assertTrue(start["dry_run"])
+                                            listen.assert_called_once()
+                                            self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                                        nodes.nav_cmd_pub.publish.assert_not_called()
                                         continue
                                     if name == "joints":
                                         self.assertEqual([{"topic": f"{base}/state/joints", "format": "sensor/skeleton"}],

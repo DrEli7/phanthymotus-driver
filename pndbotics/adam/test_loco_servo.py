@@ -1,0 +1,208 @@
+"""Offline Adam bundle, Navi wiring and DDS sample diagnostics."""
+
+import json
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1])]
+with patch.dict(sys.modules, {"numpy": Mock()}):
+    import device
+
+from common.control import navi_preview
+
+
+def state(tick, pitch=0.0, yaw_rate=0.2):
+    motors = [SimpleNamespace(q=0.) for _ in range(31)]
+    motors[0].q = motors[6].q = pitch
+    return SimpleNamespace(
+        tick=tick, motor_state=motors,
+        imu_state=SimpleNamespace(quaternion=[1., 0., 0., 0.], gyroscope=[0., 0., yaw_rate]),
+    )
+
+
+class AdamNaviTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = yaml.safe_load((HERE / "config.yaml").read_text(encoding="utf-8"))
+        self.grpc = Mock()
+        self.writer = Mock()
+        self.receive = []
+        self.unsubscribe = Mock()
+
+        def subscribe(topic, callback):
+            self.receive.append(callback)
+            return self.unsubscribe
+
+        mic = Mock()
+        mic.MicPlugin.return_value = SimpleNamespace(get_tool=lambda: {"name": "mic"}, stop=Mock())
+        for replacement in (
+            patch.dict(sys.modules, {"adam_mic": mic}),
+            patch.object(device, "HAS_ROS2", True),
+            patch.object(device.Node, "__init__", lambda *_a, **_kw: None),
+            patch.object(device.Node, "create_publisher", create=True),
+            patch.object(device.Node, "create_timer", create=True),
+            patch.object(device.Node, "destroy_node", create=True),
+            patch.object(device, "_reliable_qos", return_value=None),
+            patch.object(device, "_best_effort_qos", return_value=None),
+            patch.object(navi_preview, "ros_subscription", return_value=subscribe),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def bundle(self, ros=True):
+        bundle = device.AdamDeviceBundle(
+            self.cfg, "adam", Mock(), self.grpc, dds_lowcmd_pub=self.writer,
+            dds_hand_pub=self.writer, ros2_enabled=ros,
+        )
+        self.addCleanup(bundle.close_all)
+        return bundle
+
+    def test_packaged_legacy_and_disabled(self):
+        def names():
+            return {tool["name"] for tool in self.bundle().get_all_tools()}
+
+        manifest = yaml.safe_load((HERE / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertEqual({card["name"] for card in manifest["cards"]}, names())
+        self.assertIn("loco_servo", names())
+        plugins = self.cfg["plugins"]
+        del plugins["loco_servo"]
+        self.assertIn("loco_servo", names())
+        plugins["loco_servo"] = {}
+        self.assertIn("loco_servo", names())
+        for key in ("loco_servo", "loco", "state"):
+            plugins[key]["enabled"] = False
+            self.assertNotIn("loco_servo", names(), key)
+            plugins[key]["enabled"] = True
+        self.assertNotIn("loco_servo", self.bundle(ros=False)._tool_map)
+        self.assertFalse(self.receive)
+
+    def test_without_leg_odometry_only_report_available_imu(self):
+        self.cfg["plugins"]["leg_odometry"]["enabled"] = False
+        bundle = self.bundle()
+        self.assertNotIn("leg_odometry", bundle._tool_map)
+        node = bundle._tool_map["imu"]._node
+        node.set_active(True)
+        node.update_state(state(1))
+        feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        self.assertIsNone(feedback["linear_source"])
+        self.assertIsNone(feedback["vy_m_s"])
+        self.assertEqual(feedback["wz_rad_s"], .2)
+        self.assertEqual(list(feedback["quaternion_wxyz"]), [1., 0., 0., 0.])
+
+    def test_single_navi_input_never_reaches_an_actuator(self):
+        bundle = self.bundle()
+        topic = "/actucore/navi/cmd"
+
+        def call(action, **args):
+            return bundle.dispatch("loco_servo", dict(action=action, **args))
+
+        for args in ({}, {"input_topics": [topic, "/other"]}, {"input_topic": topic, "dry_run": False}):
+            self.assertEqual(call("start", **args)["state"], "error")
+        self.assertFalse(self.receive)
+        start = call("start", input_topics=[topic])
+        self.assertEqual(start["state"], "ready")
+        self.assertTrue(start["dry_run"])
+        self.assertFalse(start["physical_output"])
+        self.assertNotIn("footprint", start["control_interface"])
+        self.assertEqual(call("move")["state"], "error")
+        now = time.time_ns() // 1_000_000
+        frame = dict(schema="motus.control/1", mode="twist", dof=6, seq=1, stamp_ms=now,
+                     obs_stamp_ms=now, ttl_ms=300, source="mcp__actucore__navi", priority=50,
+                     values=[.2, 0, 0, 0, 0, -.1])
+        self.receive[0](json.dumps(frame))
+        info = call("info")
+        self.assertEqual(info["accepted"], 1, info)
+        self.assertGreater(info["preview"][0], 0)
+        self.assertFalse(info["feedback"]["dds_reader_available"])
+        self.assertIsNone(info["feedback"]["vx_m_s"])
+        self.receive[0](json.dumps(frame))
+        self.assertEqual(call("info")["rejected"], 1)
+        self.assertEqual(call("info")["preview"], [0.] * 6)
+        self.assertEqual(call("stop")["state"], "idle")
+        self.unsubscribe.assert_called_once_with()
+        self.assertFalse(self.grpc.mock_calls)
+        self.assertFalse(self.writer.mock_calls)
+
+    def test_kinematic_snapshot_does_not_drain_odom_and_resets(self):
+        bundle = self.bundle()
+        node = bundle._tool_map["leg_odometry"]._node
+        node.set_active(True)
+
+        def info():
+            return bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+
+        with patch.object(device, "time") as clock:
+            clock.monotonic.return_value = clock.time.return_value = 10.
+            self.assertEqual(info()["status"], "waiting")
+            node.update_state(state(2**32 - 1))
+            self.assertIsNone(info()["vx_m_s"])
+            clock.monotonic.return_value = clock.time.return_value = 10.02
+            node.update_state(state(0, .005, -.35))
+            feedback = info()
+            self.assertFalse(feedback["accuracy_validated"])
+            self.assertEqual(feedback["linear_status"], "estimated")
+            self.assertGreater(feedback["vx_m_s"], 0.)
+            self.assertAlmostEqual(feedback["vy_m_s"], 0.)
+            self.assertEqual(feedback["wz_rad_s"], -.35)
+            self.assertIsNone(feedback["sample_age_ms"])
+            self.assertEqual(node._leg_odom.build_samples(10.02)[0]["samples"], 2)
+            self.assertEqual(info(), feedback)
+            clock.monotonic.return_value = 10.521
+            self.assertEqual(info()["status"], "stale")
+            self.assertIsNone(info()["vx_m_s"])
+            self.assertIsNone(info()["wz_rad_s"])
+            node.set_active(False)
+            self.assertEqual(info()["status"], "inactive")
+            node.set_active(True)
+            self.assertEqual(info()["status"], "waiting")
+
+    def test_repeated_or_invalid_tick_cannot_manufacture_zero_speed(self):
+        node = self.bundle()._tool_map["leg_odometry"]._node
+        node.set_active(True)
+        node.update_state(state(17))
+        self.assertIsNotNone(node._leg_odom.build_samples())
+        for tick, reason in ((17, "duplicate_tick"), (16, "out_of_order_tick"),
+                             (True, "invalid_tick"), (2**32, "invalid_tick"), (None, "missing_tick")):
+            node.update_state(state(tick))
+            snap = node.motion_feedback()
+            self.assertEqual(snap["last_tick"], 17)
+            self.assertEqual(snap["status"], reason)
+            for axis in ("vx_m_s", "vy_m_s", "wz_rad_s"):
+                self.assertIsNone(snap[axis])
+            self.assertIsNone(node._leg_odom.build_samples())
+        node.update_state(state(18))
+        self.assertIsNone(node.motion_feedback()["vx_m_s"])
+
+    def test_axes_remain_independent_when_imu_or_legs_degrade(self):
+        node = self.bundle()._tool_map["leg_odometry"]._node
+        node.set_active(True)
+        packet = state(1, yaw_rate=float("nan"))
+        node.update_state(packet)
+        self.assertIsNone(node.motion_feedback()["wz_rad_s"])
+        packet = state(2)
+        packet.imu_state.quaternion = [0.] * 4
+        node.update_state(packet)
+        self.assertEqual(node.motion_feedback()["linear_status"], "invalid_quaternion")
+        self.assertIsNone(node.motion_feedback()["quaternion_wxyz"])
+        packet = state(3)
+        packet.motor_state[0].q = float("inf")
+        node.update_state(packet)
+        self.assertEqual(node.motion_feedback()["linear_status"], "invalid_leg_angles")
+        self.assertEqual(node.motion_feedback()["wz_rad_s"], .2)
+        packet = state(4)
+        packet.motor_state = True
+        packet.imu_state.gyroscope = [0, 0, 10**500]
+        node.update_state(packet)
+        self.assertEqual(node.motion_feedback()["linear_status"], "invalid_leg_angles")
+        self.assertEqual(node.motion_feedback()["wz_status"], "invalid_gyro")
+        node.set_leg_odom_active(False)
+        node.update_state(state(5, yaw_rate=.4))
+        self.assertIsNone(node.motion_feedback()["vx_m_s"])
+        self.assertEqual(node.motion_feedback()["wz_rad_s"], .4)
+        json.dumps(node.motion_feedback(), allow_nan=False)

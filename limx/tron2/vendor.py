@@ -126,6 +126,7 @@ class RobotReader:
         self.last_round_trip = None
         self.ws = None
         self.walk = None
+        self.wf_preview = None
         self.sit_down = None
         self.stand = None
         self.move_pending = None
@@ -169,6 +170,8 @@ class RobotReader:
                 pass
 
     def disconnect(self, reason):
+        if self.wf_preview:
+            self.wf_preview.disconnect()
         self._startup_calibration = None
         self._skeleton_display_frame = None
         if self.walk is not None:self.walk.disconnect()
@@ -304,6 +307,8 @@ class RobotReader:
             self.imu_subscription['state'] = 'enabled' if (body.get('data') or {}).get('result') == 'success' else 'rejected'
         if body.get('title') == 'notify_robot_info':
             self.accept_info(body)
+        if self.wf_preview:
+            self.wf_preview.receive(ws, body)
         return body
 
     async def read_joints(self, ws):

@@ -127,3 +127,25 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## Navi 底盘速度联调（只读）
+
+标准版和 Pro 都能在画布搜索 `loco_servo`。运行时仍按原有 `CONFIG_PATH` 选配置，
+型号依次优先采用 `M20_MODEL_VARIANT`、`M20_MODEL_VARIANT_DEFAULT`、`model_variant`。
+随包与旧挂载缺项都注册。设置 `loco_servo.enabled: false` 后重启驱动可隐藏。
+这张卡只订阅并核对指令，不会调用运动、导航、切模式或制动接口。
+
+1. 将 Navi 端口 0 的 `cmd` 单独连至本卡的 `control/velocity`。不要并接任何实动卡。
+   预览只约束本卡。接好上游需要的感知输入，再启动项目。确认 `info.topic_in` 只有这条线，
+   `dry_run=true`、`physical_output=false`。驱动在独立进程以现有回环配置订阅 Core 域 42。
+2. 先看 `accepted`、`rejected`、`reason`。只接受 Navi 的机身系六轴 twist，
+   线速度为 m/s，角速度为 rad/s。预览按联调策略限制前后、横向、偏航为 ±0.5、±0.3、±0.75，
+   逐帧变化上限分别是 0.1、0.1、0.15。它们不代表设备额定值或已标定值。
+   依次查看 `preview` 的分轴归零、全零、过期和暂停恢复。停止仅解除订阅。
+3. 再看 `feedback`。读取现有 `/MOTION_INFO` 缓存的三轴读数、单位、状态、步态、
+   发布者数量和采样年龄。接收或源时间达到 250 ms 即过期，源时间缺失标为
+   `received_only`。多发布者、未来时间、无效和缺失分别显示。每轴 0.01 只供
+   静止对照。缺失、过期或冲突时不得用历史读数判断已停稳。
+
+这项联调未校准动态包络、实车采样、控制权和制动时限，不能用于下发速度。
+容器不提供关闭空跑的选项。另一个 `navigation` 工具仍仅对 Pro 提供。
