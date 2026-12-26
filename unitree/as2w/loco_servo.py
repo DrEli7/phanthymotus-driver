@@ -66,8 +66,9 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
             "upper": [VX_LIMIT, VY_LIMIT, 0.0, 0.0, 0.0, WZ_LIMIT],
             "max_delta_per_step": [VX_STEP, VY_STEP, PINNED_STEP,
                                    PINNED_STEP, PINNED_STEP, WZ_STEP],
-            # A zero axis from Navi cancels that component immediately.
-            "zero_immediate": True,
+            # Every Move obeys the step limits. A residual on a cancelled axis
+            # goes through the vendor brake instead of a raw velocity jump.
+            "zero_immediate": False,
         },
         # The base spans both linear and angular axes. Use the two units above.
         "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
@@ -224,8 +225,7 @@ class LocoServoPlugin:
         if action == "info":
             return self._info()
         if action == "config":
-            with self._lock:
-                return self._config(args)
+            return self._config(dict(args))
         return None
 
     def start(self):
@@ -399,6 +399,24 @@ class LocoServoPlugin:
                     "error": "SERVO_STOP_FAILED", "reason": self._stop_error}
 
     def _config(self, args):
+        with self._lock:
+            result = self._config_locked(args)
+            if result is not None:
+                return result
+            sink, window = self._sink, self._window
+        # Only a confirmed dry-run -> live transition needs this read.
+        # Do not arm a session that changed or was preempted while waiting.
+        posture = self._read_posture()
+        with self._lock:
+            if (not self._running or self._paused or self._sink is not sink
+                    or self._window is not window or not self._dry_run):
+                return {"ok": False, "code": "SESSION_CHANGED",
+                        "message": "姿态查询期间会话已变化，本次未启用实时控制"}
+            self._posture_error = posture
+            return self._config_locked(args, posture)
+
+    def _config_locked(self, args, posture=None):
+        """Return None only when a fresh posture query is required before commit."""
         dangerous_transition = (
             (args.get("dry_run") is False and self._dry_run)
             or (args.get("require_standing") is False
@@ -418,13 +436,13 @@ class LocoServoPlugin:
             if name in args and args[name] is not True and args[name] is not False:
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "message": f"{name} must be a boolean"}
-        # dispatch holds the same chassis lock across confirmation and apply.
         if self._stop_error:
             return {"ok": False, "state": "error", "message": self._stop_error}
         enabling_live = args.get("dry_run") is False and self._dry_run
         effective_gate = args.get("require_standing", self._require_standing)
         if enabling_live and self._running and not self._paused and effective_gate:
-            posture = self._posture_problem(force=True)
+            if posture is None:
+                return None
             if posture:
                 return {"ok": False, "state": "running", "code": "MOTION_GATE_REJECTED",
                         "message": f"无法启用实时底盘控制：{posture}"}
@@ -599,8 +617,8 @@ class LocoServoPlugin:
             if self._sink is not None and self._running and not self._paused:
                 self._sink.tick()
 
-    def _posture_problem(self, force=False):
-        if not self._require_standing and not force:
+    def _posture_problem(self):
+        if not self._require_standing:
             return ""
         self._posture_error = self._read_posture()
         return self._posture_error
@@ -631,10 +649,21 @@ class LocoServoPlugin:
             vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
             if self._rotate_only:
                 vx = vy = 0.0
-            if not (vx or vy or wz):
-                # Reached only after the normal seq, TTL and priority checks.
-                if self._hold():
+            # Do not send a clamped residual along a cancelled axis, or
+            # bypass the step limit by zeroing just that axis in Move.
+            # Brake the whole chassis once and wait for a fresh frame.
+            residual = any(cmd["values"][i] == 0 and v != 0
+                           for i, v in ((0, vx), (1, vy), (5, wz)))
+            if residual or not (vx or vy or wz):
+                if not any(self._last_output):
+                    # Valid zero frames still pass arbitration, but an idle
+                    # stream does not flood the serialized sport RPC queue.
                     self._applied += 1
+                elif self._hold():
+                    self._applied += 1
+                    if residual and any(cmd["values"]):
+                        self._last_command = {"verdict": "CLAMPED", "at": time.time(),
+                                              "reason": "分轴归零超出步长，整车输出归零"}
                 elif not self._stop_error:
                     self._refused += 1
                 return

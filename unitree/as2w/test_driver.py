@@ -2232,7 +2232,7 @@ class TestDriverContracts(unittest.TestCase):
         s = self.loco_servo.LocoServoPlugin({}, "test", object(), _Proxy())
         info = s.dispatch("info", {})
         d = info["control_interface"]
-        self.assertTrue(d["limits"]["zero_immediate"])
+        self.assertFalse(d["limits"]["zero_immediate"])
         self.assertAlmostEqual(.721, 2 * d["footprint"]["half_length"])
         self.assertEqual([], info["topic_in"])
         self.assertNotIn("confirm", s.get_tool()["inputSchema"]["x-action-params"]["config"]["params"])
@@ -2269,12 +2269,91 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual((.03, -.02, .05), proxy.moves[0])
         self.assertEqual((.10, -.10, .20), proxy.moves[-1])
         s._on_message(self._velocity_message(6, values=[0, 0, 0, 0, 0, .20]))
-        self.assertEqual((0., 0., .20), proxy.moves[-1])
-        s._on_message(self._velocity_message(7, values=[0] * 6))
-        self.assertEqual((6, 1), (len(proxy.moves), proxy.stops))
+        # A large cancellation must neither retain forward motion nor issue a
+        # Move with a raw step above the declared limit. Brake, then re-ramp.
+        self.assertEqual((5, 1), (len(proxy.moves), proxy.stops))
         self.assertEqual([0.] * 6, s.dispatch("info", {})["last"]["output"])
-        s._on_message(self._velocity_message(8))
+        s._on_message(self._velocity_message(7, values=[0, 0, 0, 0, 0, .20]))
+        self.assertEqual((0., 0., .05), proxy.moves[-1])
+        self.assertEqual((6, 1), (len(proxy.moves), proxy.stops))
+        s._on_message(self._velocity_message(8, values=[0] * 6))
+        self.assertEqual((6, 2), (len(proxy.moves), proxy.stops))
+        self.assertEqual([0.] * 6, s.dispatch("info", {})["last"]["output"])
+        s._on_message(self._velocity_message(9))
         self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+        s._on_message(self._velocity_message(10, values=[0, 0, 0, 0, 0, .10]))
+        self.assertEqual((0., 0., .10), proxy.moves[-1])
+        self.assertEqual(2, proxy.stops)
+
+    def test_navi_large_partial_zero_stops_once_and_latches_vendor_failure(self):
+        s, proxy = self._started_servo()
+        for seq in range(1, 9):
+            s._on_message(self._velocity_message(seq, values=[.2, 0, 0, 0, 0, .2]))
+        with patch.object(proxy, "StopMove", return_value=3104) as brake:
+            for seq in (9, 10, 11):
+                s._on_message(self._velocity_message(seq, values=[0, 0, 0, 0, 0, .2]))
+            brake.assert_called_once()
+            self.assertEqual(8, len(proxy.moves))
+            info = s.dispatch("info", {})
+            self.assertEqual("paused", info["state"])
+            self.assertEqual("SDK_ERROR", info["last"]["verdict"])
+            self.assertNotIn("output", info["last"])
+            self.assertIn("3104", info["stop_error"])
+
+    def test_navi_idle_zero_stream_does_not_flood_stop_rpc(self):
+        s, proxy = self._started_servo()
+        for seq in range(1, 21):
+            s._on_message(self._velocity_message(seq, values=[0] * 6))
+        self.assertEqual(([], 0), (proxy.moves, proxy.stops))
+        for seq in range(21, 26):
+            s._on_message(self._velocity_message(seq))
+        for seq in range(26, 46):
+            s._on_message(self._velocity_message(seq, values=[0] * 6))
+        self.assertEqual((5, 1), (len(proxy.moves), proxy.stops))
+        info = s.dispatch("info", {})
+        self.assertEqual(1, info["holds"])
+        self.assertEqual(45, info["last"]["seq"])
+        self.assertEqual([0.] * 6, info["last"]["output"])
+        s._on_message(self._velocity_message(46))
+        self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+
+    def test_navi_slow_live_config_cannot_block_pause_or_arm_changed_session(self):
+        proxy = _Proxy()
+        s = self.loco_servo.LocoServoPlugin({}, "test", object(), proxy)
+        with patch.object(s, "_open"):
+            s.dispatch("start", {"input_topic": "/cmd"})
+        entered, release, paused = threading.Event(), threading.Event(), threading.Event()
+        results = []
+
+        def slow_state():
+            entered.set()
+            release.wait(3)
+            return 0, {"fsm_name": "AI_STAND_UP"}
+
+        def configure():
+            results.append(s.dispatch("config", {"dry_run": False, "confirm": True}))
+
+        def halt():
+            s.dispatch("pause", {})
+            paused.set()
+
+        with patch.object(proxy, "GetState", side_effect=slow_state):
+            worker = threading.Thread(target=configure)
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            interrupt = threading.Thread(target=halt)
+            interrupt.start()
+            try:
+                self.assertTrue(paused.wait(1))
+            finally:
+                release.set()
+                worker.join(2)
+                interrupt.join(2)
+        self.assertFalse(results[0]["ok"])
+        self.assertEqual("SESSION_CHANGED", results[0]["code"])
+        self.assertTrue(s.dispatch("info", {})["dry_run"])
+        self.assertEqual("paused", s.dispatch("info", {})["state"])
+        self.assertEqual(([], 0), (proxy.moves, proxy.stops))
 
     def test_navi_untrusted_zero_cannot_override_arbitration(self):
         s, proxy = self._started_servo()
