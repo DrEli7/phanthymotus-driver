@@ -1,0 +1,397 @@
+"""Q5 differential base servo. One Navi subscription, one shared base publisher."""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import re
+import threading
+import time
+
+from common.control import ControlSink, parse_descriptor
+from base_drive import TOPIC as OUTPUT
+import servo_guard as guard
+from servo_input import Input
+
+CARD = "loco_servo"
+ZERO = (0.,) * 6
+WATCHDOG_MS = 300
+DEFAULT_TOPIC = "/actucore/navi/cmd"
+
+
+def _topic(args):
+    topics = args.get("input_topics", [])
+    if not isinstance(topics, list) or ("input_topics" in args and len(topics) != 1):
+        raise ValueError("只接一路 control/velocity")
+    name = args.get("input_topic", topics[0] if topics else "")
+    if (topics and name != topics[0]) or not isinstance(name, str) or not re.fullmatch(
+            r"(/[A-Za-z_][A-Za-z0-9_]*)+", name):
+        raise ValueError("须接一路有效且唯一的绝对 ROS 话题")
+    return name
+
+
+def _error(reason):
+    return {"ok": False, "state": "error", "message": reason}
+
+
+def _ms():
+    return time.monotonic_ns() // 1_000_000
+
+
+def _wall():
+    return time.time_ns() // 1_000_000
+
+
+class Plugin:
+    def __init__(self, config, namespace, executor, client):
+        self.client = client
+        self.allow_live = config.get("allow_live") is True and config.get("enabled") is True
+        self.calibration = config.get("calibration", {})
+        self.dry = True
+        self.rotate = False
+        self.state = "idle"
+        self.topic = ""
+        self.receiver = self.sink = None
+        self.moving = False
+        self.motion_deadline_ms = None
+        self.fault = ""
+        self.reason = ""
+        self.braked_ms = None
+        self.feedback = {}
+        self.last = None
+        self.written = self.simulated = self.refused = 0
+        self.bind(None, None, None)
+
+    def bind(self, base, odom, teleop):
+        self.base, self.odom, self.teleop = base, odom, teleop
+        self.lock = base.motion_lock if base else threading.RLock()
+        self.vx, self.wz = .50, math.radians(45)
+        self.blocker = ""
+        if base:
+            vx, wz, frame, rate = base.servo_limits()
+            if not all(guard.finite(x) and x > 0 for x in (vx, wz)) or frame or rate != 10:
+                self.blocker = "base_drive 必须有有效限速、空 frame_id 和 10 Hz"
+            else:
+                self.vx, self.wz = min(self.vx, vx), min(self.wz, wz)
+        if not (base and odom and teleop):
+            self.blocker = "实发需要 base_drive、odom 和 teleop_state"
+        if os.environ.get("ROS_DOMAIN_ID", "211") != "211":
+            self.blocker = "底盘反馈和发布须同在 Q5 域 211"
+        self.calibration_error = guard.calibration_problem(self.calibration, self.vx, self.wz)
+        self.blocker = self.blocker or self.calibration_error
+        if not self.allow_live:
+            self.blocker = "部署配置仅允许空跑"
+
+    def interface(self):
+        c = self.calibration
+        # With no verified steps, use a one-second software ramp only for
+        # offline dry runs. No measured dead band is implied.
+        dv, dw = ((self.vx / 10, self.wz / 10) if self.calibration_error
+                  else (c["step_vx_mps"], c["step_wz_radps"]))
+        upper = [self.vx, 0., 0., 0., 0., self.wz]
+        interface = {
+            "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
+            "frame": "base_link", "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
+            "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+            "limits": {"lower": [-x for x in upper], "upper": upper,
+                       "max_delta_per_step": [dv, dv, dv, dw, dw, dw], "zero_immediate": True},
+            "groups": [
+                {"name": "base_linear", "offset": 0, "count": 3, "resource": "base", "unit": "m/s"},
+                {"name": "base_angular", "offset": 3, "count": 3, "resource": "base", "unit": "rad/s"},
+            ],
+            "rate": {"max_hz": 10, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
+                     "max_obs_age_ms": guard.MAX_AGE_MS, "max_command_ttl_ms": WATCHDOG_MS},
+            "force_torque": None, "dry_run": self.dry, "rotate_only": self.rotate,
+        }
+        if not self.calibration_error:
+            interface["footprint"] = {"shape": "box", "source": "measured",
+                                      "half_width": c["half_width_m"], "half_length": c["half_length_m"],
+                                      "turn_radius_m": math.hypot(c["half_width_m"], c["half_length_m"])}
+        return interface
+
+    def get_tool(self):
+        with self.lock:
+            return {
+                "name": CARD, "type": "actuator", "multiInstance": False,
+                "description": "Q5 底盘速度伺服，接一路 Navi。只支持前后 m/s 和偏航 rad/s，默认空跑。",
+                "topic_in": [{"format": "control/velocity", "default_topic": DEFAULT_TOPIC,
+                              "desc": "Navi 差速底盘速度"}],
+                "control_interface": self.interface(),
+                "inputSchema": {"type": "object", "required": ["action"],
+                    "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "info"]},
+                                   "input_topic": {"type": "string"}},
+                    "x-action-params": {"pause": {"params": [], "description": "暂停并请求底盘停车"},
+                                        "info": {"params": [], "description": "查看伺服及反馈状态"}},
+                    "x-hooks": {"on_interrupt_motion": {"action": "pause"},
+                                "on_interrupt_all": {"action": "pause"}},
+                    "x-resource": "base", "x-is-dangerous": True},
+                "configSchema": {"type": "object", "additionalProperties": False, "properties": {
+                    "dry_run": {"type": "boolean", "default": self.dry,
+                                "description": "空跑。关闭需先停止并完成部署标定和授权"},
+                    "rotate_only": {"type": "boolean", "default": self.rotate,
+                                    "description": "仅转向，禁止前后速度。停止后修改"}}},
+            }
+
+    def start(self):
+        # Bundle boot advertises the card. Only the wired start opens DDS.
+        return {"state": self.state}
+
+    def stop(self):
+        return self.dispatch("stop", {})
+
+    def dispatch(self, action, args):
+        with self.lock:
+            if action == "info":
+                return {"state": self.state, "input": self.topic, "control_interface": self.interface(),
+                        "topic_in": ([{"topic": self.topic, "format": "control/velocity"}]
+                                     if self.topic else []),
+                        "reason": self.reason, "live_blocker": self.blocker, "fault": self.fault,
+                        "calibration_error": self.calibration_error, "dry_run": self.dry,
+                        "last": copy.deepcopy(self.last), "last_feedback": copy.deepcopy(self.feedback),
+                        "simulated": self.simulated, "refused": self.refused, "published": self.written,
+                        "stats": self.sink.stats() if self.sink else {},
+                        "awaiting_stop_feedback": self.braked_ms is not None}
+            if action in ("stop", "pause"):
+                return self._close(action == "stop")
+            if self.fault:
+                return _error(self.fault)
+            if action == "config":
+                config = args.get("config", args)
+                if (not isinstance(config, dict) or set(config) - {"dry_run", "rotate_only"}
+                        or any(type(value) is not bool for value in config.values())):
+                    return _error("只允许设置布尔值 dry_run 和 rotate_only")
+                dry, rotate = config.get("dry_run", self.dry), config.get("rotate_only", self.rotate)
+                if not dry and self.blocker:
+                    return _error(self.blocker)
+                if (self.dry, self.rotate) != (dry, rotate) and self.state != "idle":
+                    if not dry or rotate != self.rotate:
+                        return _error("请先停止伺服再修改配置")
+                    result = self._close(True)
+                    if result.get("state") != "idle":
+                        return result
+                self.dry, self.rotate = dry, rotate
+                return {"ok": True, "state": self.state, "dry_run": dry, "rotate_only": rotate,
+                        "control_interface": self.interface()}
+            if action == "start":
+                try:
+                    topic = _topic(args)
+                except ValueError as exc:
+                    return _error(str(exc))
+                if self.state != "idle":
+                    return ({"state": self.state, "input": self.topic} if topic == self.topic
+                            else _error("先停止当前话题"))
+                return self._open(topic)
+            if action == "resume":
+                if self.state != "paused":
+                    return _error("只有暂停状态可恢复")
+                return self._open(self.topic)
+            return None
+
+    def _check(self):
+        if self.blocker:
+            return self.blocker
+        if not self.base.servo_available():
+            return "底盘发布进程不可用"
+        if not self.client.servo_controller(OUTPUT, self.calibration["controller_node"]):
+            return "底盘控制器订阅未确认或发布者冲突"
+        now = _wall()
+        problem, self.feedback = guard.check(
+            self.client, self.odom, self.teleop, self.calibration, self.vx, self.wz, self.moving, now)
+        if not problem and self.braked_ms is not None:
+            if self.feedback["age_ms"] >= now - self.braked_ms:
+                return "尚无停车后的停稳反馈"
+            self.braked_ms = None
+        return problem
+
+    def _open(self, topic):
+        if self.base and self.base.busy():
+            return _error("base_drive 正在执行，请先显式取消并确认停稳")
+        if not self.dry and (self.blocker or self.braked_ms is not None):
+            return _error(self.blocker or "请先 stop 确认停稳")
+        channel = None
+        try:
+            channel = Input(topic)
+            if not self.dry:
+                problem = self._check()
+                if problem:
+                    channel.close()
+                    return _error(problem)
+                self.base.servo_owner = self
+            self.sink = ControlSink(parse_descriptor(self.interface()), lambda *_: None,
+                                    clock=_ms, wall_clock=_wall, min_stamp_ms=_wall() + 1,
+                                    hold_on_command_expiry=True, max_ttl_ms=WATCHDOG_MS,
+                                    require_observation=True, require_live_lease=True, future_tolerance_ms=0)
+            self.sink.rebase(ZERO)
+            self.last_step = None
+            self.receiver = channel
+            self.state, self.topic, self.reason = "running", topic, ""
+            threading.Thread(target=self._read, args=(channel,), name="q5_navi", daemon=True).start()
+        except Exception as exc:
+            if channel:
+                channel.close()
+            if self.base and self.base.servo_owner is self:
+                self.base.servo_owner = None
+            self.state, self.receiver = "idle", None
+            return _error(f"无法建立伺服订阅，{exc}")
+        return {"state": self.state, "input": topic, "dry_run": self.dry,
+                "control_interface": self.interface()}
+
+    def _read(self, channel):
+        while True:
+            try:
+                raw = channel.read()
+                with self.lock:
+                    if channel is not self.receiver:
+                        return
+                    self._tick()
+                    if raw is not None and channel is self.receiver:
+                        self._accept(json.loads(raw))
+            except Exception as exc:
+                with self.lock:
+                    if channel is self.receiver:
+                        self._reject(f"接收异常，{exc}", pause=True)
+                return
+
+    def _brake(self):
+        if self.sink:
+            self.sink.rebase(ZERO)
+        self.last_step = None
+        if not self.moving:
+            return
+        try:
+            sent = self.base.write_servo(self, 0., 0., None)
+        except Exception:
+            sent = False
+        if sent:
+            self.braked_ms = _wall()
+            self.written += 1
+            self.moving = False
+            self.motion_deadline_ms = None
+            self.last["stop_write"] = "published"
+        else:
+            self.fault = "停车写入未确认，底盘已锁止，须现场检查"
+            self.last.update(stop_write="failed", verdict="stop_failed")
+
+    def _close(self, stop, *, brake=True):
+        receiver, self.receiver = self.receiver, None
+        if brake:
+            self._brake()
+        if receiver:
+            receiver.close()
+        if self.state != "idle":
+            self.state = "paused"
+        if self.fault:
+            return _error(self.fault)
+        if self.base and self.base.servo_owner is self:
+            if self.braked_ms is not None:
+                try:
+                    problem = self._check()
+                except Exception as exc:
+                    problem = str(exc)
+                if problem:
+                    return _error(f"已请求零速，尚未确认释放底盘，{problem}")
+            self.base.servo_owner = None
+        if stop:
+            self.state, self.topic = "idle", ""
+            self.dry = True
+            self.sink = None
+        return {"ok": True, "state": self.state}
+
+    def _reject(self, reason, pause=False):
+        self.refused += 1
+        self.reason = reason
+        if self.last and self.last["verdict"] == "pending":
+            self.last["verdict"] = "rejected"
+        if pause or self.moving:
+            self._close(False)
+        else:
+            self._brake()
+
+    def _tick(self):
+        if self.sink.tick() is not None:
+            self._reject("输入断流或超过有效期")
+        elif self.moving:
+            problem = self._check()
+            if problem:
+                self._reject(problem)
+
+    def _accept(self, msg):
+        if self.state != "running" or self.fault:
+            return
+        self.last = {"seq": None, "verdict": "pending"}
+        # submit() replaces the sink deadline. The previous output must still
+        # be live both now and after the (potentially delayed) feedback checks.
+        previous = self.motion_deadline_ms
+        if previous is not None and _ms() >= previous:
+            return self._reject("上一帧已过期，先停车", pause=True)
+        if not isinstance(msg, dict) or msg.get("source") != "mcp__actucore__navi":
+            return self._reject("只接受 Navi 来源")
+        if type(msg.get("seq")) is not int or msg["seq"] < 0:
+            return self._reject("序号必须为非负整数")
+        self.last["seq"] = msg["seq"]
+        echo = msg.get("control_interface", {})
+        if (msg.get("frame", "base_link") != "base_link" or not isinstance(echo, dict)
+                or echo.get("frame", "base_link") != "base_link"):
+            return self._reject("只接受 base_link 机身坐标系")
+        if "gripper" in msg:
+            return self._reject("底盘不接受 gripper")
+        stamp, obs = msg.get("stamp_ms"), msg.get("obs_stamp_ms")
+        if guard.finite(stamp) and guard.finite(obs) and obs > stamp:
+            return self._reject("观测时间晚于指令时间")
+        values = msg.get("values")
+        if (not isinstance(values, list) or len(values) != 6 or
+                any(not guard.finite(v) or abs(v) > bound
+                    for v, bound in zip(values, self.interface()["limits"]["upper"]))):
+            return self._reject("原始速度缺失、无效或越界，仅允许 vx、wz")
+        result = self.sink.submit(msg)
+        self.last["sink_verdict"] = result.verdict.value
+        if not result.applied:
+            return self._reject(result.reason)
+        vx, wz = result.values[0], result.values[5]
+        if self.rotate:
+            vx = 0.
+            self.sink.rebase((0., 0., 0., 0., 0., wz))
+        self.last.update(vx_mps=vx, wz_radps=wz)
+        self.reason = ""
+        if not vx and not wz:
+            self._brake()
+            if self.fault:
+                # This frame already attempted a stop. Do not enqueue another
+                # independent request on top of the publisher's zero repeats.
+                self._close(False, brake=False)
+            else:
+                self.last["verdict"] = ("simulated" if self.dry else
+                                        self.last.get("stop_write", "already_idle"))
+            return
+        now = _ms()
+        # Bound repeated acceleration steps, allowing 25 ms of delivery jitter.
+        if self.last_step is not None and now < self.last_step + 75:
+            return self._reject("速度帧过密")
+        self.last_step = now if self.last_step is None else max(now, self.last_step + 100)
+        if self.dry:
+            self.simulated += 1
+            self.last["verdict"] = "simulated"
+            return
+        problem = self._check()
+        if previous is not None and _ms() >= previous:
+            return self._reject("核对反馈期间上一帧已过期，先停车", pause=True)
+        if problem or _ms() >= result.expires_at_ms:
+            return self._reject(problem or "下发前已过期", pause=True)
+        self.moving = True  # uncertain writes require a brake too
+        try:
+            sent = self.base.write_servo(self, vx, wz, result.expires_at_ms / 1000)
+        except Exception:
+            sent = False
+        if not sent:
+            self.last.update(motion_write="failed", verdict="write_failed")
+            self.fault = "非零写入未确认，底盘已锁止，须现场检查"
+            self._close(False)
+            return
+        self.written += 1
+        self.motion_deadline_ms = result.expires_at_ms
+        self.last.update(motion_write="published", verdict="published")
+
+
+def make_plugin(plugin_config, namespace, executor, client):
+    return Plugin(plugin_config, namespace, executor, client)

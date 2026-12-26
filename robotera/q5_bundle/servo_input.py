@@ -1,0 +1,88 @@
+"""Q5 Navi input. The vendor process stays on CycloneDDS, one child owns Fast DDS."""
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+
+class Input:
+    """One socket per subscription. An old callback cannot reach a new session."""
+
+    def __init__(self, topic):
+        self.sock, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        env = dict(os.environ, RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+                   ROS_DOMAIN_ID=os.environ.get("AGENT_CORE_ROS_DOMAIN_ID", "42"))
+        env.pop("CYCLONEDDS_URI", None)
+        self.proc = None
+        try:
+            with child:
+                self.proc = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), str(child.fileno()), topic],
+                    pass_fds=(child.fileno(),), env=env)
+            self.sock.settimeout(4.)
+            if self.sock.recv(16) != b"ready":
+                raise RuntimeError("Navi 订阅进程未就绪")
+            self.sock.settimeout(.02)
+        except Exception:
+            self.close()
+            raise
+
+    def read(self):
+        try:
+            data = self.sock.recv(65537)
+        except socket.timeout:
+            return None
+        if not data or len(data) > 65536:
+            raise RuntimeError("Navi 接收中断或指令过大")
+        return data
+
+    def close(self):
+        self.sock.close()
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=1)
+
+
+def receive(fd, topic):
+    from fastdds_transport import configure_fastdds_transport
+    configure_fastdds_transport()
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+
+    with socket.socket(fileno=fd) as channel:
+        rclpy.init(args=[])
+        node = rclpy.create_node("q5_navi_input")
+        try:
+            def forward(msg):
+                if node.count_publishers(topic) != 1:
+                    raise RuntimeError("Navi 速度话题来源冲突或不可用")
+                data = msg.data.encode()
+                if not 0 < len(data) <= 65536:
+                    raise ValueError("Navi 指令长度无效")
+                channel.sendall(data)
+
+            node.create_subscription(String, topic, forward, QoSProfile(
+                depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+            channel.settimeout(.1)
+            channel.sendall(b"ready")
+            rclpy.spin(node)
+        except ExternalShutdownException:
+            # Parent closed this subscription after stopping the output.
+            pass
+        finally:
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    receive(int(sys.argv[1]), sys.argv[2])

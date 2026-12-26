@@ -112,6 +112,7 @@ class Q5SdkClient:
         self._imu_streams = {}
         self._lifecycle_state = "unknown"
         self._lifecycle_source = "unavailable"
+        self._lifecycle_sent = self._lifecycle_verified = None
         self._lifecycle_client = None
         self._lifecycle_request_type = None
         self._lifecycle_request_pending = False
@@ -165,7 +166,7 @@ class Q5SdkClient:
                     durability=DurabilityPolicy.TRANSIENT_LOCAL,
                 )
                 self._node.create_subscription(
-                    RobotStatus, "/xbot_state", self._on_robot_status, status_qos)
+                    RobotStatus, "/xbot_state", self._on_robot_status_ros, status_qos)
                 print("[Q5SdkClient] RobotStatus subscription ready (/xbot_state)", flush=True)
             except Exception as e:
                 print(f"[Q5SdkClient] RobotStatus unavailable: {e}", flush=True)
@@ -187,10 +188,13 @@ class Q5SdkClient:
                 self._lifecycle_source = "service_unavailable"
             return
         try:
+            self._lifecycle_sent = time.monotonic()
             future = client.call_async(self._lifecycle_request_type())
             self._lifecycle_request_pending = True
             future.add_done_callback(self._on_lifecycle_state)
         except Exception as e:
+            with self._lock:
+                self._lifecycle_verified = None
             self._node.get_logger().warn(f"lifecycle query failed: {e}")
 
     def _on_lifecycle_state(self, future):
@@ -201,7 +205,10 @@ class Q5SdkClient:
             with self._lock:
                 self._lifecycle_state = label
                 self._lifecycle_source = "/motion_manager/get_state"
+                self._lifecycle_verified = self._lifecycle_sent
         except Exception as e:
+            with self._lock:
+                self._lifecycle_verified = None
             if self._node is not None:
                 self._node.get_logger().warn(f"lifecycle response failed: {e}")
         finally:
@@ -292,12 +299,19 @@ class Q5SdkClient:
             self._sensor_snapshots["battery"] = snapshot
             self._last_sensor_received["battery"] = time.time()
 
-    def _on_robot_status(self, msg):
+    def _on_robot_status_ros(self, msg, info):
+        # A retained TRANSIENT_LOCAL sample can arrive now but date from before
+        # this process started. Preserve its DDS source time for the servo gate.
+        ns = info.get("source_timestamp") if isinstance(info, dict) else getattr(info, "source_timestamp", 0)
+        self._on_robot_status(msg, ns // 1_000_000 if ns else None)
+
+    def _on_robot_status(self, msg, source_ms=None):
         received_at_ms = int(time.time() * 1000)
         snapshot = {
             "available": True,
             "received_at_ms": received_at_ms,
             "state": int(msg.state),
+            "message_timestamp_ms": source_ms,
             "message": str(msg.msg),
         }
         with self._lock:
@@ -399,3 +413,26 @@ class Q5SdkClient:
     def get_lifecycle_state(self) -> str:
         with self._lock:
             return self._lifecycle_state
+
+    def servo_lifecycle_active(self) -> bool:
+        """Check age since the query, not when a delayed reply reached us."""
+        with self._lock:
+            return (self._lifecycle_state == "active" and
+                    self._lifecycle_source == "/motion_manager/get_state" and
+                    self._lifecycle_verified is not None and
+                    0 <= time.monotonic() - self._lifecycle_verified < 2.0)
+
+    def servo_publishers(self, topic):
+        return self._node.count_publishers(topic) if self._node else 0
+
+    def servo_controller(self, topic, controller):
+        """An unrelated logger subscribing to cmd_vel cannot establish readiness."""
+        if not self._node:
+            return False
+        writers = self._node.get_publishers_info_by_topic(topic)
+        if len(writers) != 1 or writers[0].node_name != "q5_base_drive_subproc":
+            return False
+        matches = [reader for reader in self._node.get_subscriptions_info_by_topic(topic)
+                   if reader.topic_type == "geometry_msgs/msg/TwistStamped" and
+                   reader.node_namespace.rstrip("/") + "/" + reader.node_name == controller]
+        return len(matches) == 1

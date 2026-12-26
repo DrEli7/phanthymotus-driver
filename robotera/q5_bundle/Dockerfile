@@ -39,6 +39,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-rmw-fastrtps-cpp \
     ros-humble-geometry-msgs \
     ros-humble-lifecycle-msgs \
+    ros-humble-nav-msgs \
+    ros-humble-std-msgs \
     ros-humble-sensor-msgs \
     ros-humble-std-srvs \
     ros-humble-diagnostic-msgs \
@@ -57,6 +59,9 @@ COPY control_contract.py /work/control_contract.py
 COPY q5_sdk_client.py /work/q5_sdk_client.py
 COPY q5_acp.py /work/q5_acp.py
 COPY base_drive.py /work/base_drive.py
+COPY loco_servo.py /work/loco_servo.py
+COPY servo_input.py /work/servo_input.py
+COPY servo_guard.py /work/servo_guard.py
 COPY joints_state.py /work/joints_state.py
 COPY joints.py /work/joints.py
 COPY robot_ready.py /work/robot_ready.py

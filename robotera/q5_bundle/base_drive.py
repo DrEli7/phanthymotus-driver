@@ -103,6 +103,9 @@ class _SubprocDriver:
     def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool = True):
         self._ctx = mp.get_context("spawn")
         self._cmd_q = self._ctx.Queue()
+        self._servo_ack = self._ctx.Queue(maxsize=4)
+        self._token = 0
+        self._servo_expiry = None
         self._ready = self._ctx.Event()
         self._publish_rate = publish_rate
         self._stop_repetitions = stop_repetitions
@@ -118,10 +121,16 @@ class _SubprocDriver:
         with self._lock:
             if self._proc is not None and self._proc.is_alive():
                 return self._ready.is_set()
+            if self._proc is not None:
+                # Never replay a dead publisher's pending commands in a new process.
+                self._cmd_q = self._ctx.Queue()
+                self._servo_ack = self._ctx.Queue(maxsize=4)
+                self._servo_expiry = None
             self._ready.clear()
             self._proc = self._ctx.Process(
                 target=_subproc_main,
-                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions, self._frame_id),
+                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions,
+                      self._frame_id, self._servo_ack),
                 name="q5_base_drive_subproc", daemon=True,
             )
             self._proc.start()
@@ -154,6 +163,33 @@ class _SubprocDriver:
             return False
         return True
 
+    def servo(self, vx, wz, deadline):
+        """Single publisher, one in-flight frame. Receipt means local write only."""
+        if not self._proc or not self._proc.is_alive() or not self._ready.is_set():
+            return False
+        with self._lock:
+            self._token += 1
+            timeout = time.monotonic() + 0.1
+            if vx or wz:
+                timeout = min(timeout, deadline)
+                if self._servo_expiry is not None:
+                    # A queued replacement must reach the actual publisher
+                    # before the previous command expires, even between ticks.
+                    timeout = min(timeout, self._servo_expiry)
+                if time.monotonic() >= timeout:
+                    return False
+            try:
+                self._cmd_q.put_nowait(dict(kind="servo", token=self._token, vx=vx, wz=wz,
+                                            deadline=deadline, send_before=timeout))
+                while True:
+                    token, written = self._servo_ack.get(timeout=max(0, timeout - time.monotonic()))
+                    if token == self._token:
+                        if written:
+                            self._servo_expiry = deadline if vx or wz else None
+                        return written
+            except (queue.Empty, OSError, ValueError):
+                return False
+
     def get_status(self) -> dict:
         return {
             "subproc_alive": self._proc.is_alive() if self._proc else False,
@@ -162,8 +198,25 @@ class _SubprocDriver:
         }
 
 
+def _servo_write(cmd, scheduler, publish, exclusive, now):
+    """Replace scheduled motion, never extend the producer's lease in the queue."""
+    vx, wz = cmd["vx"], cmd["wz"]
+    moving = bool(vx or wz)
+    allowed = exclusive and (not moving or now < min(cmd["send_before"], cmd["deadline"]))
+    if moving and allowed:
+        # Only *zeros* may be repeated independently of fresh commands. Even
+        # if the MCP/guard process stalls, this worker brakes at the deadline.
+        scheduler.accept({"kind": "stop"}, cmd["deadline"])
+    else:
+        scheduler.accept({"kind": "stop"}, now)
+        scheduler.next_output(now)  # first repetition is written below
+        vx = wz = 0.0
+    publish(vx, wz)
+    return allowed
+
+
 def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
-                  frame_id: str):
+                  frame_id: str, servo_ack):
     """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
     os.environ["ROS_DOMAIN_ID"] = "211"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
@@ -216,15 +269,25 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
     scheduler = _CommandScheduler(publish_rate, stop_repetitions)
 
     while running:
-        now = time.monotonic()
         # Apply every queued command in arrival order before publishing. This
         # makes move(-1) followed by stop resolve to zero velocity immediately.
         try:
             while True:
-                scheduler.accept(cmd_q.get_nowait(), now)
+                cmd = cmd_q.get_nowait()
+                if cmd.get("kind") != "servo":
+                    scheduler.accept(cmd, time.monotonic())
+                    continue
+                written = False
+                try:
+                    exclusive = node.count_publishers(TOPIC) == 1 and pub.get_subscription_count() > 0
+                    written = _servo_write(cmd, scheduler, _publish, exclusive, time.monotonic())
+                except Exception as exc:
+                    scheduler.accept({"kind": "stop"}, time.monotonic())
+                    node.get_logger().error(f"servo write failed: {exc}")
+                servo_ack.put_nowait((cmd["token"], written))
         except queue.Empty:
             pass
-        output = scheduler.next_output(now)
+        output = scheduler.next_output(time.monotonic())
         if output is not None:
             _publish(*output)
 
@@ -260,6 +323,8 @@ class Plugin:
             self._publish_rate, self._stop_repetitions, self._frame_id, enabled=executor is not None,
         )
         self._action_lock = threading.Lock()
+        self.motion_lock = threading.RLock()
+        self.servo_owner = None
         self._active_action = None
 
         if min(self._max_linear, self._max_angular, self._max_duration, self._publish_rate) <= 0:
@@ -415,9 +480,28 @@ class Plugin:
         return {"state": "ready", "safety": self._control_status()}
 
     def stop(self):
-        self._driver.stop()
-        self._finish_active("cancelled", {"reason": "plugin_stopped"})
-        return {"state": "idle"}
+        with self.motion_lock:
+            if self.servo_owner is not None:
+                return self.servo_owner.dispatch("stop", {})
+            self._driver.stop()
+            self._finish_active("cancelled", {"reason": "plugin_stopped"})
+            return {"state": "idle"}
+
+    def busy(self):
+        with self._action_lock:
+            return self._active_action is not None
+
+    def servo_limits(self):
+        return self._max_linear, self._max_angular, self._frame_id, self._publish_rate
+
+    def servo_available(self):
+        status = self._driver.get_status()
+        return status["subproc_alive"] and status["publisher_ready"]
+
+    def write_servo(self, owner, vx, wz, deadline):
+        if self.servo_owner is not owner or abs(vx) > self._max_linear or abs(wz) > self._max_angular:
+            return False
+        return self._driver.servo(vx, wz, deadline)
 
     def _finish_active(self, status: str, result: dict, action_id: str | None = None):
         with self._action_lock:
@@ -474,6 +558,16 @@ class Plugin:
         }
 
     def dispatch(self, action, args):
+        with self.motion_lock:
+            if self.servo_owner is not None:
+                if action in ("cancel", "stop"):
+                    return self.servo_owner.dispatch("pause", {})
+                if action == "info":
+                    return {"state": "owned_by_loco_servo", "safety": self._control_status()}
+                return _failure("BASE_IN_USE", "底盘由 loco_servo 占用，先暂停并确认停稳")
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "start":
             return self.start()
         if action == "info":

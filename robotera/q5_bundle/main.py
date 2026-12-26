@@ -74,13 +74,23 @@ class Q5Bundle:
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
-        pc = cfg.get("plugins", {}) or {}
+        pc = dict(cfg.get("plugins", {}) or {})
+        # Load after the existing base owner, regardless of YAML insertion order.
+        servo = pc.pop("loco_servo", {})
+        if isinstance(servo, dict) and servo.get("enabled", True) is True:
+            pc["loco_servo"] = {**servo, "enabled": True,
+                                "allow_live": servo.get("enabled") is True and servo.get("allow_live") is True}
+        loaded = {}
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                plugin = mod.make_plugin(conf, namespace, executor, client)
+                if card == "loco_servo":
+                    plugin.bind(loaded.get("base_drive"), loaded.get("odom"), loaded.get("teleop_state"))
+                self._plugins.append(plugin)
+                loaded[card] = plugin
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
         print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
